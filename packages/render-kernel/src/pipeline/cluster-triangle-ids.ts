@@ -4,7 +4,7 @@ import {
   type ClusterLodBatchDispatchPlan,
   type ClusterLodPreparedViewPlan,
   type PreparedVisibilityViewPlan,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { BufferId } from '../handles.js';
 
 // Internal viewport request. Keep it out of the public frame and readback contracts.

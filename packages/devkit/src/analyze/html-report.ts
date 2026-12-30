@@ -1137,6 +1137,33 @@ const REPORT_SCRIPT = `
           errList
         ]));
       }
+      if (Array.isArray(rt.repeatedUrls) && rt.repeatedUrls.length > 0) {
+        var repBody = el('tbody');
+        rt.repeatedUrls.forEach(function (row) {
+          repBody.appendChild(el('tr', null, [
+            el('td', { className: 'mono', text: row.url }),
+            el('td', { className: 'num', text: fmtNum(row.count) + 'x' }),
+            el('td', { className: 'num', text: fmtBytes(row.unitBytes) }),
+            el('td', { className: 'num', text: fmtBytes(row.totalRawBytes) }),
+            el('td', { className: 'num', text: fmtBytes(row.repeatedRawBytes) })
+          ]));
+        });
+        rtCard.appendChild(el('div', { className: 'mt-12' }, [
+          el('div', { className: 'kpi-label', style: 'margin-bottom:6px', text: 'Repeated URLs (' + rt.repeatedUrls.length + ')' }),
+          el('div', { className: 'scroll-table' }, [
+            el('table', null, [
+              el('thead', null, [el('tr', null, [
+                el('th', { text: 'URL' }),
+                el('th', { className: 'num', text: 'Requests' }),
+                el('th', { className: 'num', text: 'File Size' }),
+                el('th', { className: 'num', text: 'Total Wire' }),
+                el('th', { className: 'num', text: 'Repeated' })
+              ])]),
+              repBody
+            ])
+          ])
+        ]));
+      }
       if (Array.isArray(rt.renderPasses) && rt.renderPasses.length > 0) {
         var strip = el('div', { className: 'pass-strip' });
         rt.renderPasses.forEach(function (pass) { strip.appendChild(el('span', { className: 'pass-pill', text: pass })); });

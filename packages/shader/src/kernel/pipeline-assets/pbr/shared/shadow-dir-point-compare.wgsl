@@ -23,7 +23,7 @@ fn shadow_dir_pcss(
   profile: u32,
   pixel_xy: vec2<f32>,
 ) -> f32 {
-  // UE 5.9.0 VirtualShadowMapProjectionPCSS.ush:120,153 & ShadowFilteringCommon.ush:
+  // &:
   // seed per-screen-pixel rotation and sample continuous sub-texel coordinates with bilinear PCF.
   let rot = shadow_vogel_rotation(pixel_xy);
   let cs = rot.x;

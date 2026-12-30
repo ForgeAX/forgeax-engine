@@ -5,7 +5,7 @@ import { expect, it } from 'vitest';
 import { cloudAerialWgsl } from '../../kernel-wgsl';
 import { CLOUD_AERIAL_FLOATS, CLOUD_FOG_FLOATS } from '../lighting';
 
-// SkyAtmosphere.usf: a constant Rayleigh slab of optical thickness one.
+//a constant Rayleigh slab of optical thickness one.
 // Red and green isolate the two suns. Blue carries only the original
 // pre-exposed cloud luminance. Both lanes share depth and differ in coverage.
 it('integrates air once for two cloud colors with independent direct shadows and sky occlusion', async () => {

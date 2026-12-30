@@ -7,43 +7,43 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   computeSnappedRcOrigin,
-  LUMEN_RC_SAMPLING_WGSL,
-  LUMEN_RT_HELPERS_WGSL,
-  LUMEN_SHARED_COMMON_WGSL,
+  DYNAMIC_GI_RC_SAMPLING_WGSL,
+  DYNAMIC_GI_RT_HELPERS_WGSL,
+  DYNAMIC_GI_SHARED_COMMON_WGSL,
   RC_CELL_SPACING_0,
-  WGSL_LUMEN_COMPOSITE_V2,
-  WGSL_LUMEN_GI_RESOLVE,
-  WGSL_LUMEN_RC_SH,
-  WGSL_LUMEN_RC_UPDATE,
-  WGSL_LUMEN_REFL_DENOISE,
-  WGSL_LUMEN_REFL_SPATIAL,
-  WGSL_LUMEN_REFL_TRACE_HWRT,
-  WGSL_LUMEN_REFL_TRACE_V2,
-  WGSL_LUMEN_SP_COMPOSITE_OCT,
-  WGSL_LUMEN_SP_FILTER_OCT,
-  WGSL_LUMEN_SP_GATHER,
-  WGSL_LUMEN_SP_PLACE_UNIFORM,
-  WGSL_LUMEN_SP_PROJECT_SH,
-  WGSL_LUMEN_SP_TRACE_HWRT,
-} from '../../../shader/src/kernel/features-wgsl/lumen-hwrt.js';
+  WGSL_DYNAMIC_GI_COMPOSITE_V2,
+  WGSL_DYNAMIC_GI_GI_RESOLVE,
+  WGSL_DYNAMIC_GI_RC_SH,
+  WGSL_DYNAMIC_GI_RC_UPDATE,
+  WGSL_DYNAMIC_GI_REFL_DENOISE,
+  WGSL_DYNAMIC_GI_REFL_SPATIAL,
+  WGSL_DYNAMIC_GI_REFL_TRACE_HWRT,
+  WGSL_DYNAMIC_GI_REFL_TRACE_V2,
+  WGSL_DYNAMIC_GI_SP_COMPOSITE_OCT,
+  WGSL_DYNAMIC_GI_SP_FILTER_OCT,
+  WGSL_DYNAMIC_GI_SP_GATHER,
+  WGSL_DYNAMIC_GI_SP_PLACE_UNIFORM,
+  WGSL_DYNAMIC_GI_SP_PROJECT_SH,
+  WGSL_DYNAMIC_GI_SP_TRACE_HWRT,
+} from '../../../shader/src/kernel/features-wgsl/dynamic-gi.js';
 import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import { createAutoExposureKernelFeature } from '../pipeline/features/auto-exposure-feature.js';
-import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
+import { createDynamicGiKernelFeature } from '../pipeline/features/dynamic-gi-feature.js';
 import {
-  applyTsrJitterToCamera,
-  computeTsrJitter,
-  createTsrKernelFeature,
-  tsrHalton,
-  tsrJitterSampleCount,
-} from '../pipeline/features/tsr-feature.js';
+  applyTemporalUpscalerJitterToCamera,
+  computeTemporalUpscalerJitter,
+  createTemporalUpscalerKernelFeature,
+  temporalUpscalerHalton,
+  temporalUpscalerJitterSampleCount,
+} from '../pipeline/features/temporal-upscaler-feature.js';
 
 function createBoxMesh(hx: number, hy: number, hz: number) {
   const positions = new Float32Array([
@@ -245,15 +245,15 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
     }
   });
 
-  it('computes prime-period Halton(2,3) TSR jitter and preserves unjitteredViewProj', () => {
-    expect(tsrHalton(1, 2)).toBeCloseTo(0.5, 6);
-    expect(tsrHalton(2, 2)).toBeCloseTo(0.25, 6);
-    expect(tsrJitterSampleCount(1.0)).toBe(11);
-    expect(tsrJitterSampleCount(0.5)).toBe(37);
+  it('computes prime-period Halton(2,3) TemporalUpscaler jitter and preserves unjitteredViewProj', () => {
+    expect(temporalUpscalerHalton(1, 2)).toBeCloseTo(0.5, 6);
+    expect(temporalUpscalerHalton(2, 2)).toBeCloseTo(0.25, 6);
+    expect(temporalUpscalerJitterSampleCount(1.0)).toBe(11);
+    expect(temporalUpscalerJitterSampleCount(0.5)).toBe(37);
 
     const ndc: [number, number] = [0, 0];
     const px: [number, number] = [0, 0];
-    computeTsrJitter(0, 960, 540, 0.5, ndc, px);
+    computeTemporalUpscalerJitter(0, 960, 540, 0.5, ndc, px);
     expect(Math.abs(px[0])).toBeLessThanOrEqual(0.5);
     expect(Math.abs(px[1])).toBeLessThanOrEqual(0.5);
 
@@ -264,7 +264,7 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
     kernelMat4Perspective((50 * Math.PI) / 180, 16 / 9, 0.1, 100, proj);
     kernelMat4Multiply(proj, view, vp);
 
-    const jittered = applyTsrJitterToCamera(
+    const jittered = applyTemporalUpscalerJitterToCamera(
       { position: [0, 1, 4], view, proj, viewProj: vp },
       3,
       960,
@@ -292,7 +292,7 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
 });
 
 describe('RenderKernel Stage 1-3 full native GPU integration', () => {
-  it('runs Filmic + AutoExposure + TSR 50% + Screen-Probe & Irradiance-Field Lumen HWRT cleanly', () => {
+  it('runs Filmic + AutoExposure + TemporalUpscaler 50% + Screen-Probe & Irradiance-Field DynamicGi HWRT cleanly', () => {
     if (!isNativeRenderKernelAvailable()) return;
     const sessionRes = createNativeStandardSceneRenderer({
       headless: true,
@@ -307,31 +307,31 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
       if (!capsRes.ok || !capsRes.value.rayQuery) return;
 
       const historyPool = new TemporalHistoryPool(kernel.assets);
-      const lumenRes = createLumenHwrtKernelFeature(kernel.assets, {
+      const dynamicGiRes = createDynamicGiKernelFeature(kernel.assets, {
         historyPool,
         mode: 'screen-probe',
         reflectionsEnabled: true,
         giIntensity: 1.4,
         reflectionsIntensity: 0.9,
       });
-      expect(lumenRes.ok).toBe(true);
-      if (!lumenRes.ok) return;
+      expect(dynamicGiRes.ok).toBe(true);
+      if (!dynamicGiRes.ok) return;
 
-      const tsrRes = createTsrKernelFeature(kernel.assets, {
+      const temporalUpscalerRes = createTemporalUpscalerKernelFeature(kernel.assets, {
         historyPool,
         renderScale: 0.5,
       });
-      expect(tsrRes.ok).toBe(true);
-      if (!tsrRes.ok) return;
+      expect(temporalUpscalerRes.ok).toBe(true);
+      if (!temporalUpscalerRes.ok) return;
 
       const autoExpRes = createAutoExposureKernelFeature(kernel.assets, {});
       expect(autoExpRes.ok).toBe(true);
       if (!autoExpRes.ok) return;
       expect(autoExpRes.value.getReadStateBuffer()).toBeGreaterThan(0);
-      tsrRes.value.setEyeAdaptationSource(() => autoExpRes.value.getReadStateBuffer());
+      temporalUpscalerRes.value.setEyeAdaptationSource(() => autoExpRes.value.getReadStateBuffer());
 
-      expect(renderer.registerFeature(lumenRes.value.feature).ok).toBe(true);
-      expect(renderer.registerFeature(tsrRes.value.feature).ok).toBe(true);
+      expect(renderer.registerFeature(dynamicGiRes.value.feature).ok).toBe(true);
+      expect(renderer.registerFeature(temporalUpscalerRes.value.feature).ok).toBe(true);
       expect(renderer.registerFeature(autoExpRes.value.feature).ok).toBe(true);
 
       const floorBox = createBoxMesh(4.0, 0.25, 4.0);
@@ -396,13 +396,13 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
         scale: number,
         count: number,
       ) => {
-        lumenRes.value.setParams({ mode });
-        tsrRes.value.setRenderScale(scale);
+        dynamicGiRes.value.setParams({ mode });
+        temporalUpscalerRes.value.setRenderScale(scale);
         let lastPixels = new Uint8Array(0);
         for (let f = 0; f < count; f++) {
           const rw = Math.max(1, Math.round(width * scale));
           const rh = Math.max(1, Math.round(height * scale));
-          const cam = applyTsrJitterToCamera(
+          const cam = applyTemporalUpscalerJitterToCamera(
             {
               position: [0, 1.5, 4.5],
               view,
@@ -418,7 +418,8 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
                 mode: 'auto',
                 fallback: 1.0,
                 compensationEv: 1.0,
-                rangeEv: [-20, 10],
+                minBrightness: -10,
+                maxBrightness: 20,
                 rates: [3, 1],
               },
             },
@@ -465,8 +466,8 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
       expect(runBurst('off', 1.0, 2)).toBeGreaterThan(100);
       expect(autoExpRes.value.inspect().mode).toBe('auto');
 
-      lumenRes.value.dispose();
-      tsrRes.value.dispose();
+      dynamicGiRes.value.dispose();
+      temporalUpscalerRes.value.dispose();
       autoExpRes.value.dispose();
       historyPool.dispose();
     } finally {
@@ -476,84 +477,88 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
   }, 20_000);
 
   it('enforces bindless AnyHit traversal, real doubleSided backface rejection, neutral sky, and albedo-modulated SS bounce', () => {
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('fn rt_trace_primary_masked(');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('fn rt_eval_hit_surface(');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('while (rayQueryProceed(&rq))');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('rayQueryConfirmIntersection(&rq);');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('rayQueryTerminate(&rq);');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('RayDesc(0x04u,');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('RT_MAT_FLAG_DOUBLE_SIDED');
-    expect(WGSL_LUMEN_RC_UPDATE).toContain('rt_trace_primary_masked(');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('rt_trace_primary_masked(');
-    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('rt_trace_primary_masked(');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('fn rt_trace_primary_masked(');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('fn rt_eval_hit_surface(');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('while (rayQueryProceed(&rq))');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('rayQueryConfirmIntersection(&rq);');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('rayQueryTerminate(&rq);');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('RayDesc(0x04u,');
+    expect(DYNAMIC_GI_RT_HELPERS_WGSL).toContain('RT_MAT_FLAG_DOUBLE_SIDED');
+    expect(WGSL_DYNAMIC_GI_RC_UPDATE).toContain('rt_trace_primary_masked(');
+    expect(WGSL_DYNAMIC_GI_SP_TRACE_HWRT).toContain('rt_trace_primary_masked(');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_HWRT).toContain('rt_trace_primary_masked(');
 
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain('var sky = sky_col * sky_int;');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('var t_diffuse: texture_2d<f32>');
-    expect(WGSL_LUMEN_SP_PROJECT_SH).toContain('lumen_sh3_diffuse_transfer_div_pi');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('t_sp_oct_mip');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('eff_max_rough');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('var m1 = curr_ycc;');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('get_specular_dominant_dir_factor');
-    expect(WGSL_LUMEN_REFL_SPATIAL).toContain('let disocc = 1.0 - saturate(refl_meta.x * 0.5);');
-    expect(WGSL_LUMEN_COMPOSITE_V2).toContain('brdf_multi');
-    expect(WGSL_LUMEN_COMPOSITE_V2).not.toContain('eff_max_rough');
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).toContain('var sky = sky_col * sky_int;');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).toContain('var t_diffuse: texture_2d<f32>');
+    expect(WGSL_DYNAMIC_GI_SP_PROJECT_SH).toContain('dynamic_gi_sh3_diffuse_transfer_div_pi');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('t_sp_oct_mip');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_V2).not.toContain('eff_max_rough');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).toContain('var m1 = curr_ycc;');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).toContain('get_specular_dominant_dir_factor');
+    expect(WGSL_DYNAMIC_GI_REFL_SPATIAL).toContain(
+      'let disocc = 1.0 - saturate(refl_meta.x * 0.5);',
+    );
+    expect(WGSL_DYNAMIC_GI_COMPOSITE_V2).toContain('brdf_multi');
+    expect(WGSL_DYNAMIC_GI_COMPOSITE_V2).not.toContain('eff_max_rough');
   });
 
-  it('matches UE 5.8.1 period-8 tile jitter, octahedral spatial filter, ClipToPrevClip, and per-pixel NumFramesAccumulated', () => {
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_hammersley8(');
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_screen_tile_jitter(');
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_clamp_ray_intensity(');
-    expect(WGSL_LUMEN_SP_PLACE_UNIFORM).toContain('lumen_screen_tile_jitter(frame_u)');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_probe_jitter(wg_tile_coord,');
-    expect(WGSL_LUMEN_SP_GATHER).not.toContain('lumen_clamp_ray_intensity(rad, 10.0)');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).not.toContain(
-      'lumen_clamp_ray_intensity(rad * pre_exp, 10.0)',
+  it('matches period-8 tile jitter, octahedral spatial filter, ClipToPrevClip, and per-pixel NumFramesAccumulated', () => {
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).toContain('fn dynamic_gi_hammersley8(');
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).toContain('fn dynamic_gi_screen_tile_jitter(');
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).toContain('fn dynamic_gi_clamp_ray_intensity(');
+    expect(WGSL_DYNAMIC_GI_SP_PLACE_UNIFORM).toContain('dynamic_gi_screen_tile_jitter(frame_u)');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).toContain('dynamic_gi_probe_jitter(wg_tile_coord,');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).not.toContain('dynamic_gi_clamp_ray_intensity(rad, 10.0)');
+    expect(WGSL_DYNAMIC_GI_SP_TRACE_HWRT).not.toContain(
+      'dynamic_gi_clamp_ray_intensity(rad * pre_exp, 10.0)',
     );
-    expect(WGSL_LUMEN_SP_COMPOSITE_OCT).toContain('const SP_MAX_RAY_INTENSITY: f32 = 10.0;');
-    expect(WGSL_LUMEN_SP_COMPOSITE_OCT).toContain(
+    expect(WGSL_DYNAMIC_GI_SP_COMPOSITE_OCT).toContain('const SP_MAX_RAY_INTENSITY: f32 = 10.0;');
+    expect(WGSL_DYNAMIC_GI_SP_COMPOSITE_OCT).toContain(
       'let weighted_rad = max(tr.rgb, vec3<f32>(0.0)) * sample_weight;',
     );
-    expect(WGSL_LUMEN_SP_COMPOSITE_OCT).toContain(
-      'let w_rad = lumen_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);',
+    expect(WGSL_DYNAMIC_GI_SP_COMPOSITE_OCT).toContain(
+      'let w_rad = dynamic_gi_clamp_ray_intensity(weighted_rad, SP_MAX_RAY_INTENSITY);',
     );
-    expect(WGSL_LUMEN_SP_COMPOSITE_OCT).not.toContain('vec3<f32>(10.0)) * sample_weight');
-    expect(WGSL_LUMEN_SP_GATHER).not.toContain('lumen_ign(vec2<f32>(oct_px)');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0)');
-    expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('exp2(-1000.0 * rel_d * rel_d)');
-    expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('let n_hit_d = min(ns.a, cs.a) * max_dist;');
-    expect(WGSL_LUMEN_RC_UPDATE).not.toContain('t_scene_color');
-    expect(WGSL_LUMEN_RC_UPDATE).not.toContain('lumen_ign(vec2<f32>(px)');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_screen_tile_jitter(frame_u)');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_reproject_pixel(');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('t_gi_geom_hist');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('let alpha = select(');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('lumen_reproject_pixel(');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('refl_rgb_to_ds');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('t_gi_geom_hist');
+    expect(WGSL_DYNAMIC_GI_SP_COMPOSITE_OCT).not.toContain('vec3<f32>(10.0)) * sample_weight');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).not.toContain('dynamic_gi_ign(vec2<f32>(oct_px)');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).toContain(
+      'u_dynamic_gi.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0)',
+    );
+    expect(WGSL_DYNAMIC_GI_SP_FILTER_OCT).toContain('exp2(-1000.0 * rel_d * rel_d)');
+    expect(WGSL_DYNAMIC_GI_SP_FILTER_OCT).toContain('let n_hit_d = min(ns.a, cs.a) * max_dist;');
+    expect(WGSL_DYNAMIC_GI_RC_UPDATE).not.toContain('t_scene_color');
+    expect(WGSL_DYNAMIC_GI_RC_UPDATE).not.toContain('dynamic_gi_ign(vec2<f32>(px)');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('dynamic_gi_screen_tile_jitter(frame_u)');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('dynamic_gi_reproject_pixel(');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('t_gi_geom_hist');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('let alpha = select(');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).toContain('dynamic_gi_reproject_pixel(');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).toContain('refl_rgb_to_ds');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).toContain('t_gi_geom_hist');
   });
 
   it('prevents wall/roof light leaking via RC probe visibility, embedded culling, and albedo-modulated reflection SS hits', () => {
-    expect(LUMEN_RC_SAMPLING_WGSL).toContain('fn sample_rc_probe_visibility(');
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain(
+    expect(DYNAMIC_GI_RC_SAMPLING_WGSL).toContain('fn sample_rc_probe_visibility(');
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).toContain(
       'smoothstep(0.0, 0.25 * spacing, dot(to_probe, wn))',
     );
-    expect(LUMEN_SHARED_COMMON_WGSL).not.toContain('smoothstep(-0.15 * spacing');
-    expect(WGSL_LUMEN_RC_SH).toContain('let probe_valid = (num_back < 26u)');
-    expect(WGSL_LUMEN_RC_SH).toContain('rc_equi_area_decode');
-    expect(WGSL_LUMEN_RC_UPDATE).not.toContain('fallback_sky');
-    expect(WGSL_LUMEN_SP_GATHER).not.toContain('fallback_sky');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain(
+    expect(DYNAMIC_GI_SHARED_COMMON_WGSL).not.toContain('smoothstep(-0.15 * spacing');
+    expect(WGSL_DYNAMIC_GI_RC_SH).toContain('let probe_valid = (num_back < 26u)');
+    expect(WGSL_DYNAMIC_GI_RC_SH).toContain('rc_equi_area_decode');
+    expect(WGSL_DYNAMIC_GI_RC_UPDATE).not.toContain('fallback_sky');
+    expect(WGSL_DYNAMIC_GI_SP_GATHER).not.toContain('fallback_sky');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain(
       'let interp_depth_w = select(-10000.0, -2500.0, is_foliage);',
     );
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('best_w = bilin * exp2(interp_depth_w * rel_sq);');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('if (exp2(-1000000.0 * j_pd * j_pd) <= 0.01) {');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('fn sample_sp_oct_lobe(');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain(
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('best_w = bilin * exp2(interp_depth_w * rel_sq);');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).toContain('if (exp2(-1000000.0 * j_pd * j_pd) <= 0.01) {');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_V2).not.toContain('fn sample_sp_oct_lobe(');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_V2).toContain(
       'traced_rad = sc + hit_albedo * (1.0 - hit_metallic) * hit_gi;',
     );
-    expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('rc_ss.rgb * 0.42');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('fallback_sky');
-    expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('prev_cam_pos.w');
-    expect(WGSL_LUMEN_REFL_DENOISE).not.toContain('prev_cam_pos.w');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_V2).not.toContain('rc_ss.rgb * 0.42');
+    expect(WGSL_DYNAMIC_GI_REFL_TRACE_V2).not.toContain('fallback_sky');
+    expect(WGSL_DYNAMIC_GI_GI_RESOLVE).not.toContain('prev_cam_pos.w');
+    expect(WGSL_DYNAMIC_GI_REFL_DENOISE).not.toContain('prev_cam_pos.w');
   });
 });

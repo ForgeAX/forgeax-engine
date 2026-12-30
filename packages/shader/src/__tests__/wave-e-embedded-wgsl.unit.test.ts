@@ -21,7 +21,7 @@ import {
   TEXTURE_COORDINATES_WGSL,
   THIN_TRANSLUCENT_WGSL,
 } from '../index.js';
-import { analyzeCustomWgslForVisibilityShading } from '../kernel-srp/visibility-buffer/material-eligibility.js';
+import { analyzeCustomWgslForVisibilityShading } from '../kernel-frame/visibility-buffer/material-eligibility.js';
 
 describe('Wave E 18 authoritative WGSL exports', () => {
   const staticModules: readonly (readonly [string, string])[] = [

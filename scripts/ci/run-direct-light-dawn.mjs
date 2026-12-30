@@ -12,9 +12,9 @@ export const ROOT = resolve(scriptDirectory, '../..');
 export { DIRECT_LIGHT_DAWN_TEST_FILE };
 
 export const DIRECT_LIGHT_DAWN_TEST_NAMES = Object.freeze([
-  'captures one fixed spot-shadow scene through paired URP and HDRP Dawn producers',
-  'reports HDRP spot-shadow falsifier pixels for an external baseline comparison',
-  ...['urp/base', 'urp/clearcoat', 'hdrp/base', 'hdrp/clearcoat'].map(
+  'captures one fixed spot-shadow scene through paired forward and deferred Dawn producers',
+  'reports deferred spot-shadow falsifier pixels for an external baseline comparison',
+  ...['forward/base', 'forward/clearcoat', 'deferred/base', 'deferred/clearcoat'].map(
     (pair) => `keeps no-caster and no-shadow-allocation as real-pixel falsifiers (${pair})`,
   ),
   'loads the required light, import, pipeline, and finite budget fields',
@@ -22,7 +22,7 @@ export const DIRECT_LIGHT_DAWN_TEST_NAMES = Object.freeze([
   'keeps light metadata and readback status in the case report',
   'requires a real Dawn adapter before evidence can be recorded',
   ...['directional', 'point', 'spot', 'khr-spot'].map(
-    (kind) => `captures independent HDRP producer evidence (${kind})`,
+    (kind) => `captures independent deferred producer evidence (${kind})`,
   ),
 ]);
 
@@ -45,19 +45,19 @@ export const DIRECT_LIGHT_DAWN_PARTITIONS = Object.freeze([
       }),
   ),
   Object.freeze({
-    id: 'hdrp-producers',
+    id: 'deferred-producers',
     tests: Object.freeze(DIRECT_LIGHT_DAWN_TEST_NAMES.slice(10, 14)),
   }),
 ]);
 
 // Each native case has one required CI owner: Dawn keeps the regressions;
-// color-lighting metrics owns HDRP captures joined with browser URP artifacts.
+// color-lighting metrics owns deferred captures joined with browser forward artifacts.
 export const DIRECT_LIGHT_DAWN_SCOPES = Object.freeze({
   regression: Object.freeze(
-    DIRECT_LIGHT_DAWN_PARTITIONS.filter((partition) => partition.id !== 'hdrp-producers'),
+    DIRECT_LIGHT_DAWN_PARTITIONS.filter((partition) => partition.id !== 'deferred-producers'),
   ),
   producer: Object.freeze(
-    DIRECT_LIGHT_DAWN_PARTITIONS.filter((partition) => partition.id === 'hdrp-producers'),
+    DIRECT_LIGHT_DAWN_PARTITIONS.filter((partition) => partition.id === 'deferred-producers'),
   ),
 });
 

@@ -1,4 +1,4 @@
-// UE VolumetricCloud.usf:RayIntersectSphereSolution. Keep both roots, even for
+//:RayIntersectSphereSolution. Keep both roots, even for
 // tangent rays. An inverted interval denotes a miss.
 fn cloud_roots(a: f32, b: f32, c: f32) -> vec2f {
   let d = b * b - 4.0 * a * c;
@@ -53,7 +53,7 @@ fn cloud_clip_shell(shell: vec4f, scene_m: f32) -> vec2f {
   return vec2f(entry, max(entry, exit_m));
 }
 
-// VolumetricCloudMaterialPixelCommon.ush:UpdateMaterialCloudParam. The material
+//:UpdateMaterialCloudParam. The material
 // interface receives meters, including distance along the secondary ray.
 fn cloud_volume_context(position: vec3f, direction: vec3f, shadow_distance: f32) -> VolumeContext {
   let relative = position - cloud.camera.xyz;

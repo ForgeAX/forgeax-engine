@@ -13,7 +13,7 @@ import type {
   KernelStandardMaterialCustomBinding,
   KernelStandardMeshInput,
   KernelStandardTextureInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   bakeEquirectCubemapPayload,
   buildCompleteStandardMaterialInput,

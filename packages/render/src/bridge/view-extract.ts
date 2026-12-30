@@ -418,11 +418,11 @@ function readCameraPostEffectsInto(
       compensationEv,
       temperature,
       tint,
-      rangeEv: isAuto
-        ? [
-            arrEl(read, entity, camTok, 'rangeEv', 0, -8),
-            arrEl(read, entity, camTok, 'rangeEv', 1, 8),
-          ]
+      minBrightness: isAuto
+        ? (read.getFieldValue(entity, camTok, 'minBrightness') ?? -8)
+        : undefined,
+      maxBrightness: isAuto
+        ? (read.getFieldValue(entity, camTok, 'maxBrightness') ?? 8)
         : undefined,
       rates: isAuto
         ? [arrEl(read, entity, camTok, 'rates', 0, 3), arrEl(read, entity, camTok, 'rates', 1, 1)]
@@ -521,10 +521,6 @@ function applyCameraBaseAndPostFields(
   h: number,
   postProcessQuality: RenderQualityBudgets['postProcess'],
 ): void {
-  const whitePoint = read.getFieldValue(entity, camTok, 'whitePoint');
-  if (typeof whitePoint === 'number' && Number.isFinite(whitePoint) && whitePoint > 0) {
-    out.whitePoint = whitePoint;
-  }
   const outputGamma = read.getFieldValue(entity, camTok, 'outputGamma');
   if (typeof outputGamma === 'number' && Number.isFinite(outputGamma) && outputGamma > 0) {
     out.outputGamma = Math.max(1, outputGamma);
@@ -562,7 +558,7 @@ function applyCameraBaseAndPostFields(
     gaussianBloomTier(read.getFieldValue(entity, camTok, 'bloomGaussianTier')),
     read.getFieldValue(entity, camTok, 'colorLut'),
     read.getFieldValue(entity, camTok, 'colorLutStrength'),
-    read.getFieldValue(entity, camTok, 'temperature') ?? 6504,
+    read.getFieldValue(entity, camTok, 'temperature') ?? 6500,
     read.getFieldValue(entity, camTok, 'tint') ?? 0,
     w,
     h,
@@ -886,7 +882,6 @@ function buildDirectionalRecord(
     depthBias: read.getFieldValue(entity, dl, 'depthBias'),
     normalBias: read.getFieldValue(entity, dl, 'normalBias'),
     shadowFilter: read.getFieldValue(entity, dl, 'shadowFilter'),
-    shadowAngularRadius: read.getFieldValue(entity, dl, 'shadowAngularRadius'),
     sourceAngle: read.getFieldValue(entity, dl, 'sourceAngle'),
     maxPenumbraTexels: read.getFieldValue(entity, dl, 'maxPenumbraTexels'),
   };
@@ -1286,10 +1281,18 @@ function extractFog(world: World): KernelStandardFogInput | undefined {
         heightFalloff: read.getFieldValue(entity, comp.Fog, 'heightFalloff') ?? 0,
         near: read.getFieldValue(entity, comp.Fog, 'near') ?? 0,
         far: read.getFieldValue(entity, comp.Fog, 'far') ?? 0,
+        startDistance: read.getFieldValue(entity, comp.Fog, 'startDistance') ?? 0,
         maxOpacity: read.getFieldValue(entity, comp.Fog, 'maxOpacity') ?? 0,
-        skyOpacity: read.getFieldValue(entity, comp.Fog, 'skyOpacity') ?? 0,
         cutoffDistance: read.getFieldValue(entity, comp.Fog, 'cutoffDistance') ?? 0,
-        sunScatter: read.getFieldValue(entity, comp.Fog, 'sunScatter') ?? 0,
+        directionalInscatteringLuminance: readVec3OrDefault(
+          read,
+          entity,
+          comp.Fog,
+          'directionalInscatteringLuminance',
+          0,
+          0,
+          0,
+        ),
         directionalInscatteringExponent:
           read.getFieldValue(entity, comp.Fog, 'directionalInscatteringExponent') ?? 4,
         directionalInscatteringStartDistance:

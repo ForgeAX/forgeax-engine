@@ -13,6 +13,7 @@
     "unavailable": "场景树不可用",
     "loadErrorDescription": "无法加载场景层级，请查看错误通知。",
     "filterByType": "按类型筛选",
+    "showInternalEcs": "显示内部 ECS",
     "clearFilters": "清除筛选",
     "displaySettings": "显示设置",
     "searchPlaceholder": "搜索名称/类型",

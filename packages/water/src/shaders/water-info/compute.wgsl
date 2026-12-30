@@ -1,6 +1,5 @@
-__FX_RTPL_0__
 #ifdef WATER_INFO_FINALIZE
-@group(0) @binding(2) var out_info: texture_storage_2d<__FX_RTPL_1__, write>;
+@group(0) @binding(2) var out_info: texture_storage_2d<WATER_STORAGE_FORMAT, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -12,7 +11,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   textureStore(out_info, p, eval_water_info_finalize(p, size));
 }
 #else
-@group(0) @binding(4) var out_info: texture_storage_2d<__FX_RTPL_1__, write>;
+@group(0) @binding(4) var out_info: texture_storage_2d<WATER_STORAGE_FORMAT, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {

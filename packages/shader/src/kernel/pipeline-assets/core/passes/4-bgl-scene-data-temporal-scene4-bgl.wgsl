@@ -1,10 +1,5 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-__FX_TPL_2__
-__FX_TPL_3__
 
 @fragment
 fn fs_temporal(in: VsOut) -> @location(0) vec4<f32> {

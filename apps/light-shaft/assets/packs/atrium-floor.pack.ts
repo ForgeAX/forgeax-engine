@@ -142,7 +142,7 @@ function deck() {
 function planter() {
   const rim = new Surface(),
     turf = new Surface();
-  // Low flush bolted metallic architectural ring matching UE5 Ref Fig 2.
+  // Low flush bolted metallic architectural ring around the central planter.
   const profile = [
     [2.80, 0.02],
     [2.80, 0.095],
@@ -172,7 +172,7 @@ function planter() {
     });
   }
 
-  // Left & right flanking curved recessed floor trim inlays seen on the wood deck in UE5 Ref Fig 2!
+  // Left & right flanking curved recessed floor trim inlays on the wood deck.
   for (const [cx, cz, rIn, rOut, a0, a1] of [
     [7.45, 3.65, 2.55, 2.84, 1.95, 4.05],
     [-7.45, 3.65, 2.55, 2.84, -0.90, 1.15],
@@ -199,7 +199,7 @@ function planter() {
 
 function stones() {
   const stone = new Surface();
-  // Pale weathered limestone boulders positioned cleanly around the grassy mound (1:1 UE5 Ref Fig 2).
+  // Pale weathered limestone boulders positioned cleanly around the grassy mound.
   const cols = 34,
     rows = 20;
   for (const [cx, cy, cz, w, h, d] of [
@@ -306,7 +306,7 @@ export default definePack({
   name: 'Atrium / Hardwood and planted island',
   build() {
     const out: Assets = {};
-    // Rich warm amber-teak / reddish-mahogany hardwood planks matching UE 5.7 Ref Fig 2.
+    // Rich warm amber-teak / reddish-mahogany hardwood planks for the atrium deck.
     surface(out, id, 'wood', 0.52, (u, v, x, y) => {
       const b = Math.floor(u * 8),
         s = fract(u * 8),

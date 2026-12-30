@@ -24,7 +24,11 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(0) var<uniform> u_taa: TaaUniforms;
 @group(0) @binding(1) var t_curr: texture_2d<f32>;
 @group(0) @binding(2) var t_hist: texture_2d<f32>;
-@group(0) @binding(3) var t_depth: __FX_TPL_0__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(3) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(3) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(4) var s_lin: sampler;
 
 fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
@@ -72,7 +76,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(curr_rgb, curr_rgba.a);
   }
 
-  let d_dims = __FX_TPL_1__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
   var closest_depth = textureLoad(t_depth, dp, 0);
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {

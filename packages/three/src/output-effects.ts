@@ -46,7 +46,7 @@ const assertRange = (value: number, low: number, high: number, message: string):
 export function resolveThreeOutputEffects(options: ThreeOutputEffectsOptions): ThreeOutputEffects {
   const { lens, ...fx } = options;
   assertRange(
-    fx.temperature ?? 6504,
+    fx.temperature ?? 6500,
     1000,
     40000,
     'Camera temperature must be finite in [1000, 40000]',

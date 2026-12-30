@@ -2203,12 +2203,12 @@ it('projects frozen GiDiagnostics across inspect-result and configuration-result
         ok: true,
         value: {
           gi: {
-            requestedMode: 'lumen-hwrt',
-            effectiveMode: 'lumen-hwrt',
+            requestedMode: 'dynamic-gi',
+            effectiveMode: 'dynamic-gi',
             gather: 'screen-probe',
             fallbackReason: null,
             active: true,
-            activePasses: ['lumen-hwrt.probe-trace'],
+            activePasses: ['dynamic-gi.probe-trace'],
           },
         },
       },
@@ -2216,19 +2216,19 @@ it('projects frozen GiDiagnostics across inspect-result and configuration-result
     expect((await pendingInspect).ok).toBe(true);
     const activeGi = source.readGiDiagnostics();
     expect(activeGi).toEqual({
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       gather: 'screen-probe',
       fallbackReason: null,
       active: true,
-      activePasses: ['lumen-hwrt.probe-trace'],
+      activePasses: ['dynamic-gi.probe-trace'],
     });
     expect(Object.isFrozen(activeGi)).toBe(true);
     expect(Object.isFrozen(activeGi?.activePasses)).toBe(true);
 
     const offPlan = resolveEngineStartup(
       {
-        settings: { rendering: { gi: { mode: 'lumen-hwrt', gather: 'screen-probe' } } },
+        settings: { rendering: { gi: { mode: 'dynamic-gi', gather: 'screen-probe' } } },
         quality: {
           base: { kind: 'preset', preset: 'high' },
           groups: { globalIllumination: 'off' },

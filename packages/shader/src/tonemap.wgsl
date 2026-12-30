@@ -132,10 +132,9 @@ fn srgbToLinearEotf(color : vec3<f32>) -> vec3<f32> {
   return select(high, low, color <= vec3<f32>(0.04045));
 }
 
-// A display LUT maps sRGB-encoded colour to sRGB-encoded colour, indexed at texel
-// centres: UE PostProcessCombineLUTs.usf:200-202 (LinearToSrgb, then c * 15/16 + 0.5/16)
-// and the (N - 1) / N, 0.5 / N scale and offset of PostProcessTonemap.usf:187-188,209.
-// The result returns to linear as at PostProcessCombineLUTs.usf:224.
+// A 3D display LUT maps sRGB-encoded colour to sRGB-encoded colour, sampled at texel
+// centres using the standard `(N - 1) / N` scale and `0.5 / N` half-texel offset so
+// boundary values [0, 1] align with the first and last LUT nodes before decoding back to linear.
 fn sampleOutputLut(linearColor : vec3<f32>) -> vec3<f32> {
   let size = f32(textureDimensions(outputLut).x);
   let encoded = linearToSrgbOetf(saturate(linearColor));

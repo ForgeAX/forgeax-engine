@@ -99,3 +99,52 @@ export function numericFieldBounds(field: PackDraftField): NumericFieldBounds | 
   const unit = typeof meta.unit === 'string' && meta.unit.trim() ? meta.unit.trim() : undefined;
   return { min, max, step: rawStep > 0 ? rawStep : 0.01, ...(unit ? { unit } : {}) };
 }
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function formatCauseLocation(record: Record<string, unknown>): string | undefined {
+  const location = nonEmptyString(record.location);
+  if (location) return location;
+  const file = nonEmptyString(record.file);
+  if (!file) return undefined;
+  return [file, record.line, record.column].filter(value => value !== undefined && value !== '').join(':');
+}
+
+function formatCauseText(cause: unknown, depth = 0): string {
+  if (depth > 3 || cause == null) return '';
+  if (typeof cause === 'string') return cause.trim();
+  if (cause instanceof Error) return cause.message.trim();
+  if (typeof cause !== 'object') return String(cause);
+  const record = cause as Record<string, unknown>;
+  const parts: string[] = [];
+  const location = formatCauseLocation(record);
+  if (location) parts.push(location);
+  const body = nonEmptyString(record.reason) ?? nonEmptyString(record.message) ?? nonEmptyString(record.hint);
+  if (body) parts.push(body);
+  const nested = record.cause === undefined ? '' : formatCauseText(record.cause, depth + 1);
+  if (nested && !parts.some(part => part.includes(nested))) parts.push(nested);
+  return parts.join(': ');
+}
+
+export function formatParameterErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (!error || typeof error !== 'object') return String(error);
+  const record = error as Record<string, unknown>;
+  const detail = record.detail && typeof record.detail === 'object' ? record.detail as Record<string, unknown> : undefined;
+  const code = nonEmptyString(record.code);
+  const expected = nonEmptyString(record.expected);
+  const cause = formatCauseText(detail?.reason ?? detail?.cause ?? record.cause);
+  const hint = nonEmptyString(record.hint);
+  const headline = [code, cause].filter(Boolean).join(': ');
+  if (headline) {
+    const extra = [
+      expected && !headline.includes(expected) ? `expected ${expected}` : '',
+      hint && !headline.includes(hint) ? hint : '',
+    ].filter(Boolean);
+    return extra.length ? `${headline} (${extra.join('; ')})` : headline;
+  }
+  if (hint) return expected ? `${code ? `${code}: ` : ''}${hint} (expected ${expected})` : hint;
+  return nonEmptyString(record.message) ?? String(error);
+}

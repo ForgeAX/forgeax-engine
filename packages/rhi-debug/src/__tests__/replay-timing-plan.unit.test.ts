@@ -108,7 +108,7 @@ describe('planReplaySkip', () => {
         {
           handleId: 'cp:1',
           kind: 'pipeline',
-          create: { desc: { label: 'kernel.lumen-hwrt.sp-gather.compute' } },
+          create: { desc: { label: 'kernel.dynamic-gi.sp-gather.compute' } },
           initialData: [],
         },
         {

@@ -18,6 +18,7 @@ import {
   buildClusterLod,
   createCurvedIrregularBridgeMesh,
 } from '../../../../import/src/cluster-lod/index';
+import { clusterLodStreamingPlugin } from '../../cluster-lod/plugin';
 import { Camera, perspective } from '../../components/camera';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { DirectionalLight, Materials, MeshFilter, MeshRenderer } from '../../index';
@@ -63,7 +64,7 @@ describe.skipIf(SKIP_DAWN)(
     it('boots from FXCR root pack without full .clod, holds coarse span across B+A arrival & C request-pause / retry-x2 / upload-pending-confirm, switches atomically on C confirm with zero co-depth overdraw, falls back cleanly on B eviction, and fails closed on coarse+fine duplicate overlap', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
-        renderPlugins: [standard3dBrowserPlugin()],
+        renderPlugins: [standard3dBrowserPlugin(), clusterLodStreamingPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

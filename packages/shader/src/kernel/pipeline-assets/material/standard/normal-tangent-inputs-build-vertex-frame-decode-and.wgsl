@@ -3,4 +3,8 @@
   var local_n = _tf.normal;
   let raw_tangent = _tf.tangent;
   let has_vcolor = false;
-  let v_rgba = __FX_TPL_0__;
+#ifdef STD_HAS_VERTEX_COLOR
+  let v_rgba = vcolor_in;
+#else
+  let v_rgba = vec4<f32>(1.0);
+#endif

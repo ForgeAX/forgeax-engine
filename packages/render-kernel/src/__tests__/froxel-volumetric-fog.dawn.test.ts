@@ -1,8 +1,8 @@
 // Real Dawn GPU tests for the canonical 4-pass FroxelVolumetricFogFeature (`volume/*.wgsl`):
 // 1. Canonical 4 passes (`volume-inject`, `volume-integrate`, `volume-temporal`, `volume-composite`)
-//    and explicit `before`/`after` ordering (AFTER OIT/VFX/Water, BEFORE DoF/TAA/TSR).
+//    and explicit `before`/`after` ordering (AFTER OIT/VFX/Water, BEFORE DoF/TAA/TemporalUpscaler).
 // 2. Light Function Atlas evaluation inside volumetric froxels (`volume-integrate.wgsl`).
-// 3. Pre-cutover UE5 optimizations: PR #4077 frustum culling, PR #4087 projected AABB scissor rect,
+// 3. Pre-cutover optimizations: PR #4077 frustum culling, PR #4087 projected AABB scissor rect,
 //    PR #4053/#4058/#4071 profile-selected 2/4/8-tap composite reconstruction.
 // 4. Persistent temporal history reclamation via `trimPoolTextures()` (iOS 6 GB memory safety).
 
@@ -880,7 +880,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
     }
   });
 
-  it('adds UE 5.9 isotropic SkyLight ambient in-scattering in shadowed volumes on real Dawn GPU', async () => {
+  it('adds isotropic SkyLight ambient in-scattering in shadowed volumes on real Dawn GPU', async () => {
     const kernel = await createDawnKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
@@ -956,7 +956,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
     }
   });
 
-  it('injects physical Atmosphere + Skylight ambient inscattering when frame.skylight is zeroed (UE 5.9 VolumetricFog.usf)', async () => {
+  it('injects physical Atmosphere + Skylight ambient inscattering when frame.skylight is zeroed', async () => {
     const kernel = await createDawnKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
@@ -1090,7 +1090,7 @@ describe('FroxelVolumetricFogFeature canonical 4-pass pipeline (Dawn GPU)', () =
     }
   });
 
-  it('preserves volumetric fog temporal history across in-place Light Function revision updates (UE 5.9.0 VolumetricFog.cpp:331)', async () => {
+  it('preserves volumetric fog temporal history across in-place Light Function revision updates', async () => {
     const kernel = await createDawnKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,

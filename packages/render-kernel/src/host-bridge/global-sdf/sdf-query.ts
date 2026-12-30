@@ -1,5 +1,6 @@
+import { composeWgslModules } from '@forgeax/engine-shader';
 import { RENDER_SDF_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-sdf';
-import { kernelMat4Invert } from '@forgeax/engine-shader/kernel-srp';
+import { kernelMat4Invert } from '@forgeax/engine-shader/kernel-frame';
 import { ok, type Result } from '@forgeax/engine-types';
 import { type RayReferenceError, rayReferenceFailure } from './scene.js';
 import { packGeometricField, SdfFieldUpload } from './sdf-field-storage.js';
@@ -45,10 +46,10 @@ export function sdfInstanceKey(instance: SdfMeshInstance): string {
 }
 
 export const SDF_INSTANCE_STRIDE = 144;
-export const SDF_SAMPLE_WGSL = RENDER_WGSL_ASSETS['raytracing/sdf-query/sdf-sample'].replaceAll(
-  '__FX_RTPL_0__',
-  String(SDF_INSTANCE_WGSL),
-);
+export const SDF_SAMPLE_WGSL = composeWgslModules([
+  SDF_INSTANCE_WGSL,
+  RENDER_WGSL_ASSETS['raytracing/sdf-query/sdf-sample'],
+]);
 
 function isApproxIdentity(m: Float32Array, eps: number): boolean {
   for (let i = 0; i < 16; i += 1) {

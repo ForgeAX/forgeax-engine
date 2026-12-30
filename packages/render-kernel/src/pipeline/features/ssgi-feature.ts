@@ -20,4 +20,4 @@ export {
   type SsgiKernelFeatureOptions,
   type SsgiPassConfig,
   type SsgiTraceUniformInput,
-} from '@forgeax/engine-shader/srp-ssgi';
+} from '@forgeax/engine-shader/feature-ssgi';

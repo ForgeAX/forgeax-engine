@@ -4,7 +4,7 @@ import {
   addVirtualShadowMapPasses,
   RendererVirtualShadowMapState,
   resolveVirtualShadowMapTopologyOverlay,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/feature-vsm';
 import type {} from '../graph/render-plugin-host.js';
 
 export const vsmPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

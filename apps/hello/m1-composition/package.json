@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Headless M1 Living World composition journey for ECS schedules, state, input, hierarchy, multi-world, plugins, and App error fan-out.",
+  "description": "Headless M1 Living World assembly journey for ECS schedules, state, input, hierarchy, multi-world, plugins, and App error fan-out.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",

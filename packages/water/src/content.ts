@@ -149,7 +149,7 @@ const vec3Param = (name: string, def: readonly [number, number, number]): Materi
   default: Object.freeze([...def]),
 });
 
-//  underwater post-process volume material V7 binary byte-truth parameters in SI units (m, m/s, m^-1).
+// Default underwater post-process volume optical & lens parameters in SI units (m, m/s, m^-1).
 const UNDERWATER_POST_PROCESS_PARAMETERS: readonly MaterialParameter[] = Object.freeze([
   vec3Param('absorptionPerM', [1 / 3, 1 / 15, 2 / 75]),
   f32Param('fogPerM', 0.02),
@@ -170,7 +170,7 @@ const UNDERWATER_POST_PROCESS_PARAMETERS: readonly MaterialParameter[] = Object.
   f32Param('velocityToMaskWavesMps', 1.0),
 ]);
 
-/**  `DrawWaterInfo` orthographic WaterInfo capture material asset. */
+/** Builds the orthographic WaterInfo capture material asset. */
 export function buildWaterInfoMaterialAsset(): MaterialAsset {
   const asset: MaterialAsset = {
     kind: 'material',
@@ -193,7 +193,7 @@ export function buildWaterInfoMaterialAsset(): MaterialAsset {
   return asset;
 }
 
-/**  `underwater post-process volume material` post-process volume material asset (V7 byte-truth). */
+/** Builds the default underwater post-process volume material asset. */
 export function buildUnderwaterPostProcessMaterialAsset(): MaterialAsset {
   const values: Record<string, MaterialValue> = {};
   for (const param of UNDERWATER_POST_PROCESS_PARAMETERS) {

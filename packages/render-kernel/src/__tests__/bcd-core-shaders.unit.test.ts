@@ -38,8 +38,8 @@ import {
   WGSL_KERNEL_UNIFORM_UNLIT_OIT,
 } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
-import * as deferredVisibleSurface from '../../../shader/src/kernel-srp/deferred-visible-surface.js';
-import * as forwardScreenShadow from '../../../shader/src/kernel-srp/forward-screen-shadow.js';
+import * as deferredVisibleSurface from '../../../shader/src/kernel-frame/deferred-visible-surface.js';
+import * as forwardScreenShadow from '../../../shader/src/kernel-frame/forward-screen-shadow.js';
 import * as shaders from '../pipeline/shaders.js';
 import {
   buildKernel4BglCustomDeferredGbufferWgsl,

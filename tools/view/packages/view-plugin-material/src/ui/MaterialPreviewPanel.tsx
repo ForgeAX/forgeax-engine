@@ -14,7 +14,7 @@ import {
   selectWorkspaceResourceSubject,
 } from '@forgeax/view-workspace-core/resource-open';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
-import { VIEW_WORKSPACE_TAB_ID, type MaterialPreviewMesh, type MaterialPreviewState, type ViewportOutputInspection, type ViewportOutputMode } from '@forgeax/view-workspace-core/contract';
+import { VIEW_WORKSPACE_TAB_ID, type MaterialPreviewBackdrop, type MaterialPreviewMesh, type MaterialPreviewState, type ViewportOutputInspection, type ViewportOutputMode } from '@forgeax/view-workspace-core/contract';
 import { createWorkspaceObservation, createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
 import {
   previewShouldCapture,
@@ -357,6 +357,19 @@ function LivePreview({
       .finally(() => { if (!signal.aborted) { busyRef.current = false; setRestoring(false); } });
   };
 
+  const changeBackdrop = (backdrop: MaterialPreviewBackdrop) => {
+    const target = preview?.target, signal = observationRef.current?.signal;
+    if (!target || !material || material.backdrop === backdrop || busyRef.current || !signal || signal.aborted) return;
+    busyRef.current = true; setRestoring(true); setRestoreError('');
+    void Promise.resolve(rotationRef.current?.settle()).then(() => controllerRef.current?.finish?.())
+      .then(() => { signal.throwIfAborted(); return client.call<MaterialPreviewState>('preview.material.set', {
+        targetId: target.targetId, targetGeneration: target.generation, backdrop,
+      }, { signal }); })
+      .then(info => { if (!signal.aborted) setMaterial(info); })
+      .catch(error => { if (!signal.aborted) setRestoreError(error instanceof Error ? error.message : String(error)); })
+      .finally(() => { if (!signal.aborted) { busyRef.current = false; setRestoring(false); } });
+  };
+
   const changeOutput = (mode: ViewportOutputMode) => {
     const target = preview?.target, signal = observationRef.current?.signal;
     if (!target || outputPending || !signal || signal.aborted) return;
@@ -483,7 +496,7 @@ function LivePreview({
             onClick={restoreView}
           />
         </Tooltip>
-        <MaterialPreviewMeshControls mesh={material?.mesh} disabled={!material || restoring || Boolean(activeFailure)} onChange={changeMesh} />
+        <MaterialPreviewMeshControls mesh={material?.mesh} backdrop={material?.backdrop} disabled={!material || restoring || Boolean(activeFailure)} onChange={changeMesh} onBackdropChange={changeBackdrop} />
         <ViewportOutputMenu
           value={outputInspection?.requestedMode ?? 'lit'}
           busy={outputPending}

@@ -8,7 +8,7 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import { KernelViewportOutputController } from '../host-bridge/viewport-output.js';

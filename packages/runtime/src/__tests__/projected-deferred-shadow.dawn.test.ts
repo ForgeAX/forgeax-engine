@@ -12,7 +12,7 @@ let fixture: Awaited<ReturnType<typeof createCurvedShadowReceiverFixture>>;
 
 beforeAll(async () => {
   const manifest = shaderPublicationUrl(
-    await buildEngineShaderTemplateManifest({ hdrpSsao: false }),
+    await buildEngineShaderTemplateManifest({ screenSsao: false }),
   );
   fixture = await createCurvedShadowReceiverFixture(target.canvas, manifest, {
     sourceHead: 'fixture:projected-deferred-shadow',

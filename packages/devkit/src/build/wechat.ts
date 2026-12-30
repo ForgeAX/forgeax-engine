@@ -18,6 +18,7 @@ import { hostStartupScript, nativeStartupDocument } from '../host/startup-source
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
+import { resolveProjectBuildClosure } from './closure.js';
 import {
   emitNativeUiFonts,
   nativeGameSource,
@@ -109,7 +110,23 @@ export async function prepareWechatBuild(
       Boolean(glxSdk),
     ),
   );
-  await writeFile(resolve(generated, 'wechat-game.ts'), nativeGameSource('wechat', physics, facts));
+  await writeFile(
+    resolve(generated, 'wechat-game.ts'),
+    nativeGameSource(
+      'wechat',
+      physics,
+      facts,
+      resolveProjectBuildClosure({
+        projectRoot: facts.root,
+        target: 'wechat',
+        serving: false,
+        appOptions,
+        facts,
+        sourceInventory: inventory,
+        authoredPacks,
+      }),
+    ),
+  );
   await writeFile(
     resolve(generated, 'wechat-programs.ts'),
     await staticPackProgramsSource(facts, inventory, {
@@ -313,10 +330,18 @@ export const create = (native,canvas) => createWechatGlx(native,canvas,factory);
   return { plugin, entry };
 }
 
+export interface WriteWechatProjectOptions {
+  /** Brotli compression quality (0-11). Defaults to 11 for release builds. */
+  readonly brotliQuality?: number;
+  /** Skip re-compressing already-compressed `.bin` payloads (analysis estimation only). */
+  readonly skipBinCompression?: boolean;
+}
+
 export async function writeWechatProject(
   facts: ProjectFacts,
   options: BuildOptions,
   outDir: string,
+  writeOptions: WriteWechatProjectOptions = {},
 ) {
   await mkdir(outDir, { recursive: true });
   const presentation = await consumeStartupPresentation(outDir);
@@ -336,16 +361,20 @@ export async function writeWechatProject(
   );
   for (const entry of entries) await rm(resolve(outDir, entry), { recursive: true });
   const compress = promisify(brotliCompress);
-  const resources = player.manifest.artifacts.flatMap(({ path }) =>
-    path.endsWith('.js') ? [] : [resolve(payload, path)],
-  );
+  const brotliQuality = writeOptions.brotliQuality ?? 11;
+  const skipBinCompression = writeOptions.skipBinCompression === true;
+  const resources = player.manifest.artifacts.flatMap(({ path }) => {
+    if (path.endsWith('.js')) return [];
+    if (skipBinCompression && path.endsWith('.bin')) return [];
+    return [resolve(payload, path)];
+  });
   // Four independent files bound native compression memory without serializing the package.
   for (let start = 0; start < resources.length; start += 4)
     await Promise.all(
       resources.slice(start, start + 4).map(async (path) => {
         const source = await readFile(path);
         const compressed = await compress(source, {
-          params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
+          params: { [constants.BROTLI_PARAM_QUALITY]: brotliQuality },
         });
         await writeFile(`${path}.br`, compressed);
         await rm(path);

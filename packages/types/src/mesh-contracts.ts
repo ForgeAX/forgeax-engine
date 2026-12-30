@@ -269,7 +269,7 @@ export interface MeshCardLayout {
   readonly cards: readonly MeshCardProjection[];
   /** Hash of one 0/1 sidedness byte per source triangle. */
   readonly sidednessDigest: string;
-  /** True when at least one quarter of source triangles are two-sided (UE foliage fitting hint). */
+  /** True when at least one quarter of source triangles are two-sided (foliage card fitting hint). */
   readonly mostlyTwoSided?: boolean;
   readonly sampling: {
     readonly resolution: number;

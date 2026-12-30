@@ -126,7 +126,7 @@ function findWaterShadersFromAncestors(startDir: string): string | undefined {
   }
 }
 
-/** UE 5.8 WaterModule.cpp:21 `AddShaderSourceDirectoryMapping("/Plugin/Water", PluginShaderDir)` equivalent. */
+/** `AddShaderSourceDirectoryMapping("/Plugin/Water", PluginShaderDir)` equivalent. */
 export function waterShaderSrcDir(): string {
   const req = createRequire(import.meta.url);
   try {
@@ -215,7 +215,7 @@ const ENGINE_IMPORT_FILES = {
   'forgeax_atmosphere::coordinates': 'atmosphere-coordinates.wgsl',
   'forgeax_atmosphere::table_kernels': 'atmosphere-table-kernels.wgsl',
   'forgeax_cloud::shadow': 'cloud/shadow.wgsl',
-  'forgeax_hdrp::ssao': 'hdrp-ssao.wgsl',
+  'forgeax_screen::ssao': 'screen-ssao.wgsl',
   'forgeax_pbr::standard_lighting': 'standard-lighting.wgsl',
   'forgeax_pbr::planar_reflection': 'planar-reflection.wgsl',
   'forgeax_pbr::gbuffer': 'standard-gbuffer.wgsl',
@@ -415,8 +415,8 @@ export async function loadEngineShaderEntries(readText = readShaderText) {
     ),
     atmosphereLuts: readEntry('atmosphere-luts.wgsl', undefined, ATMOSPHERE_DEFINES),
     atmosphereCompose: readEntry('atmosphere-compose.wgsl', undefined, ATMOSPHERE_DEFINES),
-    hdrpSsao: readCompactGBufferEntry('hdrp-ssao.wgsl'),
-    hdrpGtaoCompute: readGBufferEntry('hdrp-gtao-compute.wgsl'),
+    screenSsao: readCompactGBufferEntry('screen-ssao.wgsl'),
+    screenGtaoCompute: readGBufferEntry('screen-gtao-compute.wgsl'),
     lightTextureResampleCompute: readEntry(
       'light-texture-resample-compute.wgsl',
       'forgeax::engine-light-texture-resample-compute',

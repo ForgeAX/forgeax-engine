@@ -1,6 +1,6 @@
 #define_import_path forgeax_atmosphere::compose
 #import forgeax_view::common::{View, FullscreenOutput, fullscreen_triangle, clampLinearHdr, view_atmosphere_aerial_enabled, view_atmosphere_fast_ap_depth, view_atmosphere_affects_height_fog}
-#import forgeax_view::fog::{FogSample, HeightFogLights, height_fog_lit, height_fog_from_eye}
+#import forgeax_view::fog::{FogSample, HeightFogLights, height_fog_with_start, height_fog_from_eye}
 #import forgeax_atmosphere::optics::{AtmosphereTransport, atmosphere_solar_transmittance}
 #import forgeax_atmosphere::coordinates::{atmosphere_view_ray}
 #import forgeax_atmosphere::sampling::{atmosphere_aerial_sample, atmosphere_aerial_sample_packed_tables, atmosphere_fast_aerial_sample, atmosphere_fast_aerial_coordinate, atmosphere_fast_finish}
@@ -39,28 +39,20 @@ fn atmosphere_surface(input:FullscreenOutput)->AtmosphereSurface{
   return AtmosphereSurface(projected.xyz/projected.w,z);
 }
 // Fullscreen atmosphere-compose views never run SSR and pack
-// (Fog.sunScatter, eye density, cutoff in metres, frame PreExposure) in View tail float offsets 324..327.
-fn atmosphere_fog_sun_scatter_strength() -> f32 { return max(v.ssrQuality.x, 0.0); }
+// (reserved, eye density, cutoff in metres, frame PreExposure) in View tail float offsets 324..327,
+// and (directionalInscatteringColor.rgb, hasPrimary) in subsurfaceProfiles[0] (floats 328..331).
 fn atmosphere_pre_exposure() -> f32 { return select(1.0, v.ssrQuality.w, v.ssrQuality.w > 0.0); }
-fn atmosphere_fog_sun_scatter(world: vec3<f32>, solar: vec3<f32>) -> vec3<f32> {
-  let strength = atmosphere_fog_sun_scatter_strength();
-  let towards = world - v.cameraPos;
-  var ray = towards / max(length(towards), 0.00001);
-  if v.temporalProjection.z > 0.5 {
-    ray = -normalize(vec3<f32>(v.worldViewProj[0].z, v.worldViewProj[1].z, v.worldViewProj[2].z));
-  }
-  return v.lightColor * solar * pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0) * strength;
-}
 fn atmosphere_fog_lights() -> HeightFogLights {
-  // packAtmosphereComposeViewUniform supplies these two rows for the
-  // secondary light instead of SSR history in this full-screen view.
-  return HeightFogLights(vec4f(-v.lightDir,atmosphere_fog_sun_scatter_strength()),
-    v.groundSolar,v.temporalPreviousCameraPos,v.ssrParams);
+  // packAtmosphereComposeViewUniform supplies these rows for directional height-fog
+  // inscattering instead of SSR history / subsurface profile IDs in this fullscreen view.
+  let dirColor = bitcast<vec4<f32>>(v.subsurfaceProfiles[0]);
+  return HeightFogLights(vec4f(-v.lightDir, dirColor.w),
+    v.groundSolar, v.temporalPreviousCameraPos, v.ssrParams, vec4f(dirColor.rgb, 0.0));
 }
 fn atmosphere_fog_source()->vec3<f32> {
   var source=v.fogColorDensity.rgb;
   if view_atmosphere_affects_height_fog(v) {
-    // HeightFogCommon.ush: distant sky light is independent of directional scatter.
+    // Distant sky light is independent of directional scatter.
     source+=textureLoad(distant,vec2<i32>(0),0).rgb * v.groundSolar.w;
   }
   return source;
@@ -74,27 +66,11 @@ fn atmosphere_combine(world:vec3<f32>,depth:f32,air:AtmosphereTransport)->Atmosp
     let rayAlign=dot(world-v.cameraPos,clipPlane.xyz);
     if (camSide<0.0 && rayAlign<=0.0) || (camSide>0.0 && rayAlign>=0.0) {return air;}
   }
-  var source=atmosphere_fog_source();
-  // Linear/exp2 are separate, non-height fog laws with an authored sun lobe.
-  if (v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0) && atmosphere_fog_sun_scatter_strength()>0.0 {
-    var solar=vec3<f32>(1.0);
-    if view_atmosphere_affects_height_fog(v) {
-      let ground=vec3<f32>(0.0,v.atmosphere.originRadius.w+0.001,0.0);
-      solar=atmosphere_solar_transmittance(v.atmosphere,ground,normalize(-v.lightDir),transmittance,filtering);
-    }
-    source+=atmosphere_fog_sun_scatter(world,solar);
-  }
-  return atmosphere_apply_fog(height_fog_lit(v,world,source,atmosphere_fog_lights()),depth,air);
+  let source=atmosphere_fog_source();
+  return atmosphere_apply_fog(height_fog_with_start(v,world,source,atmosphere_fog_lights(),v.surfaceMipBias.x),depth,air);
 }
 fn atmosphere_apply_fog(sample:FogSample,depth:f32,air:AtmosphereTransport)->AtmosphereTransport {
-  var fog=sample;
-  // Fog.skyOpacity scales the fog opacity on background pixels only; 1 keeps
-  // the physical distant fog, 0 leaves the sky exactly unfogged.
-  if depth<=0.0 && v.fogSky.x<1.0 {
-    let s=saturate(v.fogSky.x);
-    fog=FogSample(fog.inscatter*s,1.0-(1.0-fog.transmittance)*s);
-  }
-  return AtmosphereTransport(fog.inscatter+fog.transmittance*air.luminance,fog.transmittance*air.transmittance);
+  return AtmosphereTransport(sample.inscatter+sample.transmittance*air.luminance,sample.transmittance*air.transmittance);
 }
 fn transport(input:FullscreenOutput)->AtmosphereTransport {
   let surface=atmosphere_surface(input);

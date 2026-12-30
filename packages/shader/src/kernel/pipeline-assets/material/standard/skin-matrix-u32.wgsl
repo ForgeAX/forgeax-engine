@@ -8,7 +8,7 @@
       s_skin_joints[base_j + joints.y] * weights.y +
       s_skin_joints[base_j + joints.z] * weights.z +
       s_skin_joints[base_j + joints.w] * weights.w;
-__FX_TPL_0__
+STD_SKIN_DUAL_QUAT_STMT
     let w_sum = weights.x + weights.y + weights.z + weights.w;
     if (w_sum > 1e-5) {
       skin_mat = obj.world * blended;

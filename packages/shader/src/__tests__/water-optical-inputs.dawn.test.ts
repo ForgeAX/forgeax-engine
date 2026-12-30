@@ -280,8 +280,11 @@ it('SLW temporal variants pack animated vs frozen clip motion and enforce minimu
     /^#define_import_path[^\n]*\n/m,
     '',
   );
+  expect(slwPrograms.deferredCompactTemporalWgsl).toContain('packSceneTemporalV1(');
+  expect(slwPrograms.deferredCompactTemporalWgsl).toContain('in.sm_v3,');
+  expect(slwPrograms.deferredCompactTemporalWgsl).toContain('in.sm_v4,');
   expect(slwPrograms.deferredCompactTemporalWgsl).toContain(
-    'packSceneTemporalV1(in.slw_curr_clip, in.slw_prev_clip, u_view.ssr_proj_meta, clamp(max(_slw_opa, 0.25), 0.0, 1.0))',
+    'clamp(max((*sm).opa, 0.25), 0.0, 1.0)',
   );
   try {
     const values = await dispatch(
@@ -534,7 +537,7 @@ fn ssrClipUv(clip: vec4f) -> vec2f {
   }
 });
 
-it('SLW sky diffuse irradiance and 6-axis distant sky scattered luminance resolve SH/IBL, probe blend, Lumen GI, and dark-night zeroing', async () => {
+it('SLW sky diffuse irradiance and 6-axis distant sky scattered luminance resolve SH/IBL, probe blend, DynamicGi GI, and dark-night zeroing', async () => {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('Water sky irradiance regression requires Dawn');
   const device = await adapter.requestDevice();
@@ -632,7 +635,7 @@ ${functionSource(slwPrograms.forwardWgsl, 'slwResolveSkyDiffuseIrradiance')}
     expect(actual[8]).toBeCloseTo(0.6 * 2, 5);
     expect(actual[9]).toBeCloseTo(0.9 * 2, 5);
     expect(actual[10]).toBeCloseTo(1.2 * 2, 5);
-    // probe blend 0.25 with [1,1,1], then Lumen GI blend 0.5 with [2,2,2]
+    // probe blend 0.25 with [1,1,1], then DynamicGi GI blend 0.5 with [2,2,2]
     for (const [axis, shVal] of [0.6, 0.9, 1.2].entries()) {
       const envIrr = shVal * 2 * 0.75 + 1.0 * 0.25;
       const finalIrr = envIrr * 0.5 + 2.0 * 0.5;
@@ -652,7 +655,7 @@ ${functionSource(slwPrograms.forwardWgsl, 'slwResolveSkyDiffuseIrradiance')}
   }
 });
 
-it('SLW applies UE 5.8 0.5/256 Gather UV bias and linear scene-depth bilateral weights to color and depth', async () => {
+it('SLW applies 0.5/256 Gather UV bias and linear scene-depth bilateral weights to color and depth', async () => {
   const samplingStart = slwPrograms.forwardWgsl.indexOf('struct WaterSceneSample');
   const samplingEnd = slwPrograms.forwardWgsl.indexOf('const SLW_FOUR_PI', samplingStart);
   expect(samplingStart).toBeGreaterThan(0);

@@ -1,11 +1,11 @@
 
 fn read_tile_mask(uv: vec2<f32>) -> u32 {
   let tile_xy = clamp(
-    vec2<u32>(uv * __FX_TPL_0__.0),
+    vec2<u32>(uv * f32(MOTION_BLUR_TILE_GRID_DIM)),
     vec2<u32>(0u),
-    vec2<u32>(__FX_TPL_1__u),
+    vec2<u32>(MOTION_BLUR_TILE_GRID_DIM - 1u),
   );
-  let tile_idx = tile_xy.y * __FX_TPL_2__u + tile_xy.x;
+  let tile_idx = tile_xy.y * MOTION_BLUR_TILE_GRID_DIM + tile_xy.x;
   let packed = u_mb.tile_masks[tile_idx >> 2u];
   let lane = tile_idx & 3u;
   return select(select(packed.x, packed.y, lane == 1u), select(packed.z, packed.w, lane == 3u), lane >= 2u);

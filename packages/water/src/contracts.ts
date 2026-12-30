@@ -292,8 +292,8 @@ export interface WaterBuoyancyState {
 export const WATER_SYSTEM_RESOURCE = defineResource<WaterSystem>('WaterSystem');
 export const WATER_BUOYANCY_RESOURCE = defineResource<WaterBuoyancyState>('WaterBuoyancy');
 /**
- * Optional world-scoped ShallowWaterSettings resource for global grid size, resolution,
- * VelocityRT output, and active pawn/impulse budgets (ShallowWaterSettings.h:17-64).
+ * Optional world-scoped ShallowWaterSettings resource configuring grid size, resolution,
+ * velocity output, and active collider/impulse budgets.
  */
 export interface WaterOceanFftWorldConfig {
   readonly fftResolution: number;
@@ -318,8 +318,8 @@ export interface WaterOceanFftWorldState {
 }
 
 /**
- * Optional world-scoped OceanFFT subsystem resource driving GPU OceanFFT synthesis
- * and automatic split-Worker replication (FFTOceanPatchSubsystem.cpp:91-138).
+ * Optional world-scoped OceanFFT resource driving GPU spectral ocean synthesis
+ * and automatic split-worker state replication.
  */
 export const WATER_OCEAN_FFT_RESOURCE = defineResource<WaterOceanFftWorldState>('WaterOceanFft');
 

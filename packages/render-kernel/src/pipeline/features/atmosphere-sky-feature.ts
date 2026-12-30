@@ -29,4 +29,4 @@ export {
   publishGraphAtmosphereExtras,
   readGraphAtmosphereBundle,
   readGraphAtmosphereCloudSources,
-} from '@forgeax/engine-shader/srp-atmosphere-sky';
+} from '@forgeax/engine-shader/feature-atmosphere-sky';

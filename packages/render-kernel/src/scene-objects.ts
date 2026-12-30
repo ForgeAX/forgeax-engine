@@ -9,4 +9,4 @@ export {
   quantizeDistSqU16,
   type SceneObjectRecord,
   sceneObjectFlags,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

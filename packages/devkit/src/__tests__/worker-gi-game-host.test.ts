@@ -67,7 +67,7 @@ it('projects read-only GI diagnostics and runtime configuration toggle onto Work
           renderPath: 'deferred' as const,
           pbr: true,
           gi: {
-            mode: 'lumen-hwrt' as const,
+            mode: 'dynamic-gi' as const,
             gather: 'screen-probe' as const,
             raysPerProbe: 2 as const,
           },
@@ -80,25 +80,25 @@ it('projects read-only GI diagnostics and runtime configuration toggle onto Work
     }).unwrap();
 
     let currentGi: GiDiagnostics = {
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       gather: 'screen-probe',
       fallbackReason: null,
       active: true,
-      activePasses: ['lumen-hwrt.probe-trace', 'lumen-hwrt.refl-trace'],
+      activePasses: ['dynamic-gi.probe-trace', 'dynamic-gi.refl-trace'],
     };
 
     const configuration = createEngineConfigurationControl(definition, initialPlan, {
       apply: async (plan) => {
         currentGi =
-          plan.rendering.profile.gi?.mode === 'lumen-hwrt'
+          plan.rendering.profile.gi?.mode === 'dynamic-gi'
             ? {
-                requestedMode: 'lumen-hwrt',
-                effectiveMode: 'lumen-hwrt',
+                requestedMode: 'dynamic-gi',
+                effectiveMode: 'dynamic-gi',
                 gather: plan.rendering.profile.gi.gather ?? 'screen-probe',
                 fallbackReason: null,
                 active: true,
-                activePasses: ['lumen-hwrt.probe-trace', 'lumen-hwrt.refl-trace'],
+                activePasses: ['dynamic-gi.probe-trace', 'dynamic-gi.refl-trace'],
               }
             : {
                 requestedMode: 'off',
@@ -161,11 +161,11 @@ it('projects read-only GI diagnostics and runtime configuration toggle onto Work
       },
     )) as GameHost;
 
-    // Worker realm game plugin reads initial lumen-hwrt GI diagnostics without ctx.renderer.
+    // Worker realm game plugin reads initial dynamic-gi GI diagnostics without ctx.renderer.
     expect('renderer' in workerGameHost).toBe(false);
     expect(workerGameHost.readGiDiagnostics?.()).toMatchObject({
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       gather: 'screen-probe',
       fallbackReason: null,
       active: true,
@@ -193,7 +193,7 @@ it('projects read-only GI diagnostics and runtime configuration toggle onto Work
     });
     expect(frontendGameHost.readGiDiagnostics?.()).toEqual(workerGameHost.readGiDiagnostics?.());
 
-    // Toggle back to lumen-hwrt ('high').
+    // Toggle back to dynamic-gi ('high').
     const restoredPlan = (
       await workerGameHost.app.configuration?.setQuality({
         base: { kind: 'preset', preset: 'high' },
@@ -201,13 +201,13 @@ it('projects read-only GI diagnostics and runtime configuration toggle onto Work
       })
     )?.unwrap();
     expect(restoredPlan?.rendering.profile.gi).toMatchObject({
-      mode: 'lumen-hwrt',
+      mode: 'dynamic-gi',
       gather: 'screen-probe',
       raysPerProbe: 2,
     });
     expect(workerGameHost.readGiDiagnostics?.()).toMatchObject({
-      requestedMode: 'lumen-hwrt',
-      effectiveMode: 'lumen-hwrt',
+      requestedMode: 'dynamic-gi',
+      effectiveMode: 'dynamic-gi',
       fallbackReason: null,
       active: true,
     });

@@ -7,7 +7,7 @@ import {
   type KernelCullSummary,
   runStandardFrameCulls,
   type TextureId,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import {
   PIPELINED_CULL_RECORD_BYTES,

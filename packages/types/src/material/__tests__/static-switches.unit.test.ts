@@ -32,7 +32,7 @@ const root: MaterialAsset = {
 };
 
 describe('material static switches', () => {
-  it('admits UE 5.8 WaterAdvanced static switches independently of Standard choices', () => {
+  it('admits optional water simulation static switches independently of Standard choices', () => {
     expect(
       isMaterialStaticSwitches({ waterBakedSimulation: false, waterFluidSimulation: true }),
     ).toBe(true);

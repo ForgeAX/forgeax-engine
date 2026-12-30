@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
 import { WGSL_KERNEL_PRESENT_BLIT } from '../kernel/core-pipeline-wgsl.js';
-import { bakeFilmicLut, FILMIC_LUT_SIZE } from '../kernel-srp/filmic-lut';
+import { bakeFilmicLut, FILMIC_LUT_SIZE } from '../kernel-frame/filmic-lut';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 import { standardOutputProgramWgsl } from '../standard-output-source';
 import { TONEMAP_SHADER_MODE } from '../tonemap';

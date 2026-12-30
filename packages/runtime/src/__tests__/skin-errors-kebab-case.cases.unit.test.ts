@@ -54,10 +54,6 @@ type RuntimeLayerErrorCode = RenderErrorCode | AssetRuntimeErrorCode | SkinError
             return 'equirect-projection-failed';
           case 'mesh-ssbo-ceiling-reached':
             return 'mesh-ssbo-ceiling';
-          case 'hdrp-light-budget-exceeded':
-            return 'hdrp-budget';
-          case 'hdrp-index-list-overflow':
-            return 'hdrp-overflow';
         }
       }
       expect(exhaustive('skin-joint-path-unresolved')).toBe('joint-path');

@@ -1,4 +1,3 @@
-
 struct ShadowViewUniform {
   view_proj: mat4x4<f32>,
   light_vp: mat4x4<f32>,
@@ -9,21 +8,14 @@ struct ShadowViewUniform {
   clip_meta: vec4<f32>,
   translated_world_origin: vec4<f32>,
 };
-__FX_TPL_0__
-__FX_TPL_1__
 @group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
 @group(1) @binding(2) var s_albedo: sampler;
-@group(1) @binding(6) var t_occlusion: texture_2d<f32>;__FX_TPL_2__
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;__FX_TPL_3__
+@group(1) @binding(6) var t_occlusion: texture_2d<f32>;
+@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(2) @binding(29) var<storage, read> s_instance_payload: array<u32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-__FX_TPL_4____FX_TPL_5__
-__FX_TPL_6__
-__FX_TPL_7__
-__FX_TPL_8__
 
 struct ShadowCustomVsOut {
   @invariant @builtin(position) pos: vec4<f32>,
@@ -39,13 +31,29 @@ fn vs_shadow(
   @location(0) pos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,__FX_TPL_9__
+  @location(3) tangent: vec4<f32>,
+#ifdef KERNEL_SKINNED
+  @location(4) joints: vec4<f32>,
+  @location(5) weights: vec4<f32>,
+#endif
   @builtin(instance_index) inst: u32,
 ) -> ShadowCustomVsOut {
-  let obj = s_objects[s_instance_rows[inst]];__FX_TPL_10__
-  let model_mat = __FX_TPL_11__;
-__FX_TPL_12__  let world_pos = model_mat * vec4<f32>(local_pos, 1.0);
-  // UE WPO shadow slope bias uses the source vertex normal before material displacement.
+  let obj = s_objects[s_instance_rows[inst]];
+#ifdef KERNEL_SKINNED
+KERNEL_SKIN_MATRIX_STMT
+  let model_mat = skin_mat;
+#else
+  let model_mat = obj.world;
+#endif
+#ifdef KERNEL_HAS_VS_DEFORM
+  var local_pos = pos;
+  var local_n = normal;
+KERNEL_VS_DEFORM_STMT
+#else
+  let local_pos = pos;
+#endif
+  let world_pos = model_mat * vec4<f32>(local_pos, 1.0);
+  // WPO shadow slope bias uses the source vertex normal before material displacement.
   let world_n = shadow_transform_normal(model_mat, normal);
   let has_vcolor = tangent.w > 1.5;
   var out: ShadowCustomVsOut;

@@ -28,8 +28,8 @@ import invalidBudget from '../cases/m0/invalid-budget.json' with { type: 'json' 
 import byteDiff from '../cases/m0/byte-diff.json' with { type: 'json' };
 import falsificationManifest from '../cases/default/falsification/manifest.json' with { type: 'json' };
 import constantEnvironment from '../cases/ibl/constant-environment.json' with { type: 'json' };
-import transparentHdrCase from '../cases/transparency-post/transparent-hdr-hdrp.json' with { type: 'json' };
-import transparentLdrCase from '../cases/transparency-post/transparent-ldr-urp.json' with { type: 'json' };
+import transparentHdrCase from '../cases/transparency-post/transparent-hdr-deferred.json' with { type: 'json' };
+import transparentLdrCase from '../cases/transparency-post/transparent-ldr-forward.json' with { type: 'json' };
 import {
   captureTransparencyForgeaxBrowser,
   captureTransparencyThreeBrowser,
@@ -702,8 +702,8 @@ async function runWebkitLifecycleRegression(): Promise<WebkitLifecycleEvidence> 
 type CaptureDrawResult = Awaited<ReturnType<typeof drawFirstCaptureFrame>>;
 
 function spotShadowSceneFor(caseId: string | undefined) {
-  if (caseId === SPOT_SHADOW_SCENES.urp.caseId) return SPOT_SHADOW_SCENES.urp;
-  if (caseId === SPOT_SHADOW_SCENES.hdrp.caseId) return SPOT_SHADOW_SCENES.hdrp;
+  if (caseId === SPOT_SHADOW_SCENES.forward.caseId) return SPOT_SHADOW_SCENES.forward;
+  if (caseId === SPOT_SHADOW_SCENES.deferred.caseId) return SPOT_SHADOW_SCENES.deferred;
   return undefined;
 }
 
@@ -1879,7 +1879,7 @@ const runColorLightingFallbackParity = async (
     'material-alpha-mask-default',
     'material-alpha-blend',
     'tone-aces-filmic-2',
-    'direct-directional-urp',
+    'direct-directional-forward',
   ]);
   const sentinelCases = cases.filter((sceneCase) => sentinelIds.has(sceneCase.caseId));
   const requestedSentinels = requestedCaseId === undefined

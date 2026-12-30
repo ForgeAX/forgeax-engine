@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createDebugDrawKernelFeature } from '@forgeax/engine-shader/srp-debug-draw';
+import { createDebugDrawKernelFeature } from '@forgeax/engine-shader/feature-debug-draw';
 import type {} from '../graph/render-plugin-host.js';
 
 export const debugDrawPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

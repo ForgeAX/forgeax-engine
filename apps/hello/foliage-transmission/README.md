@@ -20,8 +20,8 @@ alias at factors 0, 0.5, and 1. Each must match the control's radiance.
 
 ## Model
 
-The layer follows the Khronos extension, which is also the shape of Unreal's
-two-sided foliage shading model and the Three.js diffuse-transmission ports:
+The layer follows the Khronos extension, matching standard energy-conserving
+two-sided foliage shading models and Three.js diffuse-transmission ports:
 
 - direct light: `tint * max(-N.L, 0) / pi * radiance`; shadow visibility scales
   it like the front lobe. Directional, point and spot evaluators carry it, and so
@@ -35,9 +35,9 @@ two-sided foliage shading model and the Three.js diffuse-transmission ports:
 The factor is a split, not an extra term. Under a white sky of radiance 1, each side of a white leaf
 returns `F + (1 - F)(1 - factor) + (1 - F) factor = 1` for any factor, which is what the furnace
 measures. `factor = 1` is a lossless frosted diffuser, not clear glass (that is the specular
-`transmission` layer). Unreal's raster two-sided foliage keeps the full front diffuse and adds the
+`transmission` layer). By contrast, naive additive raster two-sided foliage keeps the full front diffuse and adds the
 transmission on top, reaching about 2 in the same test; see `packages/render/README.md` §Factor
-semantics for the conversion to its path tracer's balanced form.
+semantics for the conversion to an energy-balanced form.
 
 `diffuseTransmissionTexture` reads alpha (linear); `diffuseTransmissionColorTexture`
 reads RGB (sRGB).
@@ -65,8 +65,8 @@ pnpm --filter @forgeax/hello-foliage-transmission perf
 
 - The Dawn smoke reads back the frame and checks each panel against the table above. It then renders
   the white furnace and requires every factor panel within 0.02 sRGB luma of the opaque white
-  control (about 0.63). `FALSIFY=additive` restores the removed front diffuse as emission, the Unreal
-  composite, and reaches about 0.75 at factor 0.5 and 0.85 at factor 1. A missing back lobe fails too:
+  control (about 0.63). `FALSIFY=additive` restores the removed front diffuse as emission (an additive
+  composite) and reaches about 0.75 at factor 0.5 and 0.85 at factor 1. A missing back lobe fails too:
   the factor-1 panel would lose all of its diffuse radiance.
 - The browser smoke captures an RHI Debug tape of the real frame and checks four things:
   - some shader module contains the transmission lobe;

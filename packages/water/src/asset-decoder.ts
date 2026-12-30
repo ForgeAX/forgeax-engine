@@ -7,6 +7,7 @@ import {
   ok,
   waterBodyReferenceLayout,
 } from '@forgeax/engine-types';
+import { registerWaterAssetExtensions } from './asset-registration.js';
 import type { WaterBodyAsset } from './contracts.js';
 import { validateWaterRuntimeAsset } from './validate.js';
 
@@ -98,6 +99,7 @@ function createWaterDecoderContribution<K extends WaterAssetKind>(
       ...(kind === 'water-body' || kind === 'water-zone'
         ? { references: 'deferred' as const }
         : {}),
+      onInstall: registerWaterAssetExtensions,
       prepare(input, context) {
         const admitted = admitPayload(input);
         if (!admitted.ok) {

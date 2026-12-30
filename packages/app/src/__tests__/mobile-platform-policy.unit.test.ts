@@ -2,7 +2,7 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   DEFAULT_STANDARD_PROFILE,
   type Renderer,
   type RenderProfile,
@@ -319,10 +319,10 @@ describe('Browser host platform detection & mobile WebGL2 default antialias poli
     const desktopHigh = makeStartupPlan({ platform: 'macos', runtime: 'browser' }, {});
     expect(desktopHigh.rendering.profile.renderPath).toBe('deferred');
     expect(desktopHigh.rendering.profile.ambientOcclusion.enabled).toBe(true);
-    expect(desktopHigh.rendering.profile.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(desktopHigh.rendering.profile.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
     expect(desktopHigh.sources['rendering.renderPath']).toBe('default-render-path.high');
 
-    // Empty-like hardware WebGPU host (only debug-draw, no deferred/ssao/hzb/tsr/taa):
+    // Empty-like hardware WebGPU host (only debug-draw, no deferred/ssao/hzb/temporalUpscaler/taa):
     // inherited defaults degrade cleanly without crashing frame 0.
     const emptyHw = makeHardwareRenderer(['debug-draw']);
     const resolvedEmpty = resolveRenderProfileForRenderer(emptyHw.renderer, desktopHigh);
@@ -332,22 +332,22 @@ describe('Browser host platform detection & mobile WebGL2 default antialias poli
     syncRendererStartupProfileForBackend(emptyHw.renderer, desktopHigh);
     expect(emptyHw.setProfile).toHaveBeenCalledTimes(1);
 
-    // Full-plugin hardware WebGPU host keeps desktop high deferred + SSAO + TSR untouched.
-    const fullHw = makeHardwareRenderer(['deferred', 'hzb', 'ssao', 'tsr']);
+    // Full-plugin hardware WebGPU host keeps desktop high deferred + SSAO + TemporalUpscaler untouched.
+    const fullHw = makeHardwareRenderer(['deferred', 'hzb', 'ssao', 'temporal-upscaler']);
     const resolvedFull = resolveRenderProfileForRenderer(fullHw.renderer, desktopHigh);
     expect(resolvedFull?.renderPath).toBe('deferred');
     expect(resolvedFull?.ambientOcclusion.enabled).toBe(true);
-    expect(resolvedFull?.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(resolvedFull?.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
     syncRendererStartupProfileForBackend(fullHw.renderer, desktopHigh);
     expect(fullHw.setProfile).not.toHaveBeenCalled();
 
     // Missing hzb disables inherited SSAO even when ssao slot alone is present;
-    // taa slot preserves inherited TSR fallback path.
+    // taa slot preserves inherited TemporalUpscaler fallback path.
     const partialHw = makeHardwareRenderer(['deferred', 'ssao', 'taa']);
     const resolvedPartial = resolveRenderProfileForRenderer(partialHw.renderer, desktopHigh);
     expect(resolvedPartial?.renderPath).toBe('deferred');
     expect(resolvedPartial?.ambientOcclusion.enabled).toBe(false);
-    expect(resolvedPartial?.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(resolvedPartial?.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
 
     // Explicit author renderPath, renderPathByPreset, ambientOcclusion, and defaultAntialias
     // are NEVER silently downgraded even when their plugins are absent, so the kernel
@@ -374,7 +374,7 @@ describe('Browser host platform detection & mobile WebGL2 default antialias poli
         settings: {
           rendering: {
             ambientOcclusion: { enabled: true },
-            defaultAntialias: ANTIALIAS_TSR,
+            defaultAntialias: ANTIALIAS_TEMPORAL_UPSCALER,
           },
         },
       },
@@ -385,6 +385,6 @@ describe('Browser host platform detection & mobile WebGL2 default antialias poli
     );
     expect(resolvedExplicitReq?.renderPath).toBe('forward');
     expect(resolvedExplicitReq?.ambientOcclusion.enabled).toBe(true);
-    expect(resolvedExplicitReq?.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(resolvedExplicitReq?.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
   });
 });

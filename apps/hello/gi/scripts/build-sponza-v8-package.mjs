@@ -35,7 +35,7 @@ import {
   cookSponzaRound1StandardMaterials,
   cookSponzaRound1WaterAndGobo,
 } from './native-sponza-round1.mjs';
-import { cookAllSponzaOrbPackAssets } from './native-sponza-ue59-orbs.mjs';
+import { cookAllSponzaOrbPackAssets } from './native-sponza-orbs.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(scriptDir, '..');

@@ -1,4 +1,3 @@
-__FX_TPL_0__
 @fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
   let x = (input.uv * 2.0 - 1.0) * GUARD_BAND;
   let sceneUv = x * 0.5 + 0.5;

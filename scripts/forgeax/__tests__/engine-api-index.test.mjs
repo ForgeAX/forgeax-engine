@@ -58,15 +58,17 @@ test('lists Camera exposure and every Atmosphere field', () => {
   const index = Object.values(files).join('\n');
   assert.match(
     index,
-    /`Camera \{[^`]*tonemap: f32 = 1; exposure: f32 = 1\.0; exposureMode: f32 = 0; compensationEv: f32 = 1; rangeEv: array<f32, 2> = \[-8, 8\]; rates: array<f32, 2> = \[3, 1\];/,
+    /`Camera \{[^`]*tonemap: f32 = 1; exposure: f32 = 1\.0; exposureMode: f32 = 0; compensationEv: f32 = 1; minBrightness: f32 = -8; maxBrightness: f32 = 8; rates: array<f32, 2> = \[3, 1\];/,
   );
   assert.match(index, /`Camera \{[^`]*bloomIntensity: f32 = 0\.09;/);
   assert.match(index, /`CAMERA_EXPOSURE_MODE_AUTO = 1`, `CAMERA_EXPOSURE_MODE_MANUAL = 0`/);
   assert.match(index, /`exposure` is then the fallback multiplier/);
   const atmosphere = /`Atmosphere \{ ([^`]*) \}` component/.exec(index)?.[1] ?? '';
   assert.doesNotMatch(atmosphere, /\.\.\./);
-  for (const field of ['planetRadius', 'mieAnisotropy', 'sunAngularRadius: f32 = 0.004675'])
+  for (const field of ['planetRadius', 'mieAnisotropy', 'skyLuminanceFactor'])
     assert.ok(atmosphere.includes(field), field);
+  assert.ok(!atmosphere.includes('sunAngularRadius'));
+  assert.ok(!atmosphere.includes('backgroundOnly'));
 });
 
 test('lists enum codes beside their names', () => {
@@ -74,7 +76,9 @@ test('lists enum codes beside their names', () => {
   assert.match(index, /`CAMERA_EXPOSURE_MODE_AUTO = 1`, `CAMERA_EXPOSURE_MODE_MANUAL = 0`/);
   assert.match(index, /`FogModeValue = \{ exp: 0, exp2: 1, linear: 2 \}`/);
   assert.match(index, /mode: enum FogModeValue = FogModeValue\.exp;/);
-  assert.match(index, /`Fog \{[^`]*skyOpacity: f32 = 1;/);
+  assert.match(index, /`Fog \{[^`]*directionalInscatteringLuminance: array<f32, 3> = \[0, 0, 0\];/);
+  assert.doesNotMatch(index, /`Fog \{[^`]*skyOpacity:/);
+  assert.doesNotMatch(index, /`Fog \{[^`]*sunScatter:/);
   // Values that are not codes stay bare.
   assert.match(index, /`Time`, `FixedTime`/);
 });
@@ -207,6 +211,15 @@ test('splits the reference into a directory and small domain files it links', ()
   for (const snippet of [
     'loadModeling(',
     'modelingScope(',
+    '`Modeling {',
+    '`Solid {',
+    'inset(where: FaceDir, opts: SolidInsetOptions): Solid',
+    '`SolidInsetOptions`',
+    '`SolidTorusOptions {',
+    '`SolidBevelOptions`',
+    '`SolidShellOptions`',
+    '`SolidMeshExportOptions`',
+    '`SolidFinishOptions {',
     'createRibbonGeometry(',
     'createParametricGridGeometry(',
     'generateBranchSkeleton(',
@@ -227,6 +240,9 @@ test('splits the reference into a directory and small domain files it links', ()
     'loadModelingKernelPoly(',
   ])
     assert.ok(files['api/modeling.md'].includes(snippet), `api/modeling.md missing ${snippet}`);
+  const rootModelingSection =
+    files['api/modeling.md'].split('## `@forgeax/engine/modeling/edit`')[0] ?? '';
+  assert.doesNotMatch(rootModelingSection, /`Model \{/);
   for (const snippet of [
     '`Terrain {',
     'terrainWeightsFromSlopeHeight(',

@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createOcclusionCullKernelFeature } from '@forgeax/engine-shader/srp-occlusion-cull';
+import { createOcclusionCullKernelFeature } from '@forgeax/engine-shader/feature-occlusion-cull';
 import type {} from '../graph/render-plugin-host.js';
 
 export const occlusionCullPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

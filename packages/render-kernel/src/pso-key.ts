@@ -62,4 +62,4 @@ export {
   VertexLayoutProjectionTable,
   VIEW_UNIFORM_BYTES,
   VIEW_UNIFORM_SLOT_STRIDE,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

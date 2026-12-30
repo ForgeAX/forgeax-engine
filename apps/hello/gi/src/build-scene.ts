@@ -74,7 +74,7 @@ export function boxMatrix(center: Vec3, half: Vec3, yaw = 0): number[] {
 
 /** The visible Sponza sky uses the scene sun; GI retains its separate miss radiance. */
 export function spawnSponzaSky(world: World): Entity {
-  return world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+  return world.spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } }).unwrap();
 }
 
 export function spawnLight(world: World, light: GiLight): Entity {
@@ -133,7 +133,7 @@ export function setCameraPose(world: World, camera: Entity, pose: GiCamera, cut:
   world.set(camera, Camera, { historyVersion }).unwrap();
 }
 
-/** `antialias` defaults to none so the deterministic GI probes stay unjittered; players pass ANTIALIAS_TSR. */
+/** `antialias` defaults to none so the deterministic GI probes stay unjittered; players pass ANTIALIAS_TEMPORAL_UPSCALER. */
 export function spawnCamera(
   world: World,
   pose: GiCamera,

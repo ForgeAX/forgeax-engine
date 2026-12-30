@@ -2,6 +2,21 @@
  * Scene-tree filter option ids are component schema names from the Engine host, not UI enums.
  */
 
+export const INTERNAL_SCENE_TREE_COMPONENTS = new Set([
+  'TransformTreeChanged',
+  'ChildOf',
+  'Children',
+  'Entity',
+  'GlobalTransform',
+  'Name',
+  'SceneInstance',
+  'ShadowParticipation',
+]);
+
+export function isInternalSceneTreeComponent(name: string): boolean {
+  return INTERNAL_SCENE_TREE_COMPONENTS.has(name);
+}
+
 const CATEGORY_RULES = [
   { test: /Camera/, category: 'camera' },
   { test: /Light/, category: 'light' },
@@ -49,19 +64,25 @@ export function entityMatchesSceneTreeFilters(componentNames: readonly string[],
  * @param {readonly string[]} schemaNames
  * @param {ReadonlyMap<string, number>} [counts]
  */
-export function buildSceneTreeFilterOptions(schemaNames: readonly string[], counts: ReadonlyMap<string, number> = new Map()) {
+export function buildSceneTreeFilterOptions(
+  schemaNames: readonly string[],
+  counts: ReadonlyMap<string, number> = new Map(),
+  options: { showInternal?: boolean } = {},
+) {
+  const showInternal = options.showInternal ?? false;
   const seen = new Set();
-  const options = [];
+  const result = [];
   for (const name of schemaNames) {
     const id = String(name);
     if (!id || seen.has(id)) continue;
+    if (!showInternal && isInternalSceneTreeComponent(id)) continue;
     seen.add(id);
     const count = counts.get(id);
-    options.push({
+    result.push({
       id,
       ...(count === undefined ? {} : { count }),
     });
   }
-  options.sort((left, right) => compareComponentFilterIds(left.id, right.id));
-  return options;
+  result.sort((left, right) => compareComponentFilterIds(left.id, right.id));
+  return result;
 }

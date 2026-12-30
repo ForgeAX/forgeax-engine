@@ -23,7 +23,7 @@ export default defineFeature({
       })
       .unwrap();
     const spawn = () =>
-      world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+      world.spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } }).unwrap();
     let atmosphere = spawn();
     return {
       toggle(on) {

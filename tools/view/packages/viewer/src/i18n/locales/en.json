@@ -3,6 +3,7 @@
     "projectPhase": {
       "preparing": "Preparing",
       "starting": "Starting",
+      "ready": "Ready",
       "running": "Running",
       "failed": "Failed"
     },
@@ -46,6 +47,15 @@
     "resourceOpening": "Opening asset…",
     "resourceFailed": "Asset preview unavailable",
     "appTitle": "ForgeAX View",
+    "environment": {
+      "button": "Environment",
+      "title": "Environment & Clouds (Live Override)",
+      "transientNote": "Session-only live tuning; never writes .pack.ts.",
+      "copyDiff": "Copy diff",
+      "copied": "Copied",
+      "reset": "Reset",
+      "modified": "Modified from authored baseline"
+    },
     "language": "Language",
     "theme": "Theme",
     "themeLight": "Light",

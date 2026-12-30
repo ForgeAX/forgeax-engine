@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { mobilePcf3Shader } from '../kernel/forward-pass-variant.js';
-import { mobileCsmInvTransition } from '../kernel-srp/standard-renderer-helpers.js';
+import { mobileCsmInvTransition } from '../kernel-frame/standard-renderer-helpers.js';
 
 const mobile = readFileSync(
   new URL('../kernel/pipeline-assets/lighting/ltc-planar/mobile-pcf3.wgsl', import.meta.url),

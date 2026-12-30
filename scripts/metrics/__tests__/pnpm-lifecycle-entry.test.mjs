@@ -40,7 +40,7 @@ test('default bench dispatch uses the owning lifecycle CLI with direct argv and 
 test('parity builds both fixture targets through Vite JavaScript when POSIX shims are present', async () => {
   const root = mkdtempSync(join(tmpdir(), 'forgeax parity cli '));
   try {
-    for (const name of ['forgeax', 'urp-vs-hdrp']) {
+    for (const name of ['forgeax', 'forward-vs-deferred']) {
       const appRoot = join(root, 'apps', 'parity', name);
       mkdirSync(join(appRoot, 'node_modules/.bin'), { recursive: true });
       mkdirSync(join(appRoot, 'node_modules/vite/bin'), { recursive: true });
@@ -67,15 +67,18 @@ test('parity retains the pinned lifecycle fallback and producer or native startu
       entry,
       `require('node:fs').writeFileSync('argv.json',JSON.stringify(process.argv.slice(2)));`,
     );
-    const target = { root: 'apps/parity/absent', filter: '@forgeax/parity-urp-vs-hdrp' };
+    const target = { root: 'apps/parity/absent', filter: '@forgeax/parity-forward-vs-deferred' };
     await ensureBuild(target, root);
     assert.deepEqual(JSON.parse(readFileSync(join(root, 'argv.json'))), [
       '--filter',
-      '@forgeax/parity-urp-vs-hdrp',
+      '@forgeax/parity-forward-vs-deferred',
       'build',
     ]);
     writeFileSync(entry, 'process.exitCode=7;');
-    await assert.rejects(ensureBuild(target, root), /build @forgeax\/parity-urp-vs-hdrp exit 7/);
+    await assert.rejects(
+      ensureBuild(target, root),
+      /build @forgeax\/parity-forward-vs-deferred exit 7/,
+    );
     process.env.npm_execpath = join(root, 'missing', 'pnpm.exe');
     await assert.rejects(ensureBuild(target, root), (error) => error.cause?.code === 'ENOENT');
   } finally {

@@ -38,6 +38,13 @@ export interface AssetDomainHandler {
     prepared: ReadonlyMap<string, unknown>,
     dependencies?: ReadonlyMap<string, { readonly asset?: unknown }>,
   ) => void;
+  readonly buildHeightfield?: (asset: unknown) => {
+    readonly rows: number;
+    readonly columns: number;
+    readonly heights: Float32Array;
+    readonly scale: readonly [number, number, number];
+    readonly origin: readonly [number, number, number];
+  };
 }
 
 export interface KernelTerrainSyncLike {

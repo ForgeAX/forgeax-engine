@@ -45,7 +45,7 @@ test('direct source production replaces an inherited small heap before compiler 
       'node_modules/@forgeax/engine-vite-plugin-shader/index.mjs',
       `
       export const forgeaxShader = ({engineEntries}) => {
-        if (!engineEntries.pointShadows || !engineEntries.hdrpSsao) throw Error('profile pruned');
+        if (!engineEntries.pointShadows || !engineEntries.screenSsao) throw Error('profile pruned');
         return {name: 'fixture'};
       };
     `,

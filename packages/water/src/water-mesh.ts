@@ -1,15 +1,7 @@
-// Pure 1:1 SI-metric (m) & ForgeaX RH Y-up (+X right, +Y up, -Z forward, +Y CCW front-face) TypeScript translation of WaterMesh & CPU WaterQuadTree:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterQuadTree.h (lines 15-363)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterQuadTree.cpp (lines 11-1112)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterQuadTreeBuilder.h (lines 12-61)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterQuadTreeBuilder.cpp (lines 11-226)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterMeshComponent.h (lines 63-95, 107-158)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshComponent.cpp (lines 22-40, 205-246, 339-612)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterMeshSceneProxy.h (lines 24-98)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshSceneProxy.cpp (lines 165-248, 486-706, 1184-1217, 1339-1358)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterVertexFactory.h (lines 37-161)
-// - Engine/Source/Runtime/Core/Public/GenericPlatform/GenericPlatformMath.h (Frac lines 450-459, ReverseMortonCode2 lines 847-855)
-// - Engine/Source/Runtime/Engine/Private/ConvexVolume.cpp (FConvexVolume::IntersectBox, lines 160-223)
+// Hierarchical 2D spatial quadtree for continuous LOD water surface tiling,
+// Morton Z-order checkerboard tile grids, Gribb-Hartmann frustum culling,
+// Sutherland-Hodgman polygon domain clipping, and compact 32-byte GPU instance packing
+// in SI meters and ForgeaX right-handed Y-up (+X right, +Y up, -Z forward, +Y CCW front face).
 
 import { meshFromInterleaved } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';
@@ -28,10 +20,10 @@ import {
   waterRoundUpToPowerOfTwoU32,
 } from './zone-view-window.js';
 
-/**  WaterInstanceDataBuffers compact stride: 2 x float4 = 32 bytes per QuadTree / FarMesh tile instance. */
+/** Compact GPU tile instance stride: 2 x vec4<f32> = 32 bytes per water tile. */
 export const WATER_MESH_INSTANCE_STRIDE_BYTES = 32;
 
-/**  WaterQuadTree.cpp:88 + FarMesh bit in InstanceData1.x. */
+/** Packed bit flags stored in the upper bits of instance word 4 (LOD byte in bits 0..7). */
 export const WATER_TILE_INSTANCE_FLAGS = Object.freeze({
   SHOULD_MORPH: 1 << 8,
   CAN_MORPH_TWICE: 1 << 9,
@@ -39,21 +31,21 @@ export const WATER_TILE_INSTANCE_FLAGS = Object.freeze({
 } as const);
 
 export interface WaterMeshInstanceDrawUpload {
-  /** Packed 32-byte (2 x vec4<f32>) tile instances using WaterInstanceDataBuffers. */
+  /** Contiguous little-endian 32-byte (2 x vec4<f32>) tile instance records. */
   readonly instanceBytes: Uint8Array;
   readonly instanceCount: number;
 }
 
-const tilePackScratchBuffer = new ArrayBuffer(4);
-const tilePackU32View = new Uint32Array(tilePackScratchBuffer);
-const tilePackF32View = new Float32Array(tilePackScratchBuffer);
+const packScratchBuf = new ArrayBuffer(4);
+const packU32View = new Uint32Array(packScratchBuf);
+const packF32View = new Float32Array(packScratchBuf);
 
-function bitcastUint32ToFloat32(word: number): number {
-  tilePackU32View[0] = word >>> 0;
-  return tilePackF32View[0] ?? 0;
+function bitcastU32ToF32(word: number): number {
+  packU32View[0] = word >>> 0;
+  return packF32View[0] ?? 0;
 }
 
-export interface WaterQuadTreeTileInstanceInput {
+export interface WaterTileInstanceInput {
   readonly translationWorldM: Vec3;
   readonly scaleXZ: Vec2;
   readonly waterBodyIndex: number;
@@ -65,41 +57,40 @@ export interface WaterQuadTreeTileInstanceInput {
 }
 
 /**
- * Packs one 32-byte (2 x vec4<f32>) QuadTree tile instance using WaterQuadTree::AddNodeForRender
- * (WaterQuadTree.cpp:74-95 & WaterMeshVertexFactory:354-370).
+ * Packs a single 32-byte (2 x vec4<f32>) interior tile instance record:
+ *   - word0..2: world tile center (x, y, z)
+ *   - word3:    bitcast<f32>(waterBodyIndex)
+ *   - word4:    bitcast<f32>(lodByte | morphFlags | (waveBodyIndex << 16))
+ *   - word5:    heightLodFactor in [0, 1]
+ *   - word6..7: world tile extent (scaleX, scaleZ)
  */
-export function packWaterQuadTreeTileInstance(
+export function packWaterTileInstance(
   targetFloats: Float32Array,
   floatOffset: number,
-  input: WaterQuadTreeTileInstanceInput,
+  input: WaterTileInstanceInput,
 ): void {
   const lodByte = Math.max(0, Math.min(255, Math.trunc(input.lodLevel))) & 0xff;
   const morphBits =
     (input.shouldMorph ? WATER_TILE_INSTANCE_FLAGS.SHOULD_MORPH : 0) |
     (input.canMorphTwice ? WATER_TILE_INSTANCE_FLAGS.CAN_MORPH_TWICE : 0);
-  const explicitWaveBody =
+  const waveBodyHighBits =
     input.waveBodyIndex !== undefined && input.waveBodyIndex !== input.waterBodyIndex
       ? (Math.max(0, Math.trunc(input.waveBodyIndex)) & 0xffff) << 16
       : 0;
-  const packedChannel = (lodByte | morphBits | explicitWaveBody) >>> 0;
+  const packedChannel = (lodByte | morphBits | waveBodyHighBits) >>> 0;
 
   targetFloats[floatOffset + 0] = input.translationWorldM[0];
   targetFloats[floatOffset + 1] = input.translationWorldM[1];
   targetFloats[floatOffset + 2] = input.translationWorldM[2];
-  targetFloats[floatOffset + 3] = bitcastUint32ToFloat32(
-    Math.max(0, Math.trunc(input.waterBodyIndex)),
-  );
+  targetFloats[floatOffset + 3] = bitcastU32ToF32(Math.max(0, Math.trunc(input.waterBodyIndex)));
 
-  targetFloats[floatOffset + 4] = bitcastUint32ToFloat32(packedChannel);
+  targetFloats[floatOffset + 4] = bitcastU32ToF32(packedChannel);
   targetFloats[floatOffset + 5] = input.heightLodFactor;
   targetFloats[floatOffset + 6] = input.scaleXZ[0];
   targetFloats[floatOffset + 7] = input.scaleXZ[1];
 }
 
-/**
- * Packs one 32-byte (2 x vec4<f32>) Ocean FarMesh tile instance using WaterQuadTree::BuildWaterTileInstanceData
- * (WaterQuadTree.cpp:808-809) with WATER_TILE_INSTANCE_FLAGS.FAR_MESH bit set.
- */
+/** Packs a single 32-byte (2 x vec4<f32>) horizon far-mesh skirt tile instance record. */
 export function packWaterFarMeshTileInstance(
   targetFloats: Float32Array,
   floatOffset: number,
@@ -110,55 +101,51 @@ export function packWaterFarMeshTileInstance(
   targetFloats[floatOffset + 0] = translationWorldM[0];
   targetFloats[floatOffset + 1] = translationWorldM[1];
   targetFloats[floatOffset + 2] = translationWorldM[2];
-  targetFloats[floatOffset + 3] = bitcastUint32ToFloat32(Math.max(0, Math.trunc(waterBodyIndex)));
+  targetFloats[floatOffset + 3] = bitcastU32ToF32(Math.max(0, Math.trunc(waterBodyIndex)));
 
-  targetFloats[floatOffset + 4] = bitcastUint32ToFloat32(WATER_TILE_INSTANCE_FLAGS.FAR_MESH);
+  targetFloats[floatOffset + 4] = bitcastU32ToF32(WATER_TILE_INSTANCE_FLAGS.FAR_MESH);
   targetFloats[floatOffset + 5] = 0;
   targetFloats[floatOffset + 6] = scaleXZ[0];
   targetFloats[floatOffset + 7] = scaleXZ[1];
 }
 
-/**  WaterQuadTree::INVALID_PARENT = 0xFFFFFFF (WaterQuadTree.h:87). */
-export const WATER_QUADTREE_INVALID_PARENT = 0x0fffffff;
+/** Sentinel parent index marking the root or a detached node in the tile tree. */
+export const WATER_TILE_TREE_INVALID_PARENT = 0x0fffffff;
 
-/**  WaterMesh::TessellationFactor defaults & bounded clamp [1, MAX_WATER_MESH_TESSELLATION_FACTOR]. */
+/** Supported subdivision exponents for base LOD0 tile grids (2^factor quads per side). */
 export const WATER_DEFAULT_TESSELLATION_FACTOR = 6;
 export const WATER_MIN_TESSELLATION_FACTOR = 1;
 export const WATER_MAX_TESSELLATION_FACTOR = MAX_WATER_MESH_TESSELLATION_FACTOR;
 
-/**  WaterMesh::LODScale default = 1.0, ClampMin = 0.5 (WaterMeshComponent.h:156-157, WaterMeshSceneProxy.cpp:176). */
+/** Default and minimum LOD distance scale multiplier. */
 export const WATER_DEFAULT_LOD_SCALE = 1.0;
 export const WATER_MIN_LOD_SCALE = 0.5;
 
-/**  WaterMesh::ForceCollapseDensityLevel = -1 (disabled -> INT32_MAX) (WaterMeshComponent.h:88, WaterMeshSceneProxy.cpp:183-186). */
+/** Sentinel value disabling forced coarse subtree collapse. */
 export const WATER_FORCE_COLLAPSE_DISABLED = -1;
 const INT32_MAX = 0x7fffffff;
 const INT16_MIN = -32768;
 
-/**  WaterQuadTreeBuilder.cpp:53-54 — user-defined OverlapMaterialPriority clamp range [-8192, 8191]. */
+/** Authored overlap priority clamp bounds [-8192, 8191]. */
 export const WATER_MIN_BODY_OVERLAP_PRIORITY = -8192;
 export const WATER_MAX_BODY_OVERLAP_PRIORITY = 8191;
-const WATER_RIVER_TRANSITION_PRIORITY_SHIFT =
+const RIVER_TRANSITION_PRIORITY_BAND_OFFSET =
   WATER_MAX_BODY_OVERLAP_PRIORITY - WATER_MIN_BODY_OVERLAP_PRIORITY + 1;
 
-/**  WaterQuadTree.cpp:703-704, 786 — FarMesh vertical half-extent = 1.0 cm -> 0.01 m. */
+/** Vertical half-thickness in meters for horizon far-mesh culling bounds. */
 export const WATER_FAR_MESH_HALF_HEIGHT_M = 0.01;
 
-/**  WaterQuadTree.cpp:997 — AddOceanRecursive leaf shrink = LeafSize * 0.25. */
+/** Leaf-box shrink factors preventing boundary bleeding during ocean/lake domain rasterization. */
 const OCEAN_LEAF_SHRINK_FACTOR = 0.25;
-
-/**  WaterQuadTree.cpp:1058 — AddLakeRecursive leaf shrink = LeafSize * 0.01. */
 const LAKE_LEAF_SHRINK_FACTOR = 0.01;
 
-/**  WaterQuadTree.cpp:996, 1057 — AreaEpsilon = BoxArea * 0.0001. */
-const POLY_SPLIT_AREA_EPSILON_RATIO = 0.0001;
+/** Relative area threshold for polygon-box coverage classification during quadtree insertion. */
+const POLY_COVERAGE_AREA_EPSILON_RATIO = 0.0001;
 
-/**  WaterMeshSceneProxy.cpp:152 — r.Water.WaterMesh.OcclusionCullExpandBoundsAmountXY = 4800.0 cm -> 48.0 m. */
+/** Default horizontal bounds padding in meters for conservative occlusion queries. */
 export const WATER_DEFAULT_OCCLUSION_CULL_EXPAND_XZ_M = 48.0;
 
-/**
- * 8 surrounding FarMesh skirt offsets around WaterZoneBounds2D in ForgeaX horizontal (X, Z) coordinates.
- */
+/** 8 surrounding skirt directions framing the active zone region in XZ. */
 const FAR_MESH_TILE_OFFSETS_XZ: readonly Vec2[] = Object.freeze([
   Object.freeze([-1.0, 1.0] as const),
   Object.freeze([0.0, 1.0] as const),
@@ -182,23 +169,21 @@ export interface WaterBounds3D {
   readonly maxM: Vec3;
 }
 
-export type WaterQuadTreeBodyKind = 'river' | 'lake' | 'ocean';
+export type WaterTileTreeBodyKind = 'river' | 'lake' | 'ocean';
 
-/**
- * 1:1 WaterBodyRenderData (WaterQuadTree.h:15-74) in SI meters and ForgeaX Y-up.
- */
+/** Per-body rendering metadata indexed by quadtree nodes in SI meters and Y-up. */
 export interface WaterBodyRenderDataInput {
-  readonly bodyType: WaterQuadTreeBodyKind;
+  readonly bodyType: WaterTileTreeBodyKind;
   readonly materialKey: string | undefined;
   readonly riverToLakeMaterialKey?: string | undefined;
   readonly riverToOceanMaterialKey?: string | undefined;
-  /** World Y height of the water surface plane (Lake / Ocean). */
+  /** World Y height of the planar water surface (Lake / Ocean). */
   readonly surfaceBaseHeightM: number;
   readonly boundsMinYM: number;
   readonly boundsMaxYM: number;
   readonly maxWaveHeightM: number;
   readonly priority: number;
-  /** Persistent row index in GPU WaterBodyData SSBO (@group(1) @binding(1)). */
+  /** Persistent row index in the GPU WaterBodyData storage buffer. */
   readonly waterBodyIndex: number;
 }
 
@@ -208,9 +193,7 @@ export interface WaterBodyRenderData extends WaterBodyRenderDataInput {
   riverToOceanMaterialIndex: number;
 }
 
-/**
- * Base [-0.5, 0.5]^2 Morton Z-order tile mesh for one density level (WaterVertexFactory.h:37-161).
- */
+/** Unit [-0.5, 0.5]^2 Morton Z-order checkerboard tile grid for one density tier. */
 export interface WaterTileMesh {
   readonly numQuadsPerSide: number;
   readonly vertexCount: number;
@@ -220,45 +203,35 @@ export interface WaterTileMesh {
   readonly meshAsset: MeshAsset;
 }
 
-/**
- * Inward-pointing frustum half-space plane: dot(normal, pointM) + constant >= 0 inside frustum.
- */
+/** Inward-pointing half-space plane: dot(normal, pointM) + constant >= 0 lies inside. */
 export interface WaterFrustumPlane {
   readonly normal: Vec3;
   readonly constant: number;
 }
 
-/**
- * 6-plane convex frustum volume using FConvexVolume::IntersectBox (ConvexVolume.cpp:160-223).
- */
+/** Convex 6-plane view frustum supporting conservative AABB intersection tests. */
 export interface WaterFrustum {
   readonly planes: readonly WaterFrustumPlane[];
   intersectBox(centerM: Vec3, halfExtentM: Vec3): boolean;
 }
 
-/**
- * 1:1 FViewWaterQuadTree::WaterLODParams (WaterMeshSceneProxy.h:44-49, WaterMeshSceneProxy.cpp:1339-1358).
- */
+/** Observer-elevation LOD floor and vertical morph blend fraction. */
 export interface WaterLodParams {
   readonly lowestLod: number;
   readonly heightLodFactor: number;
   readonly waterHeightForLodM: number;
 }
 
-/**
- * 1:1 WaterQuadTreeConstants (WaterMeshSceneProxy.h:24-38, WaterMeshSceneProxy.cpp:175-190).
- */
-export interface WaterQuadTreeConstants {
+/** Precomputed tile density ladder parameters for a zone traversal. */
+export interface WaterTileLodConstants {
   readonly lodScaleM: number;
   readonly numQuadsLod0: number;
   readonly densityCount: number;
   readonly forceCollapseDensityLevel: number;
 }
 
-/**
- * 1:1 WaterQuadTree::FTraversalDesc (WaterQuadTree.h:116-138).
- */
-export interface WaterQuadTreeTraversalDesc {
+/** Per-view traversal parameters for selecting visible water surface tiles. */
+export interface WaterTileTreeTraversalDesc {
   readonly lowestLod: number;
   readonly lodCount: number;
   readonly densityCount: number;
@@ -273,11 +246,8 @@ export interface WaterQuadTreeTraversalDesc {
   readonly occlusionCullingFarMeshOffset?: number | undefined;
 }
 
-/**
- * Batched instanced draw descriptor for one (MaterialIndex, DensityIndex) bucket
- * (WaterMeshSceneProxy.cpp:588-702).
- */
-export interface WaterQuadTreeRenderBucket {
+/** Batched instanced draw slice for one (materialIndex, densityIndex) bucket. */
+export interface WaterTileRenderBucket {
   readonly bucketIndex: number;
   readonly materialIndex: number;
   readonly materialKey: string;
@@ -285,18 +255,15 @@ export interface WaterQuadTreeRenderBucket {
   readonly numQuadsPerTileSide: number;
   readonly firstInstance: number;
   readonly instanceCount: number;
-  /** Representative GPU WaterBodyData index for draw-level uniform fallback (FarMesh / single-body draws). */
+  /** Representative GPU body index for draw-level uniform binding. */
   readonly representativeBodyIndex: number;
   readonly containsFarMesh: boolean;
 }
 
-/**
- * 1:1 WaterQuadTree::FTraversalOutput + sorted contiguous 32-byte WaterInstanceDataBuffers upload
- * (WaterQuadTree.h:98-113, WaterMeshSceneProxy.cpp:588-705).
- */
-export interface WaterQuadTreeTraversalOutput extends WaterMeshInstanceDrawUpload {
+/** Sorted per-bucket tile draw list paired with its packed 32-byte GPU instance buffer. */
+export interface WaterTileTreeTraversalOutput extends WaterMeshInstanceDrawUpload {
   readonly bucketInstanceCounts: Int32Array;
-  readonly buckets: readonly WaterQuadTreeRenderBucket[];
+  readonly buckets: readonly WaterTileRenderBucket[];
 }
 
 export interface WaterFarMeshInstance {
@@ -304,10 +271,8 @@ export interface WaterFarMeshInstance {
   readonly scaleXZ: Vec2;
 }
 
-/**
- * 1:1 WaterQuadTreeBuilder::WaterBody (WaterQuadTreeBuilder.h:16-36, WaterMeshComponent.cpp:341-546).
- */
-export interface WaterQuadTreeBuilderBody {
+/** Water body geometric input submitted to WaterTileTreeBuilder. */
+export interface WaterTileTreeBuilderBody {
   readonly bodyType: WaterBodyType;
   readonly materialKey: string | undefined;
   readonly riverToLakeMaterialKey?: string | undefined;
@@ -317,17 +282,16 @@ export interface WaterQuadTreeBuilderBody {
   readonly waterBodyIndex: number;
   readonly surfaceBaseHeightM: number;
   readonly maxWaveHeightM?: number | undefined;
-  /** When true, boundsM already includes +maxWaveHeightM vertical expansion (prevents double-padding). */
+  /** True when boundsM already accounts for +maxWaveHeightM upward wave displacement. */
   readonly boundsAreWaveExpanded?: boolean | undefined;
-  /** Closed 2D polygon batches in world XZ meters (Lake convex hulls/spline ring, or single Ocean coastline ring). */
+  /** Closed 2D polygons in world XZ meters (lake outlines or ocean island cutouts). */
   readonly polygonBatchesXZ?: readonly (readonly Vec2[])[] | undefined;
-  /** Optional explicit 3D polygon bounds (defaults to boundsM expanded upward by maxWaveHeightM). */
   readonly polygonBoundsM?: WaterBounds3D | undefined;
-  /** Per-segment or fallback 3D AABBs in world meters for River bodies (WaterMeshComponent.cpp:366-404). */
+  /** Per-segment or fallback world-space 3D AABBs for river bodies. */
   readonly riverBoxesM?: readonly WaterBounds3D[] | undefined;
 }
 
-export interface WaterQuadTreeBuilderConfig {
+export interface WaterTileTreeBuilderConfig {
   readonly waterZoneBoundsXZ: WaterZoneBoundsXZ;
   readonly extentInTilesXZ: readonly [number, number];
   readonly tileSizeM: number;
@@ -339,7 +303,7 @@ export interface WaterQuadTreeBuilderConfig {
 }
 
 export interface WaterViewTraversalInput {
-  readonly quadTree: WaterQuadTree;
+  readonly quadTree: WaterSurfaceQuadtree;
   readonly observerPositionM: Vec3;
   readonly tessellationFactor?: number | undefined;
   readonly lodScale?: number | undefined;
@@ -352,8 +316,8 @@ export interface WaterViewTraversalInput {
   readonly occlusionCullingFarMeshOffset?: number | undefined;
 }
 
-export interface WaterViewTraversalResult extends WaterQuadTreeTraversalOutput {
-  readonly constants: WaterQuadTreeConstants;
+export interface WaterViewTraversalResult extends WaterTileTreeTraversalOutput {
+  readonly constants: WaterTileLodConstants;
   readonly lodParams: WaterLodParams;
   readonly densityMeshes: readonly WaterTileMesh[];
 }
@@ -367,7 +331,7 @@ interface MutableBox3D {
   maxZ: number;
 }
 
-interface QuadTreeNode {
+interface TileTreeNode {
   bounds: MutableBox3D;
   waterBodyIndex: number;
   transitionWaterBodyIndex: number;
@@ -396,7 +360,7 @@ interface StagingTileRecord {
 const tileMeshCache = new Map<number, WaterTileMesh>();
 const stagingPackScratch = new Float32Array(8);
 
-function ueFrac(value: number): number {
+function fract(value: number): number {
   return value - Math.floor(value);
 }
 
@@ -422,7 +386,6 @@ function freezeBounds3D(box: MutableBox3D): WaterBounds3D {
   });
 }
 
-/** 1:1 TBox::IntersectXY & TBox2::Intersect (Box.h:836-853, Box2D.h:599-612): inclusive edge overlap. */
 function boxesIntersectXZ(
   aMinX: number,
   aMinZ: number,
@@ -436,8 +399,7 @@ function boxesIntersectXZ(
   return !(aMinX > bMaxX || bMinX > aMaxX || aMinZ > bMaxZ || bMinZ > aMaxZ);
 }
 
-/** 1:1 FBox2D::ComputeSquaredDistanceToPoint (Box2D.h:205-225). */
-function computeSquaredDistanceToBoxXZ(
+function squaredDistancePointToBoxXZ(
   minX: number,
   minZ: number,
   maxX: number,
@@ -464,10 +426,10 @@ function bilerp(
 }
 
 /**
- * 1:1 FMath::ReverseMortonCode2 (GenericPlatformMath.h:847-855).
- * Compacts even bits of a 32-bit unsigned Morton index into a 16-bit coordinate.
+ * Extracts even bits of a 32-bit Morton Z-order index into a compact 16-bit coordinate
+ * using standard bit-compaction masks.
  */
-export function reverseMortonCode2(code: number): number {
+export function deinterleaveMortonBits(code: number): number {
   let x = (code >>> 0) & 0x55555555;
   x = ((x ^ (x >>> 1)) & 0x33333333) >>> 0;
   x = ((x ^ (x >>> 2)) & 0x0f0f0f0f) >>> 0;
@@ -477,11 +439,10 @@ export function reverseMortonCode2(code: number): number {
 }
 
 /**
- * 1:1 WaterMesh vertex buffer + WaterMesh index buffer (WaterVertexFactory.h:37-161) in ForgeaX RH Y-up:
- * - Local vertex positions lie strictly in [-0.5, 0.5]^2 on (X, Z) with Y = 0;
- * - Indices are ordered by 2D Morton Z-order (`ReverseMortonCode2(Morton)`, `ReverseMortonCode2(Morton >> 1)`);
- * - Checkerboard alternating diagonal (`((squareX + squareZ) & 1) !== 0`) guarantees symmetric 4-way LOD morphing
- *   and +Y upward CCW front-facing triangles: (B - A) x (C - A) = (0, +dx * dz, 0).
+ * Builds a cached unit [-0.5, 0.5]^2 planar tile mesh on XZ (Y = 0) with:
+ * - Morton Z-order quad traversal for post-transform vertex cache locality;
+ * - Alternating checkerboard diagonals enabling symmetric continuous vertex morphing
+ *   with +Y upward CCW front-facing triangles.
  */
 export function createWaterTileMesh(numQuadsPerSide: number): WaterTileMesh {
   const quads = Math.max(1, Math.trunc(numQuadsPerSide));
@@ -490,28 +451,28 @@ export function createWaterTileMesh(numQuadsPerSide: number): WaterTileMesh {
     return cached;
   }
 
-  const numVertsPerSide = quads + 1;
-  const vertexCount = numVertsPerSide * numVertsPerSide;
+  const vertsPerSide = quads + 1;
+  const vertexCount = vertsPerSide * vertsPerSide;
   const indexCount = quads * quads * 6;
   const positions = new Float32Array(vertexCount * 3);
   const interleaved8 = new Float32Array(vertexCount * 8);
 
-  for (let vertZ = 0; vertZ < numVertsPerSide; vertZ++) {
-    const v = vertZ / quads;
-    const posZ = v - 0.5;
-    for (let vertX = 0; vertX < numVertsPerSide; vertX++) {
-      const u = vertX / quads;
-      const posX = u - 0.5;
-      const vIdx = vertZ * numVertsPerSide + vertX;
+  for (let vz = 0; vz < vertsPerSide; vz++) {
+    const v = vz / quads;
+    const pz = v - 0.5;
+    for (let vx = 0; vx < vertsPerSide; vx++) {
+      const u = vx / quads;
+      const px = u - 0.5;
+      const vIdx = vz * vertsPerSide + vx;
       const pBase = vIdx * 3;
-      positions[pBase] = posX;
+      positions[pBase] = px;
       positions[pBase + 1] = 0.0;
-      positions[pBase + 2] = posZ;
+      positions[pBase + 2] = pz;
 
       const iBase = vIdx * 8;
-      interleaved8[iBase] = posX;
+      interleaved8[iBase] = px;
       interleaved8[iBase + 1] = 0.0;
-      interleaved8[iBase + 2] = posZ;
+      interleaved8[iBase + 2] = pz;
       interleaved8[iBase + 3] = 0.0;
       interleaved8[iBase + 4] = 1.0;
       interleaved8[iBase + 5] = 0.0;
@@ -520,30 +481,28 @@ export function createWaterTileMesh(numQuadsPerSide: number): WaterTileMesh {
     }
   }
 
-  // WaterVertexFactory.h:46-53: uint16 when NumQuadsPerSide < 256 (vertexCount <= 65536), else uint32.
   const indices = quads < 256 ? new Uint16Array(indexCount) : new Uint32Array(indexCount);
-  const mortonLimit = waterRoundUpToPowerOfTwoU32(quads);
-  const totalMortonCodes = mortonLimit * mortonLimit;
+  const mortonDim = waterRoundUpToPowerOfTwoU32(quads);
+  const totalCodes = mortonDim * mortonDim;
   let writeOffset = 0;
 
-  for (let morton = 0; morton < totalMortonCodes; morton++) {
-    const squareX = reverseMortonCode2(morton);
-    const squareZ = reverseMortonCode2(morton >>> 1);
-    if (squareX >= quads || squareZ >= quads) {
-      continue;
-    }
-    const forwardDiagonal = ((squareX + squareZ) & 1) !== 0;
-    const index0 = squareX + squareZ * numVertsPerSide;
-    const index1 = index0 + 1;
-    const index2 = index0 + numVertsPerSide;
-    const index3 = index2 + 1;
+  for (let morton = 0; morton < totalCodes; morton++) {
+    const qx = deinterleaveMortonBits(morton);
+    const qz = deinterleaveMortonBits(morton >>> 1);
+    if (qx >= quads || qz >= quads) continue;
 
-    indices[writeOffset] = index3;
-    indices[writeOffset + 1] = index1;
-    indices[writeOffset + 2] = forwardDiagonal ? index2 : index0;
-    indices[writeOffset + 3] = index0;
-    indices[writeOffset + 4] = index2;
-    indices[writeOffset + 5] = forwardDiagonal ? index1 : index3;
+    const flipDiag = ((qx + qz) & 1) !== 0;
+    const i0 = qx + qz * vertsPerSide;
+    const i1 = i0 + 1;
+    const i2 = i0 + vertsPerSide;
+    const i3 = i2 + 1;
+
+    indices[writeOffset] = i3;
+    indices[writeOffset + 1] = i1;
+    indices[writeOffset + 2] = flipDiag ? i2 : i0;
+    indices[writeOffset + 3] = i0;
+    indices[writeOffset + 4] = i2;
+    indices[writeOffset + 5] = flipDiag ? i1 : i3;
     writeOffset += 6;
   }
 
@@ -566,26 +525,24 @@ export function createWaterTileMesh(numQuadsPerSide: number): WaterTileMesh {
   return built;
 }
 
-/**
- * 1:1 WaterMesh proxy constructor density ladder (WaterMeshSceneProxy.cpp:175-190, 211-227).
- */
-export function resolveWaterQuadTreeConstants(
+/** Resolves LOD distance scale and geometric density tier ladder for a tile tree. */
+export function resolveWaterTileLodConstants(
   leafSizeM: number,
   treeDepth: number,
   tessellationFactor = WATER_DEFAULT_TESSELLATION_FACTOR,
   lodScale = WATER_DEFAULT_LOD_SCALE,
   forceCollapseDensityLevel = WATER_FORCE_COLLAPSE_DISABLED,
-): WaterQuadTreeConstants {
+): WaterTileLodConstants {
   const clampedTess = clampNumber(
     Math.trunc(tessellationFactor),
     WATER_MIN_TESSELLATION_FACTOR,
     WATER_MAX_TESSELLATION_FACTOR,
   );
   const numQuadsLod0 = 1 << clampedTess;
-  const safeLeafSizeM = leafSizeM > 0 ? leafSizeM : WATER_DEFAULT_TILE_SIZE_M;
+  const safeLeafSizeM = leafSizeM > 0.0 ? leafSizeM : WATER_DEFAULT_TILE_SIZE_M;
   const lodScaleM = safeLeafSizeM * Math.max(lodScale, WATER_MIN_LOD_SCALE);
-  const effectiveTreeDepth = Math.max(1, Math.trunc(treeDepth));
-  const densityCount = Math.max(1, Math.min(effectiveTreeDepth, clampedTess));
+  const effectiveDepth = Math.max(1, Math.trunc(treeDepth));
+  const densityCount = Math.max(1, Math.min(effectiveDepth, clampedTess));
   const resolvedForceCollapse =
     forceCollapseDensityLevel > WATER_FORCE_COLLAPSE_DISABLED
       ? Math.trunc(forceCollapseDensityLevel)
@@ -599,17 +556,13 @@ export function resolveWaterQuadTreeConstants(
   });
 }
 
-/**
- * Builds the density tile mesh ladder d in [0 .. densityCount - 1] with numQuads = max(2, numQuadsLod0 >> d)
- * (WaterMeshSceneProxy.cpp:211-227). FarMesh strictly binds densityMeshes[densityCount - 1].
- */
+/** Builds density tier tile meshes d in [0 .. densityCount - 1] with max(2, numQuadsLod0 >> d) quads. */
 export function createWaterDensityMeshes(
-  constants: WaterQuadTreeConstants,
+  constants: WaterTileLodConstants,
 ): readonly WaterTileMesh[] {
   const meshes: WaterTileMesh[] = [];
   for (let d = 0; d < constants.densityCount; d++) {
-    const numQuads = Math.max(2, constants.numQuadsLod0 >>> d);
-    meshes.push(createWaterTileMesh(numQuads));
+    meshes.push(createWaterTileMesh(Math.max(2, constants.numQuadsLod0 >>> d)));
   }
   return Object.freeze(meshes);
 }
@@ -625,13 +578,9 @@ function normalizeFrustumPlane(
   c: number,
   d: number,
 ): WaterFrustumPlane | undefined {
-  if (!Number.isFinite(a + b + c + d)) {
-    return undefined;
-  }
+  if (!Number.isFinite(a + b + c + d)) return undefined;
   const len = Math.hypot(a, b, c);
-  if (len <= 1e-12) {
-    return undefined;
-  }
+  if (len <= 1e-12) return undefined;
   const inv = 1.0 / len;
   return Object.freeze({
     normal: Object.freeze([a * inv, b * inv, c * inv] as const),
@@ -640,28 +589,24 @@ function normalizeFrustumPlane(
 }
 
 /**
- * Creates a 6-plane frustum volume from inward-pointing planes (dot(normal, p) + constant >= 0).
- * Implementation of FConvexVolume::IntersectBox (ConvexVolume.cpp:194-207).
+ * Constructs a convex frustum volume from inward-pointing planes (dot(n, p) + d >= 0).
+ * Tests AABBs conservatively via the separating-axis support radius |n| . halfExtent.
  */
 export function createWaterFrustumFromPlanes(planes: readonly WaterFrustumPlane[]): WaterFrustum {
   const frozenPlanes = Object.freeze([...planes]);
   return Object.freeze({
     planes: frozenPlanes,
     intersectBox(centerM: Vec3, halfExtentM: Vec3): boolean {
-      const cx = centerM[0];
-      const cy = centerM[1];
-      const cz = centerM[2];
+      const [cx, cy, cz] = centerM;
       const ex = Math.abs(halfExtentM[0]);
       const ey = Math.abs(halfExtentM[1]);
       const ez = Math.abs(halfExtentM[2]);
       for (let i = 0; i < frozenPlanes.length; i++) {
         const plane = requireWaterValue(frozenPlanes[i]);
-        const nx = plane.normal[0];
-        const ny = plane.normal[1];
-        const nz = plane.normal[2];
+        const [nx, ny, nz] = plane.normal;
         const signedDist = nx * cx + ny * cy + nz * cz + plane.constant;
-        const pushOut = Math.abs(nx) * ex + Math.abs(ny) * ey + Math.abs(nz) * ez;
-        if (signedDist + pushOut < 0.0) {
+        const radius = Math.abs(nx) * ex + Math.abs(ny) * ey + Math.abs(nz) * ez;
+        if (signedDist + radius < 0.0) {
           return false;
         }
       }
@@ -671,15 +616,13 @@ export function createWaterFrustumFromPlanes(planes: readonly WaterFrustumPlane[
 }
 
 /**
- * Extracts 6 inward-pointing WebGPU clip-space frustum planes (-w <= x,y <= w, 0 <= z <= w)
- * from a column-major 4x4 view-projection matrix (handles both standard [0, 1] and Reversed-Z [1, 0]).
+ * Gribb-Hartmann frustum plane extraction for column-major 4x4 WebGPU view-projection matrices
+ * (-w <= x, y <= w, 0 <= z <= w; supports both forward-Z and reversed-Z projections).
  */
 export function extractWaterFrustumFromViewProjection(
   viewProj: ArrayLike<number>,
 ): WaterFrustum | undefined {
-  if (viewProj.length < 16) {
-    return undefined;
-  }
+  if (viewProj.length < 16) return undefined;
   const m0 = Number(viewProj[0]);
   const m1 = Number(viewProj[1]);
   const m2 = Number(viewProj[2]);
@@ -707,99 +650,78 @@ export function extractWaterFrustumFromViewProjection(
   ];
   const validPlanes: WaterFrustumPlane[] = [];
   for (const plane of rawPlanes) {
-    if (plane === undefined) {
-      return undefined;
-    }
+    if (plane === undefined) return undefined;
     validPlanes.push(plane);
   }
   return createWaterFrustumFromPlanes(validPlanes);
 }
 
-/**
- * 1:1 SplitPolyWithLine (WaterQuadTree.cpp:935-978) on horizontal (X, Z) polygon vertices.
- */
-function splitPolyWithLineXZ(
+/** Sutherland-Hodgman polygon split across an axis-aligned horizontal line in XZ. */
+function clipPolygonByAxisLineXZ(
   poly: readonly Vec2[],
-  linePointXZ: Vec2,
+  lineOriginXZ: Vec2,
   splitAlongZ: boolean,
-): { readonly poly0: Vec2[]; readonly poly1: Vec2[] } {
+): { readonly positiveHalf: Vec2[]; readonly negativeHalf: Vec2[] } {
   const numVerts = poly.length;
-  const poly0: Vec2[] = [];
-  const poly1: Vec2[] = [];
-  if (numVerts === 0) {
-    return { poly0, poly1 };
-  }
+  const positiveHalf: Vec2[] = [];
+  const negativeHalf: Vec2[] = [];
+  if (numVerts === 0) return { positiveHalf, negativeHalf };
 
-  const planeDist = new Float64Array(numVerts);
+  const signedDist = new Float64Array(numVerts);
   for (let i = 0; i < numVerts; i++) {
     const pt = requireWaterValue(poly[i]);
-    planeDist[i] = splitAlongZ ? pt[1] - linePointXZ[1] : pt[0] - linePointXZ[0];
+    signedDist[i] = splitAlongZ ? pt[1] - lineOriginXZ[1] : pt[0] - lineOriginXZ[0];
   }
 
   for (let cur = 0; cur < numVerts; cur++) {
     const curPt = requireWaterValue(poly[cur]);
-    const curDist = planeDist[cur] ?? 0.0;
-    if (curDist > 0.0) {
-      poly0.push(curPt);
-    } else if (curDist < 0.0) {
-      poly1.push(curPt);
+    const dCur = signedDist[cur] ?? 0.0;
+    if (dCur > 0.0) {
+      positiveHalf.push(curPt);
+    } else if (dCur < 0.0) {
+      negativeHalf.push(curPt);
     } else {
-      // A vertex lying directly on the split line bounds both half-spaces;
-      // omitting it from poly0 drops the positive half whenever edges meet the line at a vertex.
-      poly0.push(curPt);
-      poly1.push(curPt);
+      positiveHalf.push(curPt);
+      negativeHalf.push(curPt);
     }
 
     const next = (cur + 1) % numVerts;
-    const nextDist = planeDist[next] ?? 0.0;
-    if (curDist * nextDist < 0.0) {
+    const dNext = signedDist[next] ?? 0.0;
+    if (dCur * dNext < 0.0) {
       const nextPt = requireWaterValue(poly[next]);
-      const alpha = -curDist / (nextDist - curDist);
-      const hitPt: Vec2 = [
-        curPt[0] + (nextPt[0] - curPt[0]) * alpha,
-        curPt[1] + (nextPt[1] - curPt[1]) * alpha,
+      const t = -dCur / (dNext - dCur);
+      const crossing: Vec2 = [
+        curPt[0] + (nextPt[0] - curPt[0]) * t,
+        curPt[1] + (nextPt[1] - curPt[1]) * t,
       ];
-      poly0.push(hitPt);
-      poly1.push(hitPt);
+      positiveHalf.push(crossing);
+      negativeHalf.push(crossing);
     }
   }
 
-  return { poly0, poly1 };
+  return { positiveHalf, negativeHalf };
 }
 
-/**
- * 1:1 CalcPoly2DArea (WaterQuadTree.cpp:980-990) shifted to poly[0] local origin
- * to eliminate LWC large-coordinate catastrophic cancellation (V3-NEW-03).
- */
-function calcPoly2DAreaXZ(poly: readonly Vec2[]): number {
+/** Origin-shifted shoelace signed area in XZ meters preserving mantissa precision far from origin. */
+function computeSignedPolyAreaXZ(poly: readonly Vec2[]): number {
   const count = poly.length;
-  if (count < 3) {
-    return 0.0;
-  }
-  const origin = requireWaterValue(poly[0]);
-  const ox = origin[0];
-  const oz = origin[1];
-  let resultArea = 0.0;
+  if (count < 3) return 0.0;
+  const [ox, oz] = requireWaterValue(poly[0]);
+  let twiceArea = 0.0;
   for (let i = 0, j = count - 1; i < count; j = i++) {
-    const vert0 = requireWaterValue(poly[i]);
-    const vert1 = requireWaterValue(poly[j]);
-    const v0x = vert0[0] - ox;
-    const v0z = vert0[1] - oz;
-    const v1x = vert1[0] - ox;
-    const v1z = vert1[1] - oz;
-    resultArea += v1x * v0z - v0x * v1z;
+    const v0 = requireWaterValue(poly[i]);
+    const v1 = requireWaterValue(poly[j]);
+    twiceArea += (v1[0] - ox) * (v0[1] - oz) - (v0[0] - ox) * (v1[1] - oz);
   }
-  return resultArea * 0.5;
+  return twiceArea * 0.5;
 }
 
-function normalizePositivePolyXZ(poly: readonly Vec2[]): readonly Vec2[] {
-  if (poly.length < 3) {
-    return poly;
-  }
-  return calcPoly2DAreaXZ(poly) < 0.0 ? [...poly].reverse() : poly;
+function orientPolygonPositiveXZ(poly: readonly Vec2[]): readonly Vec2[] {
+  if (poly.length < 3) return poly;
+  return computeSignedPolyAreaXZ(poly) < 0.0 ? [...poly].reverse() : poly;
 }
 
-function createEmptyNode(bounds: MutableBox3D, parentIndex: number): QuadTreeNode {
+function createEmptyNode(bounds: MutableBox3D, parentIndex: number): TileTreeNode {
   return {
     bounds,
     waterBodyIndex: 0,
@@ -813,7 +735,7 @@ function createEmptyNode(bounds: MutableBox3D, parentIndex: number): QuadTreeNod
   };
 }
 
-function canNodesMerge(a: QuadTreeNode, b: QuadTreeNode): boolean {
+function canNodesMerge(a: TileTreeNode, b: TileTreeNode): boolean {
   return (
     a.waterBodyIndex === b.waterBodyIndex &&
     a.transitionWaterBodyIndex === b.transitionWaterBodyIndex
@@ -821,15 +743,17 @@ function canNodesMerge(a: QuadTreeNode, b: QuadTreeNode): boolean {
 }
 
 /**
- * 1:1 CPU WaterQuadTree (WaterQuadTree.h:85-363, WaterQuadTree.cpp:11-1112).
+ * Spatial quadtree partitioning a WaterZone into uniform-body hierarchical LOD tiles,
+ * supporting polygon-clipped oceans/lakes, river AABBs, horizon far-mesh skirts,
+ * heightfield elevation queries, and per-view frustum/occlusion-culled draw bucketing.
  */
-export class WaterQuadTree {
+export class WaterSurfaceQuadtree {
   private treeDepth = 0;
   private leafSizeM = 0;
   private maxLeafCount = 0;
   private extentInTilesXZ: readonly [number, number] = [0, 0];
   private tileRegionXZ: WaterZoneBoundsXZ = { minM: [0, 0], maxM: [0, 0] };
-  private nodes: QuadTreeNode[] = [];
+  private nodes: TileTreeNode[] = [];
   private waterBodyRenderData: WaterBodyRenderData[] = [];
   private waterMaterials: string[] = [];
   private breadthFirstOrder: number[] = [];
@@ -840,12 +764,12 @@ export class WaterQuadTree {
   private farMeshWaterBodyIndex = 0;
   private isReadOnly = true;
 
-  /** 1:1 WaterQuadTree::GetLODDistance (WaterQuadTree.h:213). */
+  /** Geometric LOD switch threshold radius for lodLevel at lodScaleM. */
   static getLodDistance(lodLevel: number, lodScaleM: number): number {
     return 2 ** (lodLevel + 1) * lodScaleM;
   }
 
-  /** 1:1 WaterQuadTree::InitTree (WaterQuadTree.cpp:466-522). */
+  /** Initializes an empty writable tile tree spanning boundsXZ at base leaf size tileSizeM. */
   initTree(
     boundsXZ: WaterZoneBoundsXZ,
     tileSizeM: number,
@@ -854,7 +778,7 @@ export class WaterQuadTree {
     const area = (boundsXZ.maxM[0] - boundsXZ.minM[0]) * (boundsXZ.maxM[1] - boundsXZ.minM[1]);
     if (!(area > 0.0) || !(tileSizeM > 0.0) || extentInTilesXZ[0] <= 0 || extentInTilesXZ[1] <= 0) {
       throw new Error(
-        'WaterQuadTree.initTree requires positive bounds area, tileSizeM, and extentInTilesXZ',
+        'WaterSurfaceQuadtree.initTree requires positive bounds area, tileSizeM, and extentInTilesXZ',
       );
     }
 
@@ -873,7 +797,7 @@ export class WaterQuadTree {
     this.breadthFirstOrder = [];
     this.waterMaterials = [];
 
-    // Slot 0: defaulted "null" render data with INT16_MIN priority (WaterQuadTree.cpp:503-505).
+    // Slot 0 holds the sentinel empty-tile record with lowest possible priority.
     this.waterBodyRenderData = [
       {
         bodyType: 'river',
@@ -902,7 +826,7 @@ export class WaterQuadTree {
       Number.NEGATIVE_INFINITY,
       this.tileRegionXZ.minM[1] + rootWorldSizeM,
     );
-    this.nodes = [createEmptyNode(rootBounds, WATER_QUADTREE_INVALID_PARENT)];
+    this.nodes = [createEmptyNode(rootBounds, WATER_TILE_TREE_INVALID_PARENT)];
     this.isReadOnly = false;
   }
 
@@ -914,7 +838,6 @@ export class WaterQuadTree {
     this.farMeshWaterBodyIndex = 0;
   }
 
-  /** 1:1 WaterQuadTree::AddWaterBodyRenderData (WaterQuadTree.h:165). */
   addWaterBodyRenderData(input: WaterBodyRenderDataInput): number {
     const index = this.waterBodyRenderData.length;
     this.waterBodyRenderData.push({
@@ -926,11 +849,8 @@ export class WaterQuadTree {
     return index;
   }
 
-  /** 1:1 WaterQuadTree::AddWaterTilesInsideBounds (WaterQuadTree.cpp:657-662). */
   addWaterTilesInsideBounds(boundsM: WaterBounds3D, waterBodyRenderDataIndex: number): void {
-    if (this.isReadOnly || this.nodes.length === 0) {
-      return;
-    }
+    if (this.isReadOnly || this.nodes.length === 0) return;
     const meshBounds = createMutableBox(
       this.tileRegionXZ.minM[0],
       0.0,
@@ -950,7 +870,6 @@ export class WaterQuadTree {
     this.addNodesRecursive(0, meshBounds, bodyBounds, waterBodyRenderDataIndex, this.treeDepth);
   }
 
-  /** 1:1 WaterQuadTree::AddOcean (WaterQuadTree.cpp:664-670). */
   addOcean(
     polyXZ: readonly Vec2[],
     oceanBoundsM: WaterBounds3D,
@@ -960,18 +879,14 @@ export class WaterQuadTree {
   }
 
   /**
-   * 1:1 WaterQuadTree::AddOcean (WaterQuadTree.cpp:664-670, 992-1051) generalized cleanly to 0..N
-   * interior island coastline cutouts: carves dry land inside each island polygon and fills water
-   * tiles outside within oceanBoundsM shrunk by LeafSize * 0.25.
+   * Populates ocean tiles inside oceanBoundsM while carving out 0..N dry island cutout polygons.
    */
   addOceanHoles(
     islandPolysXZ: readonly (readonly Vec2[])[],
     oceanBoundsM: WaterBounds3D,
     waterBodyRenderDataIndex: number,
   ): void {
-    if (this.isReadOnly || this.nodes.length === 0) {
-      return;
-    }
+    if (this.isReadOnly || this.nodes.length === 0) return;
     const boxXZ: WaterZoneBoundsXZ = {
       minM: [oceanBoundsM.minM[0], oceanBoundsM.minM[2]],
       maxM: [oceanBoundsM.maxM[0], oceanBoundsM.maxM[2]],
@@ -981,7 +896,7 @@ export class WaterQuadTree {
     for (let i = 0; i < islandPolysXZ.length; i++) {
       const poly = islandPolysXZ[i];
       if (poly !== undefined && poly.length >= 3) {
-        positivePolys.push(normalizePositivePolyXZ(poly));
+        positivePolys.push(orientPolygonPositiveXZ(poly));
       }
     }
     if (positivePolys.length === 0) {
@@ -1003,16 +918,13 @@ export class WaterQuadTree {
     );
   }
 
-  /** 1:1 WaterQuadTree::AddLake (WaterQuadTree.cpp:672-678). */
   addLake(
     polyXZ: readonly Vec2[],
     lakeBoundsM: WaterBounds3D,
     waterBodyRenderDataIndex: number,
   ): void {
-    if (this.isReadOnly || this.nodes.length === 0 || polyXZ.length < 3) {
-      return;
-    }
-    const positivePoly = normalizePositivePolyXZ(polyXZ);
+    if (this.isReadOnly || this.nodes.length === 0 || polyXZ.length < 3) return;
+    const positivePoly = orientPolygonPositiveXZ(polyXZ);
     const root = requireWaterValue(this.nodes[0]).bounds;
     const rootBoxXZ: WaterZoneBoundsXZ = {
       minM: [root.minX, root.minZ],
@@ -1028,7 +940,6 @@ export class WaterQuadTree {
     );
   }
 
-  /** 1:1 WaterQuadTree::AddFarMesh (WaterQuadTree.cpp:680-723). */
   addFarMesh(
     farMeshMaterialKey: string | undefined,
     innerRegionXZ: WaterZoneBoundsXZ,
@@ -1076,7 +987,7 @@ export class WaterQuadTree {
     }
   }
 
-  /** 1:1 WaterQuadTree::Unlock (WaterQuadTree.cpp:524-655). */
+  /** Finalizes the tree for read-only traversal, pruning redundant uniform subtrees and indexing BFS order. */
   unlock(pruneRedundantNodes = true): void {
     if (pruneRedundantNodes && this.nodes.length > 1) {
       this.pruneRedundantSubtrees();
@@ -1086,9 +997,7 @@ export class WaterQuadTree {
   }
 
   private swapRemoveNode(nodeIndex: number, endIndex: number): void {
-    if (nodeIndex === endIndex) {
-      return;
-    }
+    if (nodeIndex === endIndex) return;
     const movedNode = requireWaterValue(this.nodes[endIndex]);
     this.nodes[nodeIndex] = movedNode;
     const movedParent = requireWaterValue(this.nodes[movedNode.parentIndex]);
@@ -1131,14 +1040,11 @@ export class WaterQuadTree {
 
   private buildBreadthFirstOrder(): void {
     this.breadthFirstOrder = [];
-    if (this.nodes.length === 0) {
-      return;
-    }
+    if (this.nodes.length === 0) return;
     const queue = new Int32Array(this.nodes.length);
     let front = 0;
-    let count = 0;
+    let count = 1;
     queue[0] = 0;
-    count = 1;
     let nextBfIndex = 0;
 
     while (count > 0) {
@@ -1160,17 +1066,12 @@ export class WaterQuadTree {
     }
   }
 
-  /** 1:1 WaterQuadTree::BuildMaterialIndices (WaterQuadTree.cpp:725-762). */
   buildMaterialIndices(): void {
     const matToIdx = new Map<string, number>();
     const resolveIdx = (key: string | undefined): number => {
-      if (key === undefined || key.length === 0) {
-        return -1;
-      }
+      if (key === undefined || key.length === 0) return -1;
       const existing = matToIdx.get(key);
-      if (existing !== undefined) {
-        return existing;
-      }
+      if (existing !== undefined) return existing;
       const assigned = matToIdx.size;
       matToIdx.set(key, assigned);
       return assigned;
@@ -1190,11 +1091,10 @@ export class WaterQuadTree {
     }
   }
 
-  private updateNodeOverlapAndPriority(node: QuadTreeNode, incomingIndex: number): void {
+  private updateNodeOverlapAndPriority(node: TileTreeNode, incomingIndex: number): void {
     const incoming = requireWaterValue(this.waterBodyRenderData[incomingIndex]);
     const current = requireWaterValue(this.waterBodyRenderData[node.waterBodyIndex]);
 
-    // WaterQuadTree.cpp:308-323: River -> Lake/Ocean transition material arbitration.
     if (
       incoming.bodyType === 'river' &&
       ((current.bodyType === 'lake' && incoming.riverToLakeMaterialKey !== undefined) ||
@@ -1228,7 +1128,6 @@ export class WaterQuadTree {
     }
   }
 
-  /** 1:1 WaterQuadTree::FNode::AddNodes (WaterQuadTree.cpp:299-402). */
   private addNodesRecursive(
     nodeIndex: number,
     meshBounds: MutableBox3D,
@@ -1244,13 +1143,11 @@ export class WaterQuadTree {
 
     node.isSubtreeSameWaterBody = true;
     node.hasCompleteSubtree = true;
-    if (lodLevel === 0) {
-      return;
-    }
+    if (lodLevel === 0) return;
 
     const halfSizeX = (node.bounds.maxX - node.bounds.minX) * 0.5;
     const halfSizeZ = (node.bounds.maxZ - node.bounds.minZ) * 0.5;
-    let prevChild: QuadTreeNode | undefined;
+    let prevChild: TileTreeNode | undefined;
 
     for (let i = 0; i < 4; i++) {
       const slot = i as 0 | 1 | 2 | 3;
@@ -1327,9 +1224,7 @@ export class WaterQuadTree {
 
       if (childIndex > 0) {
         const childNode = requireWaterValue(this.nodes[childIndex]);
-        if (prevChild === undefined) {
-          prevChild = childNode;
-        }
+        if (prevChild === undefined) prevChild = childNode;
         if (!childNode.isSubtreeSameWaterBody || !canNodesMerge(childNode, prevChild)) {
           node.isSubtreeSameWaterBody = false;
         }
@@ -1353,9 +1248,7 @@ export class WaterQuadTree {
     const minZ = boxXZ.minM[1] + shrinkM;
     const maxX = boxXZ.maxM[0] - shrinkM;
     const maxZ = boxXZ.maxM[1] - shrinkM;
-    if (maxX < minX || maxZ < minZ) {
-      return;
-    }
+    if (maxX < minX || maxZ < minZ) return;
     this.addWaterTilesInsideBounds(
       {
         minM: [minX, yBoundsM[0], minZ],
@@ -1365,156 +1258,153 @@ export class WaterQuadTree {
     );
   }
 
-  /** 1:1 WaterQuadTree::AddOceanRecursive (WaterQuadTree.cpp:992-1051). */
   private addOceanHolesRecursive(
     polysXZ: readonly (readonly Vec2[])[],
     boxXZ: WaterZoneBoundsXZ,
     yBoundsM: readonly [number, number],
-    hSplit: boolean,
+    splitAlongZ: boolean,
     depth: number,
     waterBodyRenderDataIndex: number,
   ): void {
     const boxArea = (boxXZ.maxM[0] - boxXZ.minM[0]) * (boxXZ.maxM[1] - boxXZ.minM[1]);
-    if (!(boxArea > 0.0)) {
-      return;
-    }
-    const areaEpsilon = boxArea * POLY_SPLIT_AREA_EPSILON_RATIO;
+    if (!(boxArea > 0.0)) return;
+    const areaEps = boxArea * POLY_COVERAGE_AREA_EPSILON_RATIO;
     const shrinkM = this.leafSizeM * OCEAN_LEAF_SHRINK_FACTOR;
 
     if (depth === 0) {
       let totalLandArea = 0.0;
       for (let i = 0; i < polysXZ.length; i++) {
-        totalLandArea += calcPoly2DAreaXZ(requireWaterValue(polysXZ[i]));
+        totalLandArea += computeSignedPolyAreaXZ(requireWaterValue(polysXZ[i]));
       }
-      if (totalLandArea < boxArea - areaEpsilon) {
+      if (totalLandArea < boxArea - areaEps) {
         this.submitShrunkTileBox(boxXZ, yBoundsM, shrinkM, waterBodyRenderDataIndex);
       }
       return;
     }
 
-    const centerX = (boxXZ.minM[0] + boxXZ.maxM[0]) * 0.5;
-    const centerZ = (boxXZ.minM[1] + boxXZ.maxM[1]) * 0.5;
-    const polys0: (readonly Vec2[])[] = [];
-    const polys1: (readonly Vec2[])[] = [];
-    let area0 = 0.0;
-    let area1 = 0.0;
+    const midX = (boxXZ.minM[0] + boxXZ.maxM[0]) * 0.5;
+    const midZ = (boxXZ.minM[1] + boxXZ.maxM[1]) * 0.5;
+    const posPolys: (readonly Vec2[])[] = [];
+    const negPolys: (readonly Vec2[])[] = [];
+    let posArea = 0.0;
+    let negArea = 0.0;
     for (let i = 0; i < polysXZ.length; i++) {
-      const { poly0, poly1 } = splitPolyWithLineXZ(
+      const { positiveHalf, negativeHalf } = clipPolygonByAxisLineXZ(
         requireWaterValue(polysXZ[i]),
-        [centerX, centerZ],
-        hSplit,
+        [midX, midZ],
+        splitAlongZ,
       );
-      const a0 = calcPoly2DAreaXZ(poly0);
-      if (a0 > 0.0) {
-        polys0.push(poly0);
-        area0 += a0;
+      const aPos = computeSignedPolyAreaXZ(positiveHalf);
+      if (aPos > 0.0) {
+        posPolys.push(positiveHalf);
+        posArea += aPos;
       }
-      const a1 = calcPoly2DAreaXZ(poly1);
-      if (a1 > 0.0) {
-        polys1.push(poly1);
-        area1 += a1;
+      const aNeg = computeSignedPolyAreaXZ(negativeHalf);
+      if (aNeg > 0.0) {
+        negPolys.push(negativeHalf);
+        negArea += aNeg;
       }
     }
 
-    const halfBox0: WaterZoneBoundsXZ = hSplit
-      ? { minM: [boxXZ.minM[0], centerZ], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] }
-      : { minM: [centerX, boxXZ.minM[1]], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] };
-    if (area0 > areaEpsilon) {
+    const posBox: WaterZoneBoundsXZ = splitAlongZ
+      ? { minM: [boxXZ.minM[0], midZ], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] }
+      : { minM: [midX, boxXZ.minM[1]], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] };
+    if (posArea > areaEps) {
       this.addOceanHolesRecursive(
-        polys0,
-        halfBox0,
+        posPolys,
+        posBox,
         yBoundsM,
-        !hSplit,
+        !splitAlongZ,
         depth - 1,
         waterBodyRenderDataIndex,
       );
     } else {
-      this.submitShrunkTileBox(halfBox0, yBoundsM, shrinkM, waterBodyRenderDataIndex);
+      this.submitShrunkTileBox(posBox, yBoundsM, shrinkM, waterBodyRenderDataIndex);
     }
 
-    const halfBox1: WaterZoneBoundsXZ = hSplit
-      ? { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [boxXZ.maxM[0], centerZ] }
-      : { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [centerX, boxXZ.maxM[1]] };
-    if (area1 > areaEpsilon) {
+    const negBox: WaterZoneBoundsXZ = splitAlongZ
+      ? { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [boxXZ.maxM[0], midZ] }
+      : { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [midX, boxXZ.maxM[1]] };
+    if (negArea > areaEps) {
       this.addOceanHolesRecursive(
-        polys1,
-        halfBox1,
+        negPolys,
+        negBox,
         yBoundsM,
-        !hSplit,
+        !splitAlongZ,
         depth - 1,
         waterBodyRenderDataIndex,
       );
     } else {
-      this.submitShrunkTileBox(halfBox1, yBoundsM, shrinkM, waterBodyRenderDataIndex);
+      this.submitShrunkTileBox(negBox, yBoundsM, shrinkM, waterBodyRenderDataIndex);
     }
   }
 
-  /** 1:1 WaterQuadTree::AddLakeRecursive (WaterQuadTree.cpp:1053-1112). */
   private addLakeRecursive(
     polyXZ: readonly Vec2[],
     boxXZ: WaterZoneBoundsXZ,
     yBoundsM: readonly [number, number],
-    hSplit: boolean,
+    splitAlongZ: boolean,
     depth: number,
     waterBodyRenderDataIndex: number,
   ): void {
     const boxArea = (boxXZ.maxM[0] - boxXZ.minM[0]) * (boxXZ.maxM[1] - boxXZ.minM[1]);
-    if (!(boxArea > 0.0)) {
-      return;
-    }
-    const areaEpsilon = boxArea * POLY_SPLIT_AREA_EPSILON_RATIO;
+    if (!(boxArea > 0.0)) return;
+    const areaEps = boxArea * POLY_COVERAGE_AREA_EPSILON_RATIO;
     const shrinkM = this.leafSizeM * LAKE_LEAF_SHRINK_FACTOR;
 
     if (depth === 0) {
-      if (calcPoly2DAreaXZ(polyXZ) > 0.0) {
+      if (computeSignedPolyAreaXZ(polyXZ) > 0.0) {
         this.submitShrunkTileBox(boxXZ, yBoundsM, shrinkM, waterBodyRenderDataIndex);
       }
       return;
     }
 
-    const centerX = (boxXZ.minM[0] + boxXZ.maxM[0]) * 0.5;
-    const centerZ = (boxXZ.minM[1] + boxXZ.maxM[1]) * 0.5;
-    const { poly0, poly1 } = splitPolyWithLineXZ(polyXZ, [centerX, centerZ], hSplit);
-    const fullHalfThreshold = boxArea * 0.5 - areaEpsilon;
+    const midX = (boxXZ.minM[0] + boxXZ.maxM[0]) * 0.5;
+    const midZ = (boxXZ.minM[1] + boxXZ.maxM[1]) * 0.5;
+    const { positiveHalf, negativeHalf } = clipPolygonByAxisLineXZ(
+      polyXZ,
+      [midX, midZ],
+      splitAlongZ,
+    );
+    const fullHalfThreshold = boxArea * 0.5 - areaEps;
 
-    const halfBox0: WaterZoneBoundsXZ = hSplit
-      ? { minM: [boxXZ.minM[0], centerZ], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] }
-      : { minM: [centerX, boxXZ.minM[1]], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] };
-    const area0 = calcPoly2DAreaXZ(poly0);
-    if (area0 > fullHalfThreshold) {
-      this.submitShrunkTileBox(halfBox0, yBoundsM, shrinkM, waterBodyRenderDataIndex);
-    } else if (area0 > 0.0) {
+    const posBox: WaterZoneBoundsXZ = splitAlongZ
+      ? { minM: [boxXZ.minM[0], midZ], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] }
+      : { minM: [midX, boxXZ.minM[1]], maxM: [boxXZ.maxM[0], boxXZ.maxM[1]] };
+    const posArea = computeSignedPolyAreaXZ(positiveHalf);
+    if (posArea > fullHalfThreshold) {
+      this.submitShrunkTileBox(posBox, yBoundsM, shrinkM, waterBodyRenderDataIndex);
+    } else if (posArea > 0.0) {
       this.addLakeRecursive(
-        poly0,
-        halfBox0,
+        positiveHalf,
+        posBox,
         yBoundsM,
-        !hSplit,
+        !splitAlongZ,
         depth - 1,
         waterBodyRenderDataIndex,
       );
     }
 
-    const halfBox1: WaterZoneBoundsXZ = hSplit
-      ? { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [boxXZ.maxM[0], centerZ] }
-      : { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [centerX, boxXZ.maxM[1]] };
-    const area1 = calcPoly2DAreaXZ(poly1);
-    if (area1 > fullHalfThreshold) {
-      this.submitShrunkTileBox(halfBox1, yBoundsM, shrinkM, waterBodyRenderDataIndex);
-    } else if (area1 > 0.0) {
+    const negBox: WaterZoneBoundsXZ = splitAlongZ
+      ? { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [boxXZ.maxM[0], midZ] }
+      : { minM: [boxXZ.minM[0], boxXZ.minM[1]], maxM: [midX, boxXZ.maxM[1]] };
+    const negArea = computeSignedPolyAreaXZ(negativeHalf);
+    if (negArea > fullHalfThreshold) {
+      this.submitShrunkTileBox(negBox, yBoundsM, shrinkM, waterBodyRenderDataIndex);
+    } else if (negArea > 0.0) {
       this.addLakeRecursive(
-        poly1,
-        halfBox1,
+        negativeHalf,
+        negBox,
         yBoundsM,
-        !hSplit,
+        !splitAlongZ,
         depth - 1,
         waterBodyRenderDataIndex,
       );
     }
   }
 
-  /** 1:1 WaterQuadTree::FNode::CanRender (WaterQuadTree.cpp:132-138). */
   private canRenderNode(
-    node: QuadTreeNode,
+    node: TileTreeNode,
     densityLevel: number,
     forceCollapseDensityLevel: number,
     renderData: WaterBodyRenderData,
@@ -1526,13 +1416,12 @@ export class WaterQuadTree {
     );
   }
 
-  /** 1:1 WaterQuadTree::FNode::AddNodeForRender (WaterQuadTree.cpp:11-95). */
   private addNodeForRender(
-    node: QuadTreeNode,
+    node: TileTreeNode,
     renderData: WaterBodyRenderData,
     densityLevel: number,
     lodLevel: number,
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
     lodMorphingEnabled: boolean,
     bucketCounts: Int32Array,
     staging: StagingTileRecord[],
@@ -1563,9 +1452,7 @@ export class WaterQuadTree {
       }
     }
 
-    if (materialIndex < 0 || desc.densityCount <= 0) {
-      return;
-    }
+    if (materialIndex < 0 || desc.densityCount <= 0) return;
 
     const densityIndex = Math.min(densityLevel, desc.densityCount - 1);
     const bucketIndex = materialIndex * desc.densityCount + densityIndex;
@@ -1579,7 +1466,7 @@ export class WaterQuadTree {
     const shouldMorph = lodMorphingEnabled && densityIndex !== desc.densityCount - 1;
     const canMorphTwice = densityIndex < desc.densityCount - 2;
 
-    packWaterQuadTreeTileInstance(stagingPackScratch, 0, {
+    packWaterTileInstance(stagingPackScratch, 0, {
       translationWorldM: [centerX, baseHeightM, centerZ],
       scaleXZ: [scaleX, scaleZ],
       waterBodyIndex: nodeWaterBodyIndex,
@@ -1605,14 +1492,12 @@ export class WaterQuadTree {
   }
 
   private isNodeVisibleAndUnoccluded(
-    node: QuadTreeNode,
+    node: TileTreeNode,
     frustum: WaterFrustum,
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
   ): boolean {
     const { bounds } = node;
-    if (!(bounds.maxY >= bounds.minY)) {
-      return false;
-    }
+    if (!(bounds.maxY >= bounds.minY)) return false;
     const centerM: Vec3 = [
       (bounds.minX + bounds.maxX) * 0.5,
       (bounds.minY + bounds.maxY) * 0.5,
@@ -1654,21 +1539,18 @@ export class WaterQuadTree {
     return true;
   }
 
-  /** 1:1 WaterQuadTree::FNode::SelectLODRefinement (WaterQuadTree.cpp:141-178). */
   private selectLodRefinement(
-    node: QuadTreeNode,
+    node: TileTreeNode,
     densityLevel: number,
     lodLevel: number,
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
     frustum: WaterFrustum,
     forceCollapse: number,
     lodMorphingEnabled: boolean,
     bucketCounts: Int32Array,
     staging: StagingTileRecord[],
   ): void {
-    if (!this.isNodeVisibleAndUnoccluded(node, frustum, desc)) {
-      return;
-    }
+    if (!this.isNodeVisibleAndUnoccluded(node, frustum, desc)) return;
     const renderData = requireWaterValue(this.waterBodyRenderData[node.waterBodyIndex]);
     if (this.canRenderNode(node, densityLevel, forceCollapse, renderData)) {
       this.addNodeForRender(
@@ -1701,25 +1583,22 @@ export class WaterQuadTree {
     }
   }
 
-  /** 1:1 WaterQuadTree::FNode::SelectLOD (WaterQuadTree.cpp:180-297). */
   private selectLod(
-    node: QuadTreeNode,
+    node: TileTreeNode,
     lodLevel: number,
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
     frustum: WaterFrustum,
     forceCollapse: number,
     lodMorphingEnabled: boolean,
     bucketCounts: Int32Array,
     staging: StagingTileRecord[],
   ): void {
-    if (!this.isNodeVisibleAndUnoccluded(node, frustum, desc)) {
-      return;
-    }
+    if (!this.isNodeVisibleAndUnoccluded(node, frustum, desc)) return;
 
     const renderData = requireWaterValue(this.waterBodyRenderData[node.waterBodyIndex]);
     const { bounds } = node;
-    const closestDistanceToTile = Math.sqrt(
-      computeSquaredDistanceToBoxXZ(
+    const closestDistM = Math.sqrt(
+      squaredDistancePointToBoxXZ(
         bounds.minX,
         bounds.minZ,
         bounds.maxX,
@@ -1729,7 +1608,7 @@ export class WaterQuadTree {
       ),
     );
 
-    if (closestDistanceToTile > WaterQuadTree.getLodDistance(lodLevel, desc.lodScaleM)) {
+    if (closestDistM > WaterSurfaceQuadtree.getLodDistance(lodLevel, desc.lodScaleM)) {
       if (this.canRenderNode(node, 0, forceCollapse, renderData)) {
         this.addNodeForRender(
           node,
@@ -1779,7 +1658,7 @@ export class WaterQuadTree {
     }
 
     if (
-      closestDistanceToTile > WaterQuadTree.getLodDistance(lodLevel - 1, desc.lodScaleM) ||
+      closestDistM > WaterSurfaceQuadtree.getLodDistance(lodLevel - 1, desc.lodScaleM) ||
       lodLevel === desc.lowestLod
     ) {
       if (this.canRenderNode(node, 0, forceCollapse, renderData)) {
@@ -1821,7 +1700,7 @@ export class WaterQuadTree {
         const offset = requireWaterValue(QUAD_CHILD_OFFSETS_XZ[i]);
         const cMinX = bounds.minX + halfX * offset[0];
         const cMinZ = bounds.minZ + halfZ * offset[1];
-        const implicitChild: QuadTreeNode = {
+        const implicitChild: TileTreeNode = {
           bounds: createMutableBox(
             cMinX,
             bounds.minY,
@@ -1832,7 +1711,7 @@ export class WaterQuadTree {
           ),
           waterBodyIndex: node.waterBodyIndex,
           transitionWaterBodyIndex: node.transitionWaterBodyIndex,
-          parentIndex: WATER_QUADTREE_INVALID_PARENT,
+          parentIndex: WATER_TILE_TREE_INVALID_PARENT,
           hasCompleteSubtree: true,
           isSubtreeSameWaterBody: true,
           hasMaterial: node.hasMaterial,
@@ -1870,7 +1749,7 @@ export class WaterQuadTree {
   }
 
   private appendVisibleFarMeshTiles(
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
     frustum: WaterFrustum,
     bucketCounts: Int32Array,
     staging: StagingTileRecord[],
@@ -1883,7 +1762,6 @@ export class WaterQuadTree {
       return;
     }
 
-    // WaterQuadTree.cpp:781: FarMesh strictly enters the lowest density bucket (DensityCount - 1).
     const bucketIndex = this.farMeshMaterialIndex * desc.densityCount + (desc.densityCount - 1);
     const occ = desc.occlusionCullingResults;
     const farOccOffset = desc.occlusionCullingFarMeshOffset ?? 0;
@@ -1895,9 +1773,7 @@ export class WaterQuadTree {
         WATER_FAR_MESH_HALF_HEIGHT_M,
         farInst.scaleXZ[1] * 0.5,
       ];
-      if (!frustum.intersectBox(farInst.worldPositionM, halfExtM)) {
-        continue;
-      }
+      if (!frustum.intersectBox(farInst.worldPositionM, halfExtM)) continue;
       if (
         occ !== undefined &&
         farOccOffset + i >= 0 &&
@@ -1932,16 +1808,15 @@ export class WaterQuadTree {
   }
 
   /**
-   * 1:1 WaterQuadTree::BuildWaterTileInstanceData + WaterMesh proxy bucket scatter
-   * (WaterQuadTree.cpp:764-824, WaterMeshSceneProxy.cpp:588-702).
-   * Packs every visible tile into a contiguous 32-byte (2 x vec4<f32>) buffer sorted by (MaterialIndex, DensityIndex).
+   * Traverses the finalized tile tree and horizon skirt, scattering all visible tiles into a
+   * contiguous 32-byte GPU instance buffer grouped by (materialIndex, densityIndex).
    */
   buildWaterTileInstanceData(
-    desc: WaterQuadTreeTraversalDesc,
+    desc: WaterTileTreeTraversalDesc,
     numQuadsLod0 = 1 << WATER_DEFAULT_TESSELLATION_FACTOR,
-  ): WaterQuadTreeTraversalOutput {
+  ): WaterTileTreeTraversalOutput {
     if (!this.isReadOnly) {
-      throw new Error('WaterQuadTree must be unlocked via unlock() before traversal');
+      throw new Error('WaterSurfaceQuadtree must be finalized via unlock() before traversal');
     }
 
     const numMaterials = this.waterMaterials.length;
@@ -1986,21 +1861,17 @@ export class WaterQuadTree {
       if ((bucketFirstBody[rec.bucketIndex] ?? -1) < 0) {
         bucketFirstBody[rec.bucketIndex] = rec.bodyIndex;
       }
-      if (rec.isFarMesh) {
-        bucketHasFar[rec.bucketIndex] = 1;
-      }
+      if (rec.isFarMesh) bucketHasFar[rec.bucketIndex] = 1;
     }
 
-    const buckets: WaterQuadTreeRenderBucket[] = [];
+    const buckets: WaterTileRenderBucket[] = [];
     let runningOffset = 0;
     for (let matIdx = 0; matIdx < numMaterials; matIdx++) {
       const materialKey = requireWaterValue(this.waterMaterials[matIdx]);
       for (let densityIdx = 0; densityIdx < densityCount; densityIdx++) {
         const bucketIdx = matIdx * densityCount + densityIdx;
         const count = bucketCounts[bucketIdx] ?? 0;
-        if (count <= 0) {
-          continue;
-        }
+        if (count <= 0) continue;
         bucketWriteOffsets[bucketIdx] = runningOffset;
         buckets.push(
           Object.freeze({
@@ -2045,10 +1916,8 @@ export class WaterQuadTree {
   }
 
   /**
-   * 1:1 WaterQuadTree::FNode::QueryBaseHeightAtLocation & WaterQuadTree::QueryTileBaseHeightAtLocation
-   * (WaterQuadTree.cpp:404-438, 863-874).
-   * Even on an incomplete-child miss (`exact: false`), preserves the containing ancestor node's SurfaceBaseHeight
-   * so elevated alpine lakes never pollute shoreline height interpolation with Y = 0.
+   * Queries the base water surface height at worldXZ, preserving the containing ancestor's
+   * base height on partial-coverage misses so shoreline bilinear filtering never dips to zero.
    */
   queryTileBaseHeightAtLocation(worldXZ: Vec2): {
     readonly exact: boolean;
@@ -2072,8 +1941,7 @@ export class WaterQuadTree {
       return { exact: true, heightM };
     }
 
-    const px = worldXZ[0];
-    const pz = worldXZ[1];
+    const [px, pz] = worldXZ;
     for (let i = 0; i < 4; i++) {
       const childIdx = node.children[i as 0 | 1 | 2 | 3];
       if (childIdx > 0) {
@@ -2092,10 +1960,7 @@ export class WaterQuadTree {
     return { exact: false, heightM: renderData.surfaceBaseHeightM };
   }
 
-  /**
-   * 1:1 WaterQuadTree::QueryInterpolatedTileBaseHeightAtLocation (WaterQuadTree.cpp:826-861).
-   * Samples 4 leaf-center-aligned corners and returns `valid: numValidSamples === 4` alongside bilinear `heightM`.
-   */
+  /** Bilinearly samples tile base water heights across the 4 nearest leaf-center corners. */
   queryInterpolatedTileBaseHeightAtLocation(worldXZ: Vec2): {
     readonly valid: boolean;
     readonly heightM: number;
@@ -2104,35 +1969,33 @@ export class WaterQuadTree {
       return { valid: false, heightM: 0.0 };
     }
 
-    const gridOriginX = this.tileRegionXZ.minM[0] - this.leafSizeM * 0.5;
-    const gridOriginZ = this.tileRegionXZ.minM[1] - this.leafSizeM * 0.5;
-    const normX = (worldXZ[0] - gridOriginX) / this.leafSizeM;
-    const normZ = (worldXZ[1] - gridOriginZ) / this.leafSizeM;
-    const corner00X = Math.floor(normX) * this.leafSizeM + gridOriginX;
-    const corner00Z = Math.floor(normZ) * this.leafSizeM + gridOriginZ;
+    const originX = this.tileRegionXZ.minM[0] - this.leafSizeM * 0.5;
+    const originZ = this.tileRegionXZ.minM[1] - this.leafSizeM * 0.5;
+    const normX = (worldXZ[0] - originX) / this.leafSizeM;
+    const normZ = (worldXZ[1] - originZ) / this.leafSizeM;
+    const c00X = Math.floor(normX) * this.leafSizeM + originX;
+    const c00Z = Math.floor(normZ) * this.leafSizeM + originZ;
 
-    const s00 = this.queryTileBaseHeightAtLocation([corner00X, corner00Z]);
-    const s10 = this.queryTileBaseHeightAtLocation([corner00X + this.leafSizeM, corner00Z]);
-    const s01 = this.queryTileBaseHeightAtLocation([corner00X, corner00Z + this.leafSizeM]);
-    const s11 = this.queryTileBaseHeightAtLocation([
-      corner00X + this.leafSizeM,
-      corner00Z + this.leafSizeM,
-    ]);
+    const s00 = this.queryTileBaseHeightAtLocation([c00X, c00Z]);
+    const s10 = this.queryTileBaseHeightAtLocation([c00X + this.leafSizeM, c00Z]);
+    const s01 = this.queryTileBaseHeightAtLocation([c00X, c00Z + this.leafSizeM]);
+    const s11 = this.queryTileBaseHeightAtLocation([c00X + this.leafSizeM, c00Z + this.leafSizeM]);
 
-    const numValidSamples =
+    const validCount =
       (s00.exact ? 1 : 0) + (s10.exact ? 1 : 0) + (s01.exact ? 1 : 0) + (s11.exact ? 1 : 0);
-    const heightM = bilerp(
-      s00.heightM,
-      s10.heightM,
-      s01.heightM,
-      s11.heightM,
-      ueFrac(normX),
-      ueFrac(normZ),
-    );
-    return { valid: numValidSamples === 4, heightM };
+    return {
+      valid: validCount === 4,
+      heightM: bilerp(
+        s00.heightM,
+        s10.heightM,
+        s01.heightM,
+        s11.heightM,
+        fract(normX),
+        fract(normZ),
+      ),
+    };
   }
 
-  /** 1:1 WaterQuadTree::QueryTileBoundsAtLocation (WaterQuadTree.cpp:440-464, 876-887). */
   queryTileBoundsAtLocation(worldXZ: Vec2): {
     readonly foundLeaf: boolean;
     readonly boundsM: WaterBounds3D | undefined;
@@ -2148,8 +2011,7 @@ export class WaterQuadTree {
     worldXZ: Vec2,
   ): { readonly foundLeaf: boolean; readonly boundsM: WaterBounds3D } {
     const node = requireWaterValue(this.nodes[nodeIndex]);
-    const px = worldXZ[0];
-    const pz = worldXZ[1];
+    const [px, pz] = worldXZ;
     let childCount = 0;
 
     for (let i = 0; i < 4; i++) {
@@ -2171,7 +2033,7 @@ export class WaterQuadTree {
     return { foundLeaf: childCount === 0, boundsM: freezeBounds3D(node.bounds) };
   }
 
-  /** 1:1 FViewWaterQuadTree::GetWaterLODParams (WaterMeshSceneProxy.cpp:1339-1358). */
+  /** Computes the elevation-driven minimum LOD level and fractional morph blend factor. */
   computeWaterLodParams(observerPositionM: Vec3, lodScaleM: number): WaterLodParams {
     const sampled = this.queryInterpolatedTileBaseHeightAtLocation([
       observerPositionM[0],
@@ -2180,37 +2042,33 @@ export class WaterQuadTree {
     const waterHeightForLodM = sampled.heightM;
     const safeLodScaleM = Math.max(lodScaleM, 1e-6);
 
-    let distToWater = Math.abs(observerPositionM[1] - waterHeightForLodM) / safeLodScaleM;
-    distToWater = Math.max(distToWater - 2.0, 0.0);
-    distToWater *= 2.0;
+    let scaledAlt = Math.abs(observerPositionM[1] - waterHeightForLodM) / safeLodScaleM;
+    scaledAlt = Math.max(scaledAlt - 2.0, 0.0) * 2.0;
 
     const maxLod = Math.max(0, this.treeDepth - 1);
-    const rawLog2 = distToWater > 0.0 ? Math.log2(distToWater) : 0.0;
-    const floatLod = clampNumber(rawLog2, 0.0, maxLod);
+    const floatLod = clampNumber(scaledAlt > 0.0 ? Math.log2(scaledAlt) : 0.0, 0.0, maxLod);
 
     return Object.freeze({
       lowestLod: clampNumber(Math.floor(floatLod), 0, maxLod),
-      heightLodFactor: ueFrac(floatLod),
+      heightLodFactor: fract(floatLod),
       waterHeightForLodM,
     });
   }
 
-  /** 1:1 WaterQuadTree::ComputeNodeBounds (WaterQuadTree.cpp:899-932). */
+  /** Returns breadth-first node AABBs (plus optional far-mesh bounds) expanded for occlusion testing. */
   computeNodeBounds(
     maxNumBounds = 0,
     occlusionExpandBoundsAmountXZM = WATER_DEFAULT_OCCLUSION_CULL_EXPAND_XZ_M,
     includeFarMeshTiles = true,
   ): { readonly bounds: readonly WaterBounds3D[]; readonly farMeshOffset: number } {
     const numNodes = this.breadthFirstOrder.length;
-    const clampedNumNodes = maxNumBounds > 0 ? Math.min(maxNumBounds, numNodes) : numNodes;
+    const limit = maxNumBounds > 0 ? Math.min(maxNumBounds, numNodes) : numNodes;
     const result: WaterBounds3D[] = [];
 
-    for (let i = 0; i < clampedNumNodes; i++) {
+    for (let i = 0; i < limit; i++) {
       const nodeIdx = requireWaterValue(this.breadthFirstOrder[i]);
       const b = requireWaterValue(this.nodes[nodeIdx]).bounds;
-      if (!(b.maxY >= b.minY)) {
-        continue;
-      }
+      if (!(b.maxY >= b.minY)) continue;
       result.push(
         Object.freeze({
           minM: Object.freeze([
@@ -2300,9 +2158,7 @@ export class WaterQuadTree {
 
   getBoundsIncludingFarMeshM(): WaterBounds3D {
     const base = this.getBoundsM();
-    if (this.farMeshBounds === undefined) {
-      return base;
-    }
+    if (this.farMeshBounds === undefined) return base;
     const f = this.farMeshBounds;
     return Object.freeze({
       minM: Object.freeze([
@@ -2324,13 +2180,9 @@ function expandBoundsMaxY(
   maxWaveHeightM: number,
   alreadyExpanded?: boolean,
 ): WaterBounds3D {
-  if (alreadyExpanded) {
-    return boundsM;
-  }
+  if (alreadyExpanded) return boundsM;
   const wavePad = Math.max(0.0, maxWaveHeightM);
-  if (wavePad === 0.0) {
-    return boundsM;
-  }
+  if (wavePad === 0.0) return boundsM;
   return Object.freeze({
     minM: boundsM.minM,
     maxM: Object.freeze([boundsM.maxM[0], boundsM.maxM[1] + wavePad, boundsM.maxM[2]] as const),
@@ -2338,19 +2190,15 @@ function expandBoundsMaxY(
 }
 
 /**
- * 1:1 WaterQuadTreeBuilder (WaterQuadTreeBuilder.h:12-61, WaterQuadTreeBuilder.cpp:11-226)
- * & WaterMesh::RebuildWaterMesh body raster preparation (WaterMeshComponent.cpp:358-555).
- * - Strictly excludes `custom` (`EWaterBodyType::Transition`, `CanEverAffectWaterMesh() == false`);
- * - Applies `[-8192, 8191]` priority clamping + `+16384` transition River priority space boost;
- * - Expands body 3D vertical max bound by `maxWaveHeightM` (`WaterMeshComponent.cpp:378, 416, 515`);
- * - Places Ocean FarMesh at `SurfaceBaseHeight - MaxWaveHeight` (`WaterQuadTreeBuilder.cpp:164`).
+ * Populates a WaterSurfaceQuadtree from zone dimensions, water body footprints, overlap priority
+ * bands, wave-height vertical padding, and optional ocean horizon skirts.
  */
-export class WaterQuadTreeBuilder {
-  private config: WaterQuadTreeBuilderConfig | undefined;
-  private bodies: WaterQuadTreeBuilderBody[] = [];
+export class WaterTileTreeBuilder {
+  private config: WaterTileTreeBuilderConfig | undefined;
+  private bodies: WaterTileTreeBuilderBody[] = [];
   private treeDepth = 0;
 
-  init(config: WaterQuadTreeBuilderConfig): void {
+  init(config: WaterTileTreeBuilderConfig): void {
     this.config = config;
     this.bodies = [];
     const maxDim = Math.max(config.extentInTilesXZ[0] * 2, config.extentInTilesXZ[1] * 2);
@@ -2358,25 +2206,19 @@ export class WaterQuadTreeBuilder {
     this.treeDepth = Math.max(0, Math.round(Math.log2(rootDim)));
   }
 
-  addWaterBody(body: WaterQuadTreeBuilderBody): void {
-    // WaterBodyCustomComponent.h:24 & WaterMeshComponent.cpp:297, 538-540: Custom never affects WaterMesh.
-    if (body.bodyType === 'custom') {
-      return;
-    }
+  addWaterBody(body: WaterTileTreeBuilderBody): void {
+    // Custom bodies render via their own explicit mesh rather than the zone tile tree.
+    if (body.bodyType === 'custom') return;
     this.bodies.push(body);
   }
 
-  buildWaterQuadTree(quadTree: WaterQuadTree, gridPositionXZ: Vec2): boolean {
+  buildTileTree(quadTree: WaterSurfaceQuadtree, gridPositionXZ: Vec2): boolean {
     const cfg = this.config;
-    if (cfg === undefined) {
-      return false;
-    }
+    if (cfg === undefined) return false;
 
     const worldExtentX = cfg.tileSizeM * cfg.extentInTilesXZ[0];
     const worldExtentZ = cfg.tileSizeM * cfg.extentInTilesXZ[1];
-    if (!(worldExtentX > 0.0 && worldExtentZ > 0.0)) {
-      return false;
-    }
+    if (!(worldExtentX > 0.0 && worldExtentZ > 0.0)) return false;
 
     const waterWorldBoxXZ: WaterZoneBoundsXZ = {
       minM: [gridPositionXZ[0] - worldExtentX, gridPositionXZ[1] - worldExtentZ],
@@ -2390,7 +2232,7 @@ export class WaterQuadTreeBuilder {
     let hasOcean = false;
 
     for (let i = 0; i < this.bodies.length; i++) {
-      const oceanFarMesh = this.addBodyToQuadTree(
+      const oceanFarMesh = this.addBodyToTree(
         quadTree,
         requireWaterValue(this.bodies[i]),
         waterWorldBoxXZ,
@@ -2422,14 +2264,12 @@ export class WaterQuadTreeBuilder {
     return true;
   }
 
-  private addBodyToQuadTree(
-    quadTree: WaterQuadTree,
-    body: WaterQuadTreeBuilderBody,
+  private addBodyToTree(
+    quadTree: WaterSurfaceQuadtree,
+    body: WaterTileTreeBuilderBody,
     waterWorldBoxXZ: WaterZoneBoundsXZ,
   ): { readonly farMeshHeightM: number; readonly farWaterBodyIndex: number } | undefined {
-    if (body.bodyType === 'custom') {
-      return undefined;
-    }
+    if (body.bodyType === 'custom') return undefined;
     if (
       !boxesIntersectXZ(
         body.boundsM.minM[0],
@@ -2460,9 +2300,8 @@ export class WaterQuadTreeBuilder {
     const riverToLakeKey = isRiver ? body.riverToLakeMaterialKey : undefined;
     const riverToOceanKey = isRiver ? body.riverToOceanMaterialKey : undefined;
 
-    // WaterQuadTreeBuilder.cpp:109-113: elevate rivers with transitions into dedicated priority band.
     if (riverToLakeKey !== undefined || riverToOceanKey !== undefined) {
-      priority += WATER_RIVER_TRANSITION_PRIORITY_SHIFT;
+      priority += RIVER_TRANSITION_PRIORITY_BAND_OFFSET;
     }
 
     const renderDataIndex = quadTree.addWaterBodyRenderData({
@@ -2478,7 +2317,7 @@ export class WaterQuadTreeBuilder {
       waterBodyIndex: body.waterBodyIndex,
     });
 
-    this.insertBodyIntoQuadTree(quadTree, body, expandedBounds, maxWaveHeightM, renderDataIndex);
+    this.insertBodyIntoTree(quadTree, body, expandedBounds, maxWaveHeightM, renderDataIndex);
 
     if (body.bodyType === 'ocean') {
       return {
@@ -2489,9 +2328,9 @@ export class WaterQuadTreeBuilder {
     return undefined;
   }
 
-  private insertBodyIntoQuadTree(
-    quadTree: WaterQuadTree,
-    body: WaterQuadTreeBuilderBody,
+  private insertBodyIntoTree(
+    quadTree: WaterSurfaceQuadtree,
+    body: WaterTileTreeBuilderBody,
     expandedBounds: WaterBounds3D,
     maxWaveHeightM: number,
     renderDataIndex: number,
@@ -2537,9 +2376,7 @@ export class WaterQuadTreeBuilder {
   }
 
   getMaxLeafCount(): number {
-    if (this.config === undefined) {
-      return 0;
-    }
+    if (this.config === undefined) return 0;
     return this.config.extentInTilesXZ[0] * this.config.extentInTilesXZ[1] * 4;
   }
 
@@ -2548,16 +2385,11 @@ export class WaterQuadTreeBuilder {
   }
 
   getResolutionXZ(): readonly [number, number] {
-    if (this.config === undefined) {
-      return Object.freeze([0, 0]);
-    }
+    if (this.config === undefined) return Object.freeze([0, 0]);
     return Object.freeze([this.config.extentInTilesXZ[0] * 2, this.config.extentInTilesXZ[1] * 2]);
   }
 }
 
-/**
- * Convenience helper constructing a CPU `WaterQuadTree` directly from a `WaterZoneViewWindow` and water bodies.
- */
 function intersectWaterZoneBoundsXZ(
   first: WaterZoneBoundsXZ,
   second: WaterZoneBoundsXZ,
@@ -2575,9 +2407,10 @@ function intersectWaterZoneBoundsXZ(
   };
 }
 
-export function buildWaterQuadTreeForWindow(
+/** Builds a WaterSurfaceQuadtree for a WaterZoneViewWindow and its participating water bodies. */
+export function buildWaterTileTreeForWindow(
   window: WaterZoneViewWindow,
-  bodies: readonly WaterQuadTreeBuilderBody[],
+  bodies: readonly WaterTileTreeBuilderBody[],
   farOptions?: {
     readonly farDistanceMaterialKey?: string | undefined;
     readonly farDistanceMeshExtentM?: number | undefined;
@@ -2585,8 +2418,8 @@ export function buildWaterQuadTreeForWindow(
     readonly useFarMeshWithoutOcean?: boolean | undefined;
     readonly farWaterBodyIndex?: number | undefined;
   },
-): WaterQuadTree {
-  const builder = new WaterQuadTreeBuilder();
+): WaterSurfaceQuadtree {
+  const builder = new WaterTileTreeBuilder();
   builder.init({
     waterZoneBoundsXZ: window.localTessellation
       ? intersectWaterZoneBoundsXZ(window.boundsXZ, window.zoneBoundsXZ)
@@ -2602,22 +2435,20 @@ export function buildWaterQuadTreeForWindow(
   for (let i = 0; i < bodies.length; i++) {
     builder.addWaterBody(requireWaterValue(bodies[i]));
   }
-  const quadTree = new WaterQuadTree();
-  builder.buildWaterQuadTree(quadTree, window.quadTreeCenterXZ);
-  return quadTree;
+  const tree = new WaterSurfaceQuadtree();
+  builder.buildTileTree(tree, window.quadTreeCenterXZ);
+  return tree;
 }
 
 /**
- * 1:1 WaterMesh proxy::GetDynamicMeshElements per-view CPU QuadTree traversal
- * (WaterMeshSceneProxy.cpp:488-705):
- * Computes WaterLODParams, resolves 6-plane camera frustum culling, traverses QuadTree + FarMesh,
- * builds density tile meshes, and outputs contiguous 32-byte instanced draw buckets.
+ * Evaluates per-view LOD parameters, resolves camera frustum culling, traverses the tile tree and
+ * far-mesh skirt, and returns contiguous 32-byte instanced draw buckets paired with density meshes.
  */
-export function traverseWaterQuadTreeForView(
+export function traverseWaterTileTreeForView(
   input: WaterViewTraversalInput,
 ): WaterViewTraversalResult {
   const { quadTree } = input;
-  const constants = resolveWaterQuadTreeConstants(
+  const constants = resolveWaterTileLodConstants(
     quadTree.getLeafSizeM(),
     quadTree.getTreeDepth(),
     input.tessellationFactor ?? WATER_DEFAULT_TESSELLATION_FACTOR,

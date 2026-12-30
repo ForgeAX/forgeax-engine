@@ -1,21 +1,4 @@
 import {
-  type BuiltCompactShadeProgram,
-  buildStandardMaterial4BglWgsl,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  packFiveStreamStatic24B,
-  packKernelMeshChannels,
-  packKernelMeshVertices,
-  packStandardViewTailUniforms,
-  packWaveETier1MaterialParams,
-  resolveMaterialGroup1Plan,
-  type StandardMaterialShaderBuildInput,
-  StandardMaterialTextureSlot,
-  type VisibilityDrawRow,
-  type VisibilityMeshSlice,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
   buildVisibilityCompactShadeProgram,
   packVisibilityDrawRows,
   packVisibilityMeshSlices,
@@ -41,7 +24,24 @@ import {
   VISIBILITY_SHADE_BINDING_VERTEX_WORDS,
   VISIBILITY_SHADE_BINDING_VIEW_UNIFORM,
   VISIBILITY_SHADE_BINDING_WORK_ITEMS,
-} from '@forgeax/engine-shader/srp-vis-buffer';
+} from '@forgeax/engine-shader/feature-vis-buffer';
+import {
+  type BuiltCompactShadeProgram,
+  buildStandardMaterial4BglWgsl,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packFiveStreamStatic24B,
+  packKernelMeshChannels,
+  packKernelMeshVertices,
+  packStandardViewTailUniforms,
+  packWaveETier1MaterialParams,
+  resolveMaterialGroup1Plan,
+  type StandardMaterialShaderBuildInput,
+  StandardMaterialTextureSlot,
+  type VisibilityDrawRow,
+  type VisibilityMeshSlice,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
 import {
@@ -1507,7 +1507,7 @@ describe('Visibility Buffer real Dawn GPU analytic derivatives & 5-target Compac
     const viewProj = new Float32Array(16);
     kernelMat4LookAt(camPos, [0, -0.1, -1.5], [0, 1, 0], view);
     kernelMat4Perspective((56 * Math.PI) / 180, viewport[2] / viewport[3], 0.15, 30, proj);
-    // Sub-pixel TAA/TSR camera jitter baked into projection matrix
+    // Sub-pixel TAA/TemporalUpscaler camera jitter baked into projection matrix
     proj[8] += 0.37 / viewport[2];
     proj[9] -= 0.29 / viewport[3];
     kernelMat4Multiply(proj, view, viewProj);

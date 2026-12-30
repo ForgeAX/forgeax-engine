@@ -86,7 +86,7 @@ function verifyBloomTargetAndBindings({ model, bloom, shaftInputs, apply, resolv
   const bindings = model.works[apply?.workRange?.[0]]?.bindings ?? [];
   const source = binding => bindings.find(b => b.groupIndex === 0 && b.binding === binding)?.resourceId;
   gate(target && start?.params.desc.colorAttachments[0]?.loadOp === 'load',
-    'bloom-apply must additively blend onto sceneColor (loadOp=load) per UE 5.9');
+    'bloom-apply must additively blend onto sceneColor (loadOp=load)');
   gate(source(1) === shaftInputs.at(-1)?.colorTargets[0]?.viewId && !source(4) && !source(5),
     'Apply must read last blurred shaft (slot 1) and autoExposure (slot 3) with zero extra composite slots');
   return { target, start };
@@ -166,13 +166,13 @@ export function summarize(bytes, lightShafts, timings, scene, check, options = {
 
   const pre = matching(/^(volume-composite|.*transparent|oit-composite)/);
   const dof = matching(/^(depth-of-field|dof-)/);
-  const aa = matching(/^(taa|tsr)(-|$)/);
+  const aa = matching(/^(taa|temporal-upscaler)(-|$)/);
   const post = matching(/^(auto-exposure|standard-grade|standard-tonemap)/);
   const shaftInputs = bloom.filter(p => !p.label.endsWith('-apply'));
   const apply = bloom.find(p => p.label === 'light-shaft-bloom-apply');
   const resolve = aa.find(p => p.label === 'taa-resolve');
   gate(shaftInputs.length === 4 && bloom.length === 5, 'expected 5 light-shaft-bloom passes (downsample + 3 blurs + apply)');
-  gate(resolve && before(bloom, aa), 'light-shaft-bloom-* chain must execute before TAA/TSR per UE 5.9');
+  gate(resolve && before(bloom, aa), 'light-shaft-bloom-* chain must execute before temporal anti-aliasing');
   gate(post.length && before(bloom, post), 'light-shaft-bloom-* must execute before auto-exposure / tonemap');
   if (withOptionalNeighbors) {
     gate(before(matching(/volume-composite/), bloom), 'bloom after volume');

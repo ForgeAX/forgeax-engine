@@ -52,14 +52,18 @@ export class DecoderRegistry {
       throw new TypeError(
         `asset decoder for "${kind.kind}" must provide synchronous validate(value)`,
       );
+    if (decoder.onInstall !== undefined && typeof decoder.onInstall !== 'function')
+      throw new TypeError(`asset decoder for "${kind.kind}" must provide synchronous onInstall()`);
     const normalizedDecoder = decoder as AssetDecoder<unknown>;
     const existing = this.dispatch.get(kind.kind);
     if (existing !== undefined) {
       if (existing.decoder !== normalizedDecoder)
         throw new TypeError(`duplicate decoder kind "${kind.kind}"`);
+      decoder.onInstall?.();
       existing.references += 1;
       return this.createLease(kind.kind, existing);
     }
+    decoder.onInstall?.();
     const identity = Symbol(kind.kind);
     const entry: DecoderEntry = {
       identity,

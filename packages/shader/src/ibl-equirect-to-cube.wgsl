@@ -4,9 +4,8 @@
 // (feat-20260520-skylight-ibl-cubemap M3 / t43).
 //
 // Equirectangular HDRI -> cubemap projection pass.
-// Per LearnOpenGL §6.2.1: render a unit cube from each of the 6 face views,
-// fragment shader maps the world-space direction to equirect UV and samples
-// the input HDRI texture.
+// Renders a unit cube from each of the 6 orthogonal face views; the fragment
+// shader maps the unit direction to equirectangular UV and samples the HDRI.
 //
 // @group(0) = per-face viewProj uniform.
 // @group(1) = equirect texture_2d + sampler. NOTE: this is the ONLY ibl-*

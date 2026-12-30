@@ -2,13 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  buildSceneTreeFilterOptions,
   compareComponentFilterIds,
+  INTERNAL_SCENE_TREE_COMPONENTS,
 } from '../hierarchy-filters.ts';
 import {
   HIERARCHY_SCENE_FOLDER_ID,
   isSceneRootRow,
   normalizeSceneTreeResponse,
   normalizeSceneTreeRows,
+  splitMiddleEllipsis,
   wrapWithVirtualSceneRoot,
 } from '../hierarchy.ts';
 
@@ -88,5 +91,42 @@ describe('wrapWithVirtualSceneRoot', () => {
     ]);
     assert.equal(rows.filter((row) => row.id === HIERARCHY_SCENE_FOLDER_ID).length, 1);
     assert.equal(rows[0].virtual, true);
+  });
+});
+
+describe('R7-4 scene tree ergonomics', () => {
+  it('labels an unnamed root SceneInstance with the scene asset name instead of Entity N', () => {
+    const rows = normalizeSceneTreeRows(
+      {
+        nodes: [
+          { entityId: 'e26', entity: 26, name: '', componentNames: ['SceneInstance', 'Transform'] },
+          { entityId: 'e27', entity: 27, parentId: 'e26', name: '', componentNames: ['MeshRenderer'] },
+        ],
+      },
+      { sceneLabel: 'LakeAndGlassTower' },
+    );
+    assert.equal(rows[1].name, 'LakeAndGlassTower');
+    assert.equal(rows[2].name, 'Entity 27');
+  });
+
+  it('splits long names with middle-ellipsis so suffixes remain distinguishable', () => {
+    const north = splitMiddleEllipsis('CloudDemo_Wall_North');
+    const east = splitMiddleEllipsis('CloudDemo_Wall_East');
+    assert.notEqual(north.tail, east.tail);
+    assert.equal(north.head + north.tail, 'CloudDemo_Wall_North');
+    assert.equal(east.head + east.tail, 'CloudDemo_Wall_East');
+
+    const fish3 = splitMiddleEllipsis('fishing_cat_03');
+    const fish7 = splitMiddleEllipsis('fishing_cat_07');
+    assert.notEqual(fish3.tail, fish7.tail);
+    assert.equal(splitMiddleEllipsis('Sun').tail, '');
+  });
+
+  it('hides internal ECS components from type filters unless showInternal is enabled', () => {
+    const names = [...INTERNAL_SCENE_TREE_COMPONENTS, 'Camera', 'DirectionalLight', 'Fog'];
+    const hidden = buildSceneTreeFilterOptions(names).map((opt) => opt.id);
+    assert.deepEqual(hidden, ['Camera', 'DirectionalLight', 'Fog']);
+    const shown = buildSceneTreeFilterOptions(names, new Map(), { showInternal: true }).map((opt) => opt.id);
+    for (const internal of INTERNAL_SCENE_TREE_COMPONENTS) assert.ok(shown.includes(internal));
   });
 });

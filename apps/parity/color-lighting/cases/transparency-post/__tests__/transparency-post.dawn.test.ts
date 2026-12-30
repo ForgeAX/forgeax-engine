@@ -4,8 +4,8 @@ import { dirname } from 'node:path';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { describe, expect, it } from 'vitest';
-import ldrCase from '../transparent-ldr-urp.json' with { type: 'json' };
-import hdrCase from '../transparent-hdr-hdrp.json' with { type: 'json' };
+import ldrCase from '../transparent-ldr-forward.json' with { type: 'json' };
+import hdrCase from '../transparent-hdr-deferred.json' with { type: 'json' };
 import type { SceneCase } from '../../../src/contracts/types';
 import { createDawnSurface, makeWorld } from '../gpu-capture';
 

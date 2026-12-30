@@ -7,7 +7,7 @@ import { definePlugin } from '@forgeax/engine-plugin/core';
 import type { FrameReceipt } from '@forgeax/engine-render';
 import { ShadowParticipation } from '@forgeax/engine-render';
 import { registerRenderWorldComponents } from '@forgeax/engine-render/internal';
-import * as K from '@forgeax/engine-render-kernel';
+import * as K from '@forgeax/engine-render-kernel/internal/terrain-sync';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { err, ok, type Result, type TerrainError } from '@forgeax/engine-types';
 import { registerKernelTerrainHostBridge } from '@forgeax/engine-types/internal/domain-hooks';

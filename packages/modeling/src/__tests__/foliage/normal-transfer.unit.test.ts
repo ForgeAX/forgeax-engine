@@ -1,12 +1,18 @@
 import {
   copyMeshAttribute,
+  copyMeshAttributeStorage,
   createBoxGeometry,
   createMeshBuilder,
   createPlaneGeometry,
   createSphereGeometry,
   interleavedMesh,
+  meshAttributeLayout,
+  packInterleavedVertexAttributes,
+  packVertexAttributes,
+  prepareMeshData,
   withVertexColor,
 } from '@forgeax/engine-geometry';
+import type { VertexAttributeMap } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
   bakeColorRamp,
@@ -71,6 +77,71 @@ describe('normal-transfer & spatial gradient color', () => {
       const packedUpdated = withNormals(packedBox, custom).unwrap();
       expect(packedUpdated.attributeStorage).toBe('interleaved');
       expect(copyMeshAttribute(packedUpdated, 'normal')).toEqual(newNormals);
+
+      // Extra channels (uv2, color, quantized skinWeight) survive both separate and interleaved round-trips.
+      const uv2 = new Float32Array(vertexCount * 2);
+      const color = new Float32Array(vertexCount * 4);
+      const skinIndex = new Uint16Array(vertexCount * 4);
+      const skinWeight = new Uint8Array(vertexCount * 4);
+      for (let i = 0; i < vertexCount; i++) {
+        uv2[i * 2] = i === 0 ? -0 : 0.05 + i * 0.02;
+        uv2[i * 2 + 1] = 0.95 - i * 0.01;
+        color[i * 4] = 0.25;
+        color[i * 4 + 1] = 0.5;
+        color[i * 4 + 2] = 0.75;
+        color[i * 4 + 3] = 1;
+        skinIndex[i * 4] = i % 3;
+        skinWeight[i * 4] = 255;
+      }
+      const extraAttrs: VertexAttributeMap = {
+        ...box.attributes,
+        uv2,
+        color,
+        skinIndex,
+        skinWeight,
+      };
+      const packedExtras = packInterleavedVertexAttributes(extraAttrs, vertexCount).unwrap();
+      const separateWithExtras = {
+        ...box,
+        vertices: packedExtras.vertices,
+        attributes: extraAttrs,
+      };
+      const separateOut = withNormals(separateWithExtras, custom).unwrap();
+      expect(separateOut.attributeStorage).toBeUndefined();
+      expect(separateOut.attributes.uv2).toEqual(uv2);
+      expect(Object.is((separateOut.attributes.uv2 as Float32Array)[0], -0)).toBe(true);
+      expect(separateOut.attributes.skinWeight).toEqual(skinWeight);
+      expect(prepareMeshData(separateOut, 'with-normals-separate-extras').ok).toBe(true);
+
+      const interleavedOut = withNormals(interleavedMesh(separateWithExtras), custom).unwrap();
+      expect(interleavedOut.attributeStorage).toBe('interleaved');
+      expect(
+        Object.values(interleavedOut.attributes).every(
+          (value) => (value as ArrayBufferView).byteLength === 0,
+        ),
+      ).toBe(true);
+      expect(copyMeshAttribute(interleavedOut, 'uv2')).toEqual(uv2);
+      expect(copyMeshAttributeStorage(interleavedOut, 'skinWeight')).toEqual(skinWeight);
+      expect(prepareMeshData(interleavedOut, 'with-normals-interleaved-extras').ok).toBe(true);
+
+      // Static-streams storage round-trip preserves attributeStorage and uv2.
+      const streamAttrs: VertexAttributeMap = { ...box.attributes, uv2 };
+      const streamPacked = packVertexAttributes(
+        streamAttrs,
+        vertexCount,
+        'static-streams',
+      ).unwrap();
+      const streamBox = {
+        ...box,
+        attributeStorage: 'static-streams' as const,
+        vertices: streamPacked.vertices,
+        attributes: meshAttributeLayout(streamPacked.projection),
+      };
+      const streamOut = withNormals(streamBox, custom).unwrap();
+      expect(streamOut.attributeStorage).toBe('static-streams');
+      expect(copyMeshAttribute(streamOut, 'uv2')).toEqual(uv2);
+      expect(copyMeshAttribute(streamOut, 'normal')).toEqual(newNormals);
+      expect(prepareMeshData(streamOut, 'with-normals-static-streams').ok).toBe(true);
     });
 
     it('rejects wrong length, zero-length, and non-finite normals', () => {
@@ -179,6 +250,53 @@ describe('normal-transfer & spatial gradient color', () => {
         expect(fromPlaneNorm[i * 3 + 1]).toBeCloseTo(0, 5);
         expect(fromPlaneNorm[i * 3 + 2]).toBeCloseTo(1, 5);
       }
+
+      // Preserves target attributeStorage and extra uv2/color channels on transfer.
+      const targetCount = (target.attributes.position as Float32Array).length / 3;
+      const uv2 = new Float32Array(targetCount * 2);
+      const color = new Float32Array(targetCount * 4);
+      for (let i = 0; i < targetCount; i++) {
+        uv2[i * 2] = 0.1 + i * 0.01;
+        uv2[i * 2 + 1] = 0.8 - i * 0.01;
+        color[i * 4] = 0.4;
+        color[i * 4 + 1] = 0.6;
+        color[i * 4 + 2] = 0.8;
+        color[i * 4 + 3] = 1;
+      }
+      const extraTargetAttrs: VertexAttributeMap = { ...target.attributes, uv2, color };
+      const packedTarget = packInterleavedVertexAttributes(extraTargetAttrs, targetCount).unwrap();
+      const interleavedTarget = interleavedMesh({
+        ...target,
+        vertices: packedTarget.vertices,
+        attributes: extraTargetAttrs,
+      });
+      const transferredPacked = transferNormalsFromMesh(interleavedTarget, smallPlane).unwrap();
+      expect(transferredPacked.attributeStorage).toBe('interleaved');
+      expect(
+        Object.values(transferredPacked.attributes).every(
+          (value) => (value as ArrayBufferView).byteLength === 0,
+        ),
+      ).toBe(true);
+      expect(copyMeshAttribute(transferredPacked, 'uv2')).toEqual(uv2);
+      expect(copyMeshAttribute(transferredPacked, 'color')).toEqual(color);
+      expect(prepareMeshData(transferredPacked, 'transfer-interleaved-extras').ok).toBe(true);
+
+      const streamAttrs: VertexAttributeMap = { ...target.attributes, uv2 };
+      const streamPacked = packVertexAttributes(
+        streamAttrs,
+        targetCount,
+        'static-streams',
+      ).unwrap();
+      const streamTarget = {
+        ...target,
+        attributeStorage: 'static-streams' as const,
+        vertices: streamPacked.vertices,
+        attributes: meshAttributeLayout(streamPacked.projection),
+      };
+      const transferredStream = transferNormalsFromMesh(streamTarget, smallPlane).unwrap();
+      expect(transferredStream.attributeStorage).toBe('static-streams');
+      expect(copyMeshAttribute(transferredStream, 'uv2')).toEqual(uv2);
+      expect(prepareMeshData(transferredStream, 'transfer-stream-extras').ok).toBe(true);
     });
 
     it('rejects source mesh without normals or invalid blend/upwardBias', () => {
@@ -353,6 +471,39 @@ describe('normal-transfer & spatial gradient color', () => {
           noiseFreq: 0,
         }).ok,
       ).toBe(false);
+    });
+
+    it('preserves static-streams storage and extra uv2 channel', () => {
+      const box = createBoxGeometry(1, 1, 1).unwrap();
+      const count = (box.attributes.position as Float32Array).length / 3;
+      const uv2 = new Float32Array(count * 2);
+      for (let i = 0; i < uv2.length; i++) uv2[i] = i * 0.0625;
+      const packed = packVertexAttributes(
+        { ...box.attributes, uv2 },
+        count,
+        'static-streams',
+      ).unwrap();
+      const streamBox = {
+        ...box,
+        attributeStorage: 'static-streams' as const,
+        vertices: packed.vertices,
+        attributes: meshAttributeLayout(packed.projection),
+      };
+      const baked = bakeColorRamp(streamBox, {
+        stops: [
+          { t: 0, color: [0.2, 0.3, 0.4] },
+          { t: 1, color: [0.8, 0.7, 0.6] },
+        ],
+      }).unwrap();
+      expect(baked.attributeStorage).toBe('static-streams');
+      expect(
+        Object.values(baked.attributes).every(
+          (value) => (value as ArrayBufferView).byteLength === 0,
+        ),
+      ).toBe(true);
+      expect(Array.from(copyMeshAttribute(baked, 'uv2') as Float32Array)).toEqual(Array.from(uv2));
+      expect((copyMeshAttribute(baked, 'color') as Float32Array).length).toBe(count * 4);
+      expect(prepareMeshData(baked, 'baked-static-streams').ok).toBe(true);
     });
   });
 });

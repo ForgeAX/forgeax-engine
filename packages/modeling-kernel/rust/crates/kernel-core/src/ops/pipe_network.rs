@@ -268,6 +268,44 @@ fn is_int(x: f64) -> bool {
 }
 
 pub fn pipe_network(mesh: &mut EditMesh, params: &PipeNetworkParams) -> OpPacketResult {
+    pipe_network_with_cancel(mesh, params, None)
+}
+
+/// Non-destructive `pipe_network` constructing a fresh mesh with optional cooperative cancel.
+pub fn pipe_network_copy(
+    params: &PipeNetworkParams,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<(EditMesh, OpReportPacket), OpError> {
+    let mut out = EditMesh::new();
+    let report = pipe_network_with_cancel(&mut out, params, cancel)?;
+    Ok((out, report))
+}
+
+/// Budgeted, cancellable `pipe_network` entrypoint with upfront pre-allocation checks.
+pub fn pipe_network_with_cancel(
+    mesh: &mut EditMesh,
+    params: &PipeNetworkParams,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> OpPacketResult {
+    let check_cancel = || -> Result<(), OpError> {
+        if cancel.is_some_and(|f| f()) {
+            return Err(OpError::new("model-cancelled", "operation cancelled"));
+        }
+        Ok(())
+    };
+    check_cancel()?;
+    if params.work_budget.is_nan() || params.work_budget <= 0.0 {
+        return Err(invalid(
+            "workBudget is > 0 (finite or Infinity)",
+            &[("workBudget", json_f64(params.work_budget))],
+        ));
+    }
+    if params.face_budget == 0 {
+        return Err(OpError::new(
+            "model-work-budget",
+            "faceBudget must be > 0",
+        ));
+    }
     if !params.radius.is_finite() {
         return Err(invalid(
             "radius is a finite number",
@@ -346,6 +384,30 @@ pub fn pipe_network(mesh: &mut EditMesh, params: &PipeNetworkParams) -> OpPacket
             ],
         ));
     }
+    // Pre-allocation face budget guard before constructing rings, hulls, or subdivision cages.
+    let mut est_faces = raw_edges
+        .len()
+        .saturating_mul(ring_segments)
+        .saturating_mul(strut_segments)
+        .saturating_add(nodes.len().saturating_mul(ring_segments));
+    if params.weld.is_none() {
+        for _ in 0..requested {
+            est_faces = est_faces.saturating_mul(4);
+            if est_faces > params.face_budget {
+                return Err(OpError::new(
+                    "model-work-budget",
+                    format!("predicted pipe network faces ({est_faces}) exceed faceBudget ({})", params.face_budget),
+                ));
+            }
+        }
+    }
+    if est_faces > params.face_budget {
+        return Err(OpError::new(
+            "model-work-budget",
+            format!("predicted pipe network faces ({est_faces}) exceed faceBudget ({})", params.face_budget),
+        ));
+    }
+    check_cancel()?;
     for (i, p) in nodes.iter().enumerate() {
         if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             return Err(invalid(
@@ -703,6 +765,7 @@ pub fn pipe_network(mesh: &mut EditMesh, params: &PipeNetworkParams) -> OpPacket
         let mut extra: Vec<i32> = Vec::new();
 
         for (n, list) in branches.iter().enumerate() {
+            check_cancel()?;
             let label = mesh.name_index_label(&format!("node:{n}"));
             let ends: Vec<usize> = list.iter().map(|b| end_of(b.edge, n)).collect();
             if list.len() == 1 {
@@ -809,6 +872,7 @@ pub fn pipe_network(mesh: &mut EditMesh, params: &PipeNetworkParams) -> OpPacket
         let mut strut_role: HashSet<i32> = HashSet::with_capacity(edges.len());
         let mut diagnostics: Vec<OpDiagnosticMsg> = Vec::new();
         for e in 0..edges.len() {
+            check_cancel()?;
             let label = mesh.name_index_label(&format!("strut:{e}"));
             let loop_a = &rings[e * 2];
             let loop_b = &rings[e * 2 + 1];
@@ -861,6 +925,7 @@ pub fn pipe_network(mesh: &mut EditMesh, params: &PipeNetworkParams) -> OpPacket
             }
         }
 
+        check_cancel()?;
         let sub_rep = subdivide_report(
             mesh,
             &cage,

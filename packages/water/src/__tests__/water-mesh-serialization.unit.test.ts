@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  traverseWaterQuadTreeForView,
+  traverseWaterTileTreeForView,
   WATER_MESH_INSTANCE_STRIDE_BYTES,
   WATER_TILE_INSTANCE_FLAGS,
-  WaterQuadTree,
-  WaterQuadTreeBuilder,
+  WaterSurfaceQuadtree,
+  WaterTileTreeBuilder,
 } from '../water-mesh.js';
 
 function buildOceanQuadTree() {
-  const builder = new WaterQuadTreeBuilder();
+  const builder = new WaterTileTreeBuilder();
   builder.init({
     waterZoneBoundsXZ: { minM: [-32, -32], maxM: [32, 32] },
     extentInTilesXZ: [4, 4],
@@ -33,15 +33,15 @@ function buildOceanQuadTree() {
       ],
     ],
   });
-  const quadTree = new WaterQuadTree();
-  expect(builder.buildWaterQuadTree(quadTree, [0, 0])).toBe(true);
+  const quadTree = new WaterSurfaceQuadtree();
+  expect(builder.buildTileTree(quadTree, [0, 0])).toBe(true);
   return quadTree;
 }
 
 describe('WaterMesh 32-byte tile instance buffer serialization', () => {
   it('packs 32-byte (2 x vec4<f32>) tile records without legacy side-tables', () => {
     const quadTree = buildOceanQuadTree();
-    const view = traverseWaterQuadTreeForView({
+    const view = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [3.7, 8, 20.3],
       tessellationFactor: 2,
@@ -79,7 +79,7 @@ describe('WaterMesh 32-byte tile instance buffer serialization', () => {
 
   it('retains detached little-endian buffers across successive camera view traversals', () => {
     const quadTree = buildOceanQuadTree();
-    const previous = traverseWaterQuadTreeForView({
+    const previous = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [3.7, 8, 20.3],
       tessellationFactor: 2,
@@ -87,7 +87,7 @@ describe('WaterMesh 32-byte tile instance buffer serialization', () => {
     });
     const prevBytes = previous.instanceBytes.slice();
 
-    const next = traverseWaterQuadTreeForView({
+    const next = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [-25.5, 18, 50.25],
       tessellationFactor: 2,
@@ -99,7 +99,7 @@ describe('WaterMesh 32-byte tile instance buffer serialization', () => {
 
   it('encodes SHOULD_MORPH, CAN_MORPH_TWICE, and FAR_MESH flags in packed InstanceData1.x', () => {
     const quadTree = buildOceanQuadTree();
-    const view = traverseWaterQuadTreeForView({
+    const view = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM: [3.7, 40, 20.3],
       tessellationFactor: 4,

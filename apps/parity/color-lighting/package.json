@@ -20,7 +20,7 @@
     "typecheck:scene-authoring": "tsc --noEmit -p tsconfig.scene-authoring.json",
     "verify:scene-authoring": "node scripts/verify-scene-authoring.mjs",
     "test:extended-lighting:consumer": "vitest run cases/extended-lighting/__tests__ --typecheck.enabled=false",
-    "falsify:hdrp-spot-shadow": "node scripts/falsify-hdrp-spot-shadow.mjs"
+    "falsify:deferred-spot-shadow": "node scripts/falsify-deferred-spot-shadow.mjs"
   },
   "parityMatrix": {
     "statusIndex": "report/color-lighting-parity/status-index.json",

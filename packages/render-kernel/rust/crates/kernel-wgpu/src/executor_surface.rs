@@ -37,9 +37,12 @@ impl WgpuKernelExecutor {
         if preferred_present_mode != wgpu::PresentMode::Fifo
             || present_mode != wgpu::PresentMode::Fifo
         {
-            eprintln!(
-                "[kernel-wgpu] surface present_mode={present_mode:?} (requested={preferred_present_mode:?}, supported={:?})",
-                caps.present_modes
+            crate::platform_log::log_info(
+                "ForgeaxWgpu",
+                &format!(
+                    "[kernel-wgpu] surface present_mode={present_mode:?} (requested={preferred_present_mode:?}, supported={:?})",
+                    caps.present_modes
+                ),
             );
         }
         let usage = (wgpu::TextureUsages::RENDER_ATTACHMENT

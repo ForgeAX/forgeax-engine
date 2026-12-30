@@ -17,9 +17,12 @@ struct AnalyticFogView {
   _pad_atmo: array<vec4<f32>, 7>,
   fogSky: vec4<f32>,
   // Dedicated fullscreen fog view tail (float offsets 324..327):
-  // x = Fog.sunScatter, y = directional exponent, z = Fog.cutoffDistance in metres, w = frame PreExposure.
+  // x = hasPrimary (1 or 0), y = directional exponent [1e-6, 1000], z = Fog.cutoffDistance in metres, w = frame PreExposure.
   fogScatterExposure: vec4<f32>,
-  _pad_tail: array<vec4<f32>, 5>,
+  // float offsets 328..331: xyz = directionalInscatteringLuminance * Y(sunColor), w = unused.
+  directionalColor: vec4<f32>,
+  _pad_tail: array<vec4<f32>, 4>,
+  // x = exponential height-fog startDistance in metres; w = fogStartsAtMirror.
   surfaceMipBias: vec4<f32>,
 };
 
@@ -27,8 +30,6 @@ struct FullscreenOutput {
   @builtin(position) position: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
-
-__FX_TPL_0__
 
 fn fullscreen_triangle(index: u32) -> FullscreenOutput {
   let x = select(-1.0, 3.0, index == 1u);
@@ -72,44 +73,51 @@ fn height_fog_with_source(v: AnalyticFogView, worldPos: vec3<f32>, source: vec3<
   } else if view_fog_starts_at_mirror(v) {
     origin = mirror_fog_origin(v, worldPos);
   }
-  if v.fogSky.z < 0.0 {
-    let plane = -v.fogSky.z;
-    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, length(worldPos - origin), v.temporalProjection.z > 0.5);
-    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
-    origin += (worldPos - origin) * (plane / depth);
-  }
   let delta = worldPos - origin;
   let distance = length(delta);
   if distance < 0.00001 {
     return FogSample(vec3<f32>(0.0), 1.0);
   }
+  var excludeDist = 0.0;
+  if v.fogSky.z < 0.0 {
+    let plane = -v.fogSky.z;
+    let depth = select((v.worldViewProj * vec4<f32>(worldPos, 1.0)).w, distance, v.temporalProjection.z > 0.5);
+    if depth <= plane { return FogSample(vec3<f32>(0.0), 1.0); }
+    excludeDist = (plane / depth) * distance;
+  }
   if v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0 {
-    let opacity = three_fog_opacity(v, worldPos, distance);
+    let opacity = three_fog_opacity(v, worldPos, max(0.0, distance - excludeDist));
     return FogSample(source * opacity, 1.0 - opacity);
   }
   if v.fogScatterExposure.z > 0.0 && distance > v.fogScatterExposure.z { return FogSample(vec3f(0),1.0); }
-  let density = height_fog_density(v.fogColorDensity.w,-v.fogHeightOpacity.x*origin.y);
-  let integral = density * fogHeightIntegral(v.fogHeightOpacity.x * delta.y);
-  let lights = HeightFogLights(vec4f(-v.lightDir,v.fogScatterExposure.x),vec4f(v.lightColor,0),
-    vec4f(0,0,0,v.fogScatterExposure.y),vec4f(0,0,0,v.fogSky.w));
-  return height_fog_integrate(source,v.fogHeightOpacity.y,integral,distance,delta / distance,lights);
+  excludeDist = max(excludeDist, max(v.surfaceMipBias.x, 0.0));
+  var segOrigin = origin;
+  var segDelta = delta;
+  var segDist = distance;
+  if excludeDist > 0.0 {
+    if distance <= excludeDist { return FogSample(vec3f(0.0), 1.0); }
+    let t = excludeDist / distance;
+    segOrigin = origin + delta * t;
+    segDelta = delta - delta * t;
+    segDist = (1.0 - t) * distance;
+  }
+  let density = height_fog_density(v.fogColorDensity.w,-v.fogHeightOpacity.x*segOrigin.y);
+  let integral = density * fogHeightIntegral(v.fogHeightOpacity.x * segDelta.y);
+  let lights = HeightFogLights(
+    vec4f(-v.lightDir, v.fogScatterExposure.x),
+    vec4f(0.0),
+    vec4f(0.0, 0.0, 0.0, v.fogScatterExposure.y),
+    vec4f(0.0, 0.0, 0.0, v.fogSky.w),
+    vec4f(v.directionalColor.rgb, 0.0),
+  );
+  return height_fog_integrate(source,v.fogHeightOpacity.y,integral,segDist,delta / distance,lights);
 }
 
 fn height_fog(v: AnalyticFogView, worldPos: vec3<f32>) -> FogSample {
   if v.fogHeightOpacity.y == 0.0 {
     return FogSample(vec3<f32>(0.0), 1.0);
   }
-  var source = v.fogColorDensity.xyz;
-  let strength = max(v.fogScatterExposure.x, 0.0);
-  if strength > 0.0 && (v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0) {
-    let towards = worldPos - v.cameraPos;
-    var ray = towards / max(length(towards), 0.00001);
-    if v.temporalProjection.z > 0.5 {
-      ray = -normalize(vec3<f32>(v.worldViewProj[0].z, v.worldViewProj[1].z, v.worldViewProj[2].z));
-    }
-    source += v.lightColor * pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0) * strength;
-  }
-  return height_fog_with_source(v, worldPos, source);
+  return height_fog_with_source(v, worldPos, v.fogColorDensity.xyz);
 }
 
 @group(0) @binding(0) var<uniform> fog_view: AnalyticFogView;

@@ -1,1 +1,1 @@
-  @location(__FX_TPL_0__) clip_delta: vec4<f32>,
+  @location(KERNEL_VERTEX_LOCATION) clip_delta: vec4<f32>,

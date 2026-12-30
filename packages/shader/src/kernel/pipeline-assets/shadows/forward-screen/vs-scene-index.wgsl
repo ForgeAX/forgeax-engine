@@ -1,12 +1,6 @@
 
 const PI: f32 = 3.1415927;
 
-__FX_TPL_0__
-
-__FX_TPL_1__
-
-__FX_TPL_2__
-
 struct SceneLightGpu {
   position_range: vec4<f32>,
   direction_intensity: vec4<f32>,
@@ -51,7 +45,7 @@ struct ViewSkylightScreenShadow {
 @group(1) @binding(3) var t_normal: texture_2d<f32>;
 @group(1) @binding(4) var t_metallic_roughness: texture_2d<f32>;
 @group(1) @binding(5) var t_emissive: texture_2d<f32>;
-@group(1) @binding(6) var t_occlusion: texture_2d<f32>;__FX_TPL_3__
+@group(1) @binding(6) var t_occlusion: texture_2d<f32>;
 
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(2) @binding(1) var<storage, read> s_lights: array<SceneLightGpu>;
@@ -78,7 +72,6 @@ struct VsOut {
   @location(9) world_b: vec3<f32>,
 };
 
-__FX_TPL_4__
 @vertex
 fn vs_scene_index(
   @location(0) pos: vec3<f32>,
@@ -90,7 +83,10 @@ fn vs_scene_index(
   let obj_idx = s_instance_rows[inst];
   let obj = s_objects[obj_idx];
   var local_pos = pos;
-  var local_n = normal;__FX_TPL_5__
+  var local_n = normal;
+#ifdef FORWARD_HAS_VS_DEFORM
+FORWARD_VS_DEFORM_STMT
+#endif
   let model_mat = obj.world;
   let wp = model_mat * vec4<f32>(local_pos, 1.0);
   var out: VsOut;
@@ -124,20 +120,6 @@ fn vs_scene_index(
   }
   return out;
 }
-
-__FX_TPL_6__
-__FX_TPL_7__
-__FX_TPL_8__
-__FX_TPL_9__
-__FX_TPL_10__
-__FX_TPL_11__
-__FX_TPL_12__
-__FX_TPL_13__
-__FX_TPL_14__
-__FX_TPL_15__
-__FX_TPL_16__
-
-__FX_CHANNELS_MATCH__
 
 fn kernel_light_in_range(_light_index: u32, _light: SceneLightGpu, _world_pos: vec3<f32>) -> bool {
   return true;
@@ -195,10 +177,6 @@ fn screen_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   return cookie * range_factor * range_factor;
 }
 
-__FX_TPL_17__
-
-__FX_TPL_18__
-
 @fragment
 fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
   let mat_uv = transform_mat_uv(in.uv);
@@ -251,7 +229,10 @@ fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @l
   var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);
   var specular_intensity = u_mat.physical2.z;
   var ao = mix(1.0, occ_tex, u_mat.emissive_occ.w);
-  var emissive = u_mat.emissive_occ.rgb * emissive_tex;__FX_TPL_19__
+  var emissive = u_mat.emissive_occ.rgb * emissive_tex;
+#ifdef FORWARD_HAS_FS_SURFACE
+FORWARD_FS_SURFACE_STMT
+#endif
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
   let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.618034);
   alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
@@ -264,7 +245,7 @@ fn fs_forward_sun_shadow(in: VsOut, @builtin(front_facing) is_front: bool) -> @l
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
   }
-__FX_TPL_20__
+  forward_clip_planes_guard(in.world_pos);
   let is_transparent = (mat_flags & 1u) != 0u;
   let is_no_blending = (mat_flags & 2048u) != 0u;
   if (!is_transparent && !is_no_blending) {
@@ -273,7 +254,7 @@ __FX_TPL_20__
   let is_premul = (mat_flags & 1024u) != 0u;
   let is_additive = (mat_flags & 8192u) != 0u;
   let skip_fog = (mat_flags & 64u) != 0u;
-  let apply_inline_fog = !skip_fog && (is_transparent || (u_view.view_flags.x & __FX_TPL_21__u) == 0u);
+  let apply_inline_fog = !skip_fog && (is_transparent || (u_view.view_flags.x & FORWARD_VIEW_FLAG_EXTERNAL_OPAQUE_FOG) == 0u);
   if ((mat_flags & 8u) != 0u) {
     let unlit_raw = base * u_view.camera_pos_exposure.w;
     let unlit_hdr = select(unlit_raw, apply_view_fog(unlit_raw, in.world_pos, is_additive), apply_inline_fog);
@@ -285,7 +266,7 @@ __FX_TPL_20__
   let screen_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(screen_dims - vec2<i32>(1), vec2<i32>(0)));
   let screen_vis = textureLoad(forwardScreenSurface, screen_px, 0);
 
-__FX_TPL_22__
+FORWARD_DIRECT_LIGHTING_LOOP_STMT
 
   let base_diff = base * (1.0 - transmission);
   let hemi_up = u_view.fog_params2.yzw;
@@ -302,7 +283,7 @@ __FX_TPL_22__
   var ambient: vec3<f32>;
   if (u_view.env_meta.x > 0.0) {
     let ibl_scale = u_view.env_meta.x * u_mat.normal_extra.z;
-    // Off-specular peak direction for GGX IBL (UE 5.8.1 GetOffSpecularPeakReflectionDir).
+    // Off-specular peak direction for GGX IBL (GetOffSpecularPeakReflectionDir).
     let r2 = roughness * roughness;
     let off_smooth = saturate(1.0 - r2);
     let off_lerp = off_smooth * (sqrt(off_smooth) + r2);

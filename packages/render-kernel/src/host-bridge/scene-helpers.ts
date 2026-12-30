@@ -1,5 +1,9 @@
 import {
   AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
+  AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
+  classifyOitTransparentDraw,
+  DEFAULT_WHITE_TEMPERATURE,
   float32ToHalf,
   groundSolarTransmittance,
   type KernelResourceKey,
@@ -15,8 +19,10 @@ import {
   kernelMat4Multiply,
   kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
+  type OitTransparentIneligibleReason,
+  resolveOitWeightFormat,
   SINGLE_WEIGHT_VERTEX_BYTES,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import * as T from '@forgeax/engine-types';
 import type {
   KernelOwnedAssetApi,
@@ -27,11 +33,6 @@ import { TEXTURE_FORMAT_RGBA16_FLOAT } from '../dynamic-texture.js';
 import type { TextureId } from '../handles.js';
 import { INVALID_SLAB_SLOT, SceneSlabSet, type SlabTransformFlushTarget } from '../native-slab.js';
 import type { AtmosphereSkyKernelFeatureOptions } from '../pipeline/features/atmosphere-sky-feature.js';
-import {
-  classifyOitTransparentDraw,
-  type OitTransparentIneligibleReason,
-  resolveOitWeightFormat,
-} from '../pipeline/features/oit-composite-feature.js';
 import type { ProjectedDecalDrawInput } from '../pipeline/features/projected-decal-feature.js';
 import { resolveDirectionalShadowFilter } from './contracts/camera-and-components.js';
 import {
@@ -939,7 +940,7 @@ export function buildKernelCameraOptics(
       : fallbackAspect;
   if (cam.isOrtho)
     kernelMat4OrthoReverseZ(cam.left, cam.right, cam.bottom, cam.top, near, far, proj);
-  // CameraStackTypes.cpp:344 uses equal clipping distances for infinite reverse Z.
+  // uses equal clipping distances for infinite reverse Z.
   // The authored far value still bounds culling, shadow cascades and light clusters.
   else kernelMat4Perspective(fov, aspect, near, cam.infiniteFarPlane ? Infinity : far, proj);
   return {
@@ -1266,7 +1267,7 @@ const v3 = (
 ): [number, number, number] => [a?.[o] ?? x, a?.[o + 1] ?? y, a?.[o + 2] ?? z];
 type AtmosphereComponentSnapshot = Omit<
   AtmosphereSkyKernelFeatureOptions,
-  'rayleighScattering' | 'absorption' | 'backgroundOnly' | 'skyLuminanceFactor'
+  'rayleighScattering' | 'absorption' | 'skyLuminanceFactor' | 'sunAngularRadius'
 > & {
   readonly rayleighScattering?: ArrayLike<number>;
   readonly absorption?: ArrayLike<number>;
@@ -1274,7 +1275,6 @@ type AtmosphereComponentSnapshot = Omit<
   readonly skyLuminanceFactor?: ArrayLike<number>;
   readonly aerialPerspectiveStart?: number;
   readonly aerialPerspectiveDepth?: number;
-  readonly backgroundOnly?: boolean | number;
   readonly transmittanceMinLightElevationDegrees?: number;
 };
 
@@ -1318,11 +1318,9 @@ export function buildAtmosphereSkyParams(
     sun?.color ?? ([1, 0.98, 0.95] as const),
     sun?.intensity ?? 1,
   ];
-  const bgOnly = Boolean(a.backgroundOnly);
   const atmoOpts: AtmosphereSkyKernelFeatureOptions = {
     ...base,
     physical: true,
-    backgroundOnly: bgOnly,
     turbidity: 2.2,
     skyViewSampleCountMin: a.skyViewSampleCountMin,
     skyViewSampleCountMax: a.skyViewSampleCountMax,
@@ -1333,25 +1331,22 @@ export function buildAtmosphereSkyParams(
       a.aerialPerspectiveDepth === 16
         ? a.aerialPerspectiveDepth
         : undefined,
-    sunAngularRadius: a.sunAngularRadius ?? 0.004675,
     aerialPerspectiveQuality: 'rgb',
     groundColor: v3(a.groundAlbedo, 0.4, 0.4, 0.4),
     ...(sun ? { sunDirection, sunColor, sunIntensity } : {}),
   };
   const groundTrans =
-    !bgOnly && sun !== undefined ? groundSolarTransmittance(base, sun.towardSun, false) : undefined;
-  const aerialInput = !bgOnly
-    ? {
-        ...base,
-        sunDirection,
-        sunColor,
-        sunIntensity,
-        exposureScale: 1,
-        fastMode: false,
-        ...(groundTrans === undefined ? {} : { groundSolarTransmittance: groundTrans }),
-      }
-    : undefined;
-  return { atmoOpts, ...(aerialInput ? { aerialInput } : {}) };
+    sun !== undefined ? groundSolarTransmittance(base, sun.towardSun, false) : undefined;
+  const aerialInput = {
+    ...base,
+    sunDirection,
+    sunColor,
+    sunIntensity,
+    exposureScale: 1,
+    fastMode: false,
+    ...(groundTrans === undefined ? {} : { groundSolarTransmittance: groundTrans }),
+  };
+  return { atmoOpts, aerialInput };
 }
 export function collectExecutedPasses(
   passes: readonly string[],
@@ -1421,19 +1416,17 @@ function directionalLightShaftFields(dl: Record<string, unknown>) {
     ),
   };
 }
-function resolveDirectionalShadowAngularRadius(dl: Record<string, unknown>): number | undefined {
-  if (fin(dl.shadowAngularRadius) !== undefined) return Number(dl.shadowAngularRadius);
-  if (fin(dl.sourceAngle) !== undefined && Number(dl.sourceAngle) >= 0) {
-    return 0.5 * Number(dl.sourceAngle) * (Math.PI / 180);
-  }
-  return undefined;
+function resolveDirectionalSourceAngle(dl: Record<string, unknown>): number {
+  const raw = fin(dl.sourceAngle);
+  return raw !== undefined && raw >= 0 ? raw : 0.5357;
 }
 
 function buildDirectionalOptionalShadowFields(
   dl: Record<string, unknown>,
   defaultFilter?: 'pcfMobile3',
 ): Partial<KernelStandardLightInput> {
-  const angularRadius = resolveDirectionalShadowAngularRadius(dl);
+  const sourceAngle = resolveDirectionalSourceAngle(dl);
+  const angularRadius = 0.5 * sourceAngle * (Math.PI / 180);
   return {
     ...(fin(dl.indirectLightingIntensity) !== undefined
       ? { indirectLightingIntensity: Math.max(0, Number(dl.indirectLightingIntensity)) }
@@ -1445,7 +1438,8 @@ function buildDirectionalOptionalShadowFields(
     ...(fin(dl.shadowFilter) !== undefined
       ? { shadowFilter: resolveDirectionalShadowFilter(Number(dl.shadowFilter), defaultFilter) }
       : {}),
-    ...(angularRadius !== undefined ? { shadowAngularRadius: angularRadius } : {}),
+    sourceAngle,
+    shadowAngularRadius: angularRadius,
     ...(fin(dl.maxPenumbraTexels) !== undefined
       ? { shadowMaxPenumbraTexels: Number(dl.maxPenumbraTexels) }
       : {}),
@@ -2701,14 +2695,14 @@ export type KernelRenderWorldBaseOptions = Readonly<Record<'width' | 'height', n
   readonly compactGbufferChannels?: boolean | undefined;
   readonly clusterLod?:
     | boolean
-    | import('@forgeax/engine-shader/kernel-srp').ClusterLodFrameOptions
+    | import('@forgeax/engine-shader/kernel-frame').ClusterLodFrameOptions
     | undefined;
   readonly geometryRoutingReadbackTicketId?: number | undefined;
   readonly geometryRoutingDebug?: boolean | undefined;
   readonly clusterLodDebug?: boolean | undefined;
   readonly virtualShadowMap?:
     | boolean
-    | import('@forgeax/engine-shader/kernel-srp').VirtualShadowMapOptions
+    | import('@forgeax/engine-shader/kernel-frame').VirtualShadowMapOptions
     | undefined;
   readonly visibilityBuffer?: boolean | undefined;
   readonly visibilityBufferShadeMode?: 'surface' | 'fixed-value' | undefined;
@@ -2816,7 +2810,8 @@ export function buildCameraBasePostInput(
     readonly compensationEv: number;
     readonly temperature: number;
     readonly tint: number;
-    readonly rangeEv?: ArrayLike<number> | undefined;
+    readonly minBrightness?: number | undefined;
+    readonly maxBrightness?: number | undefined;
     readonly rates?: ArrayLike<number> | undefined;
     readonly bloomSmoothWidth?: number | undefined;
     readonly bloomQuality?: unknown;
@@ -2845,9 +2840,9 @@ export function buildCameraBasePostInput(
     out.autoExposure = {
       mode: 'auto',
       fallback: cam.exposure > 0 ? cam.exposure : 1,
-      compensationEv:
-        fin(cam.compensationEv, AUTO_EXPOSURE_DEFAULT_BIAS_EV) ?? AUTO_EXPOSURE_DEFAULT_BIAS_EV,
-      rangeEv: [cam.rangeEv?.[0] ?? -8, cam.rangeEv?.[1] ?? 8],
+      compensationEv: fin(cam.compensationEv, AUTO_EXPOSURE_DEFAULT_BIAS_EV),
+      minBrightness: fin(cam.minBrightness, AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS),
+      maxBrightness: fin(cam.maxBrightness, AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS),
       rates: [cam.rates?.[0] ?? 3, cam.rates?.[1] ?? 1],
     };
   }
@@ -2872,9 +2867,9 @@ function applyWhiteBalancePostField(
   out: Record<string, unknown>,
   cam: { readonly temperature: number; readonly tint: number },
 ): void {
-  const temp = Number.isFinite(cam.temperature) ? cam.temperature : 6504;
+  const temp = Number.isFinite(cam.temperature) ? cam.temperature : DEFAULT_WHITE_TEMPERATURE;
   const tint = Number.isFinite(cam.tint) ? cam.tint : 0;
-  if (temp !== 6504 || tint !== 0) {
+  if (temp !== DEFAULT_WHITE_TEMPERATURE || tint !== 0) {
     out.outputEffects = { temperature: temp, tint };
   }
 }
@@ -3280,8 +3275,8 @@ export function buildInstanceRowWorlds(
 }
 
 export {
-  fillUe59InstanceRandoms,
-  resolveUe59InstanceSeed,
+  fillInstanceRandoms,
+  resolveInstanceRandomSeed,
   type SpatialInstanceChunk,
   SpatialInstancePartitioner,
   type SpatialInstancePayloadInput,
@@ -3816,7 +3811,7 @@ interface BridgeSubmeshUpserts {
   readonly resolveExtraPassMatKeys?:
     | ((subIdx: number) => readonly KernelResourceKey[] | undefined)
     | undefined;
-  readonly upserts: import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput[];
+  readonly upserts: import('@forgeax/engine-shader/kernel-frame').KernelStandardRenderObjectInput[];
 }
 function alternateInstanceMaterials(params: BridgeSubmeshUpserts, rowWorlds: Float32Array[]) {
   if (params.nonSurface || !params.resolveMirroredMatKeys || !params.cpuInst) return undefined;
@@ -3835,23 +3830,25 @@ function instancePassMaterial(
   return isMirroredWorldMatrix(world) === Boolean(baseMirrored) ? key : mirror;
 }
 function applyOptionalBridgeUpsertFields(
-  obj: import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput,
-  rayTracingFarField: boolean | undefined,
+  obj: import('@forgeax/engine-shader/kernel-frame').KernelStandardRenderObjectInput,
+  params: BridgeSubmeshUpserts,
   hasSkin: boolean,
-  skin: KernelResolvedSkin,
 ): void {
-  if (rayTracingFarField === true) {
+  if (params.rayTracingFarField === true) {
     (obj as { rayTracingFarField?: boolean }).rayTracingFarField = true;
   }
   if (!hasSkin) return;
+  const { skin } = params;
   const m = obj as {
     skinSlot?: number;
     skinKey?: KernelResourceKey;
     skinInLocalSpace?: boolean;
+    shadowBoundsMatrix?: ArrayLike<number>;
   };
   if (skin.skinSlot > 0) m.skinSlot = skin.skinSlot;
   if (skin.skinKey !== undefined) m.skinKey = skin.skinKey;
   if (skin.skinInLocalSpace) m.skinInLocalSpace = true;
+  if (!skin.useEntityWorld) m.shadowBoundsMatrix = params.worldMatrix;
 }
 function appendSubmeshPassRows(
   params: BridgeSubmeshUpserts,
@@ -3869,7 +3866,6 @@ function appendSubmeshPassRows(
   instColors: Float32Array | undefined,
   renderOrder: number,
   hasSkin: boolean,
-  skin: KernelResolvedSkin,
 ): number {
   const { eNum, nextChunks } = params;
   const slotCast = params.castShadow && (params.slotCastsShadow?.(submeshIndex) ?? true);
@@ -3883,7 +3879,7 @@ function appendSubmeshPassRows(
     const castShadow = p === 0 && slotCast;
     for (let c = 0; c < nextChunks; c++) {
       const rw = rowWorlds ? (rowWorlds[c] as Float32Array) : objWorld;
-      const obj: import('@forgeax/engine-shader/kernel-srp').KernelStandardRenderObjectInput = {
+      const obj: import('@forgeax/engine-shader/kernel-frame').KernelStandardRenderObjectInput = {
         entityId: params.rowIds.ensure(eNum, nextEmitted, c),
         meshKey: subMeshKey,
         submeshIndex,
@@ -3898,8 +3894,7 @@ function appendSubmeshPassRows(
         tint: resolveCpuInstanceRowTint(tint, instColors, c),
         renderOrder,
       };
-      if (hasOptional)
-        applyOptionalBridgeUpsertFields(obj, params.rayTracingFarField, hasSkin, skin);
+      if (hasOptional) applyOptionalBridgeUpsertFields(obj, params, hasSkin);
       params.upserts.push(obj);
     }
     nextEmitted += 1;
@@ -3945,7 +3940,6 @@ export function appendBridgeSubmeshUpserts(params: BridgeSubmeshUpserts): number
       instColors,
       renderOrder,
       hasSkin,
-      skin,
     );
   }
   return emitted;

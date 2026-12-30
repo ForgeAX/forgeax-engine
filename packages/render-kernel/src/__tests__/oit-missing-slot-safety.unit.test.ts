@@ -6,7 +6,7 @@ import type {
   StandardGraphTargets,
 } from '../graph/types.js';
 import { computeOitAndSubsurfaceSyncState } from '../host-bridge/scene-helpers.js';
-import { addSrpMidAndTransparentPhase } from '../srp/stages/common-passes.js';
+import { addRenderPathMidAndTransparentPhase } from '../render-paths/stages/common-passes.js';
 
 function makeRecordingBuilder() {
   let nextTexId = 10;
@@ -133,7 +133,7 @@ describe('missing OIT/SSS plugin safety (Bug 2 Layer 2)', () => {
   it('keeps full transparent queue range when oitEnabled=true but oit slot is missing', () => {
     const { builder, allocated, recordedPasses } = makeRecordingBuilder();
     const emptySlots = new RenderPluginSlotRegistry();
-    const res = addSrpMidAndTransparentPhase({
+    const res = addRenderPathMidAndTransparentPhase({
       builder: builder as never,
       topology: {
         hasTransparent: true,
@@ -183,7 +183,7 @@ describe('missing OIT/SSS plugin safety (Bug 2 Layer 2)', () => {
       },
       oitProviders: {} as never,
     });
-    const res = addSrpMidAndTransparentPhase({
+    const res = addRenderPathMidAndTransparentPhase({
       builder: builder as never,
       topology: {
         hasTransparent: true,
@@ -212,7 +212,7 @@ describe('missing OIT/SSS plugin safety (Bug 2 Layer 2)', () => {
 
   it('keeps queue 2550 in main transparent pass when hasWaterSlw=true on non-4BGL backend', () => {
     const { builder, allocated, recordedPasses } = makeRecordingBuilder();
-    const res = addSrpMidAndTransparentPhase({
+    const res = addRenderPathMidAndTransparentPhase({
       builder: builder as never,
       topology: {
         hasTransparent: true,

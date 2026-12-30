@@ -1,6 +1,3 @@
-
-__FX_RTPL_0__
-__FX_RTPL_1__
 struct Settings { originSpacing: vec4f, dimensionsCount: vec4u, ranges: vec4f, source:vec4u }
 struct GlobalVoxel { distance: f32, coverage: f32, status: u32, nearestInstance: u32 }
 @group(0) @binding(0) var<storage,read> instances: array<RawInstance>;
@@ -26,7 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let index=cell.x+cell.y*dims.x+cell.z*dims.x*dims.y;
   if(!worldBoundsValid(settings.dimensionsCount.w)){
-    voxels[index]=GlobalVoxel(0,0,__FX_RTPL_2__u,0xffffffffu);return;
+    voxels[index]=GlobalVoxel(0,0,GLOBAL_SDF_VOXEL_STATUS_MISSING_FIELD,0xffffffffu);return;
   }
   let world=settings.originSpacing.xyz+vec3f(cell)*settings.originSpacing.w;
   var distance=settings.ranges.x;var nearest=0xffffffffu;var missing=false;
@@ -50,5 +47,5 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   let coverage=select(1.0,0.0,twoSided&&!oneSided);
-  voxels[index]=GlobalVoxel(clamp(distance,-settings.ranges.x,settings.ranges.x),coverage,select(__FX_RTPL_3__u,__FX_RTPL_4__u,missing),nearest);
+  voxels[index]=GlobalVoxel(clamp(distance,-settings.ranges.x,settings.ranges.x),coverage,select(GLOBAL_SDF_VOXEL_STATUS_COMPLETE,GLOBAL_SDF_VOXEL_STATUS_MISSING_FIELD,missing),nearest);
 }

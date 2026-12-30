@@ -83,17 +83,8 @@ pub struct BevelError {
 
 impl BevelError {
     pub(crate) fn from_kernel(err: KernelError) -> Self {
-        let code = match err.code {
-            crate::error::KernelErrorCode::InvalidArgument
-            | crate::error::KernelErrorCode::InvalidValue => "model-invalid-argument",
-            crate::error::KernelErrorCode::Precondition => "model-precondition",
-            crate::error::KernelErrorCode::OpNoEffect => "model-op-no-effect",
-            crate::error::KernelErrorCode::Degenerate => "model-degenerate",
-            crate::error::KernelErrorCode::WorkBudget => "model-work-budget",
-            _ => "model-topology",
-        };
         Self {
-            code,
+            code: err.code.to_modeling_code(),
             message: err.reason,
             detail_json: "{}".to_string(),
             hint: None,
@@ -2068,7 +2059,7 @@ pub fn bevel_full(
             code: "model-invalid-argument",
             message: "width is finite and greater than 0".to_string(),
             detail_json: format!("{{\"width\":{}}}", fmt_f64(opts.width)),
-            hint: None,
+            hint: Some("pass a finite positive bevel width (width > 0)".to_string()),
         });
     }
     if opts.segments < 1 {
@@ -2205,28 +2196,62 @@ pub fn bevel_full(
         fs.iter().all(|&f| mesh.f_material[f as usize] == m0)
     };
     if opts.material.is_none() {
-        let mixed_edges = edges
-            .iter()
-            .filter(|&&e| {
-                !same_mat(&[
-                    mesh.h_face[(e * 2) as usize],
-                    mesh.h_face[(e * 2 + 1) as usize],
-                ])
-            })
-            .count();
-        let mixed_caps = cap_verts
-            .iter()
-            .filter(|&&v| !same_mat(&fans[&v].faces))
-            .count();
+        let slot_name = |idx: i32| -> String {
+            if idx >= 0 {
+                if let Some(name) = mesh.material_names.get(idx as usize) {
+                    if !name.is_empty() {
+                        return name.clone();
+                    }
+                }
+            }
+            "Default".to_string()
+        };
+        let mut conflict_slots: BTreeSet<String> = BTreeSet::new();
+        let mut conflict_edges: Vec<(Vec3, Vec3)> = Vec::new();
+        let mut mixed_edges = 0usize;
+        for &e in &edges {
+            let f0 = mesh.h_face[(e * 2) as usize];
+            let f1 = mesh.h_face[(e * 2 + 1) as usize];
+            if !same_mat(&[f0, f1]) {
+                mixed_edges += 1;
+                conflict_slots.insert(slot_name(mesh.f_material[f0 as usize]));
+                conflict_slots.insert(slot_name(mesh.f_material[f1 as usize]));
+                if conflict_edges.len() < LIST_LIMIT {
+                    conflict_edges.push(edge_ends(mesh, e));
+                }
+            }
+        }
+        let mut mixed_caps = 0usize;
+        for &v in &cap_verts {
+            let fs = &fans[&v].faces;
+            if !same_mat(fs) {
+                mixed_caps += 1;
+                for &f in fs {
+                    conflict_slots.insert(slot_name(mesh.f_material[f as usize]));
+                }
+            }
+        }
         let mixed = mixed_edges + mixed_caps;
         if mixed > 0 {
+            let slots_list: Vec<String> = conflict_slots.into_iter().collect();
+            let slots_json = slots_list
+                .iter()
+                .map(|s| crate::error::json_escape(s))
+                .collect::<Vec<_>>()
+                .join(",");
+            let joined_slots = slots_list.join(", ");
             return Err(BevelError {
                 code: "model-invalid-argument",
                 message:
                     "the faces around each bevel use one material slot, or `material` names the slot"
                         .to_string(),
-                detail_json: format!("{{\"mixed\":{mixed}}}"),
-                hint: Some("pass `material` to choose the slot of the bevel faces".to_string()),
+                detail_json: format!(
+                    "{{\"mixed\":{mixed},\"mixedEdges\":{mixed_edges},\"mixedCaps\":{mixed_caps},\"slots\":[{slots_json}],\"edges\":{}}}",
+                    fmt_edge_ends_list(&conflict_edges)
+                ),
+                hint: Some(format!(
+                    "pass material: '<slot>' to choose the bevel face slot (conflicting slots: {joined_slots})"
+                )),
             });
         }
     }
@@ -2527,6 +2552,10 @@ pub fn bevel_full(
             .filter(|&e| widths[&e] <= tolerance)
             .collect();
         if !collapsed.is_empty() {
+            let min_clamped_width = collapsed
+                .iter()
+                .map(|&e| widths[&e])
+                .fold(f64::INFINITY, f64::min);
             *mesh = backup;
             let at: Vec<(Vec3, Vec3)> = collapsed
                 .iter()
@@ -2538,8 +2567,10 @@ pub fn bevel_full(
                 message: "the clamped bevel width stays above the model tolerance on every edge"
                     .to_string(),
                 detail_json: format!(
-                    "{{\"width\":{},\"edges\":{},\"at\":{}}}",
+                    "{{\"width\":{},\"minWidth\":{},\"tolerance\":{},\"edges\":{},\"at\":{}}}",
                     fmt_f64(opts.width),
+                    fmt_f64(min_clamped_width),
+                    fmt_f64(tolerance),
                     collapsed.len(),
                     fmt_edge_ends_list(&at)
                 ),
@@ -3265,5 +3296,95 @@ mod tests {
         };
         let rep = bevel_full(&mut mesh, &y_edges, &opts, attr).unwrap();
         assert_eq!(rep.counts.get("bevel").copied().unwrap_or(0), 4);
+    }
+
+    #[test]
+    fn mixed_material_bevel_reports_conflicts_or_accepts_explicit_slot() {
+        let mut mesh = EditMesh::new();
+        let alloy = mesh.name_index_material("alloy");
+        let glass = mesh.name_index_material("glass");
+        let attr = Attribution {
+            label: 0,
+            material: alloy,
+            tag: -1,
+        };
+        append_box(&mut mesh, [1.0, 1.0, 1.0], [1, 1, 1], [0.0, 0.0, 0.0], attr).unwrap();
+        for f in mesh.faces() {
+            if crate::mesh::geom::face_normal(&mesh, f)[1] > 0.9 {
+                mesh.f_material[f as usize] = glass;
+            }
+        }
+        let top_edges: Vec<i32> = mesh
+            .edges()
+            .into_iter()
+            .filter(|&e| {
+                let f0 = mesh.h_face[(e * 2) as usize];
+                let f1 = mesh.h_face[(e * 2 + 1) as usize];
+                mesh.f_material[f0 as usize] != mesh.f_material[f1 as usize]
+            })
+            .collect();
+        assert_eq!(top_edges.len(), 4);
+
+        let err = bevel_full(
+            &mut mesh,
+            &top_edges,
+            &BevelFullOptions {
+                width: 0.05,
+                segments: 1,
+                material: None,
+                tolerance: 1e-6,
+                per_edge: BTreeMap::new(),
+            },
+            attr,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "model-invalid-argument");
+        assert!(err.detail_json.contains("\"alloy\""));
+        assert!(err.detail_json.contains("\"glass\""));
+        assert!(err.detail_json.contains("\"edges\":["));
+        let hint = err.hint.unwrap_or_default();
+        assert!(hint.contains("alloy") && hint.contains("glass"));
+        assert!(!hint.contains("reduce bevel width"));
+
+        let trim = mesh.name_index_material("trim");
+        let rep = bevel_full(
+            &mut mesh,
+            &top_edges,
+            &BevelFullOptions {
+                width: 0.05,
+                segments: 1,
+                material: Some(trim),
+                tolerance: 1e-6,
+                per_edge: BTreeMap::new(),
+            },
+            attr,
+        )
+        .unwrap();
+        assert_eq!(rep.counts.get("bevel").copied().unwrap_or(0), 4);
+    }
+
+    #[test]
+    fn negative_bevel_width_hint_requires_positive_value() {
+        let mut mesh = EditMesh::new();
+        let attr = Attribution::default();
+        append_box(&mut mesh, [1.0, 1.0, 1.0], [1, 1, 1], [0.0, 0.0, 0.0], attr).unwrap();
+        let edges = mesh.edges();
+        let err = bevel_full(
+            &mut mesh,
+            &edges,
+            &BevelFullOptions {
+                width: -1.0,
+                segments: 1,
+                material: None,
+                tolerance: 1e-6,
+                per_edge: BTreeMap::new(),
+            },
+            attr,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "model-invalid-argument");
+        let hint = err.hint.unwrap_or_default();
+        assert!(hint.contains("positive"));
+        assert!(!hint.contains("reduce bevel width"));
     }
 }

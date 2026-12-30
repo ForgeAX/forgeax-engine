@@ -4,9 +4,9 @@ fn worldBoundsWord(word:u32)->u32 {return bounds[word>>2u][word&3u];}
 fn worldBoundsValid(count:u32)->bool {
  if(arrayLength(&bounds)<6u){return false;}
  let a=bounds[0];let b=bounds[1];let words=arrayLength(&bounds)*4u;
- return a.x==__FX_RTPL_0__u&&a.y==__FX_RTPL_1__u&&a.z==count&&
+ return a.x==WORLD_BOUNDS_POOL_MAGIC&&a.y==WORLD_BOUNDS_POOL_VERSION&&a.z==count&&
   count<=a.w&&a.w<=1024u&&count<=arrayLength(&instances)&&b.x==6u&&b.y==max(1u,a.w)*3u&&b.z==1u&&
-  (b.x+b.y)*4u<=words&&bounds[5].w==words&&words<=__FX_RTPL_2__u;
+  (b.x+b.y)*4u<=words&&bounds[5].w==words&&words<=WORLD_BOUNDS_POOL_MAX_WORDS;
 }
 fn worldBoundsAt(row:u32)->ObjectBounds {
  let first=bounds[1].x+row*3u;

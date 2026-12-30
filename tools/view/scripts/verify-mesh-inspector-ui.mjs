@@ -60,6 +60,11 @@ try {
   await panel.getByTestId('insp-search').focus();
   await page.mouse.move(0, 0);
   assert.equal(await panel.getByTestId('insp-root-node').count(), 0);
+  const internalToggle = panel.getByTestId('insp-toggle-internal-ecs');
+  if (await internalToggle.count()) {
+    assert.ok(await panel.getByTestId('insp-component-list').locator('button').count() < 11);
+    await internalToggle.click();
+  }
   assert.equal(await panel.getByTestId('insp-component-list').locator('button').count(), 11);
   for (const component of ['Entity', 'Transform', 'GlobalTransform', 'TransformInterpolation', 'ChildOf', 'Name', 'MeshFilter', 'MeshRenderer']) {
     assert.equal(await panel.getByTestId(`insp-comprow-${component}`).count(), 1);

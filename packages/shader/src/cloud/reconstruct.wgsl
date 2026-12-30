@@ -1,4 +1,4 @@
-// VolumetricRenderTarget.usf:ReconstructVolumetricRenderTargetPS. History RGB
+//:ReconstructVolumetricRenderTargetPS. History RGB
 // changes exposure, but transmittance and distances are exposure independent.
 @group(0) @binding(2) var current_color: texture_2d<f32>;
 @group(0) @binding(3) var current_depth: texture_2d<f32>;
@@ -24,8 +24,8 @@ fn cloud_bilinear_current(uv: vec2f) -> CloudReconstruction {
 }
 
 fn cloud_previous_uv(uv: vec2f, depth_km: f32) -> vec2f {
-  // SceneView.cpp:2900-2904 constructs ClipToPrevClip without either TAA jitter.
-  // UE treats this representative ray depth as axial depth in ConvertToDeviceZ.
+  // constructs ClipToPrevClip without either TAA jitter.
+  // treats this representative ray depth as axial depth in ConvertToDeviceZ.
   let p = cloud_unproject(cloud.inv_view_proj, uv, 0.5);
   let center = cloud_unproject(cloud.inv_view_proj, vec2f(0.5), 0.5);
   let relative = p * ((depth_km * 1000.0) / length(center));

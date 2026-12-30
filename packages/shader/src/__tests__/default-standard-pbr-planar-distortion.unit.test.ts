@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { buildKernel4BglPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
 
 const standard = readFileSync(
   fileURLToPath(new URL('../default-standard-pbr.wgsl', import.meta.url)),
@@ -24,12 +25,7 @@ const deferredLighting = readFileSync(
   ),
   'utf8',
 );
-const forwardWorldPos = readFileSync(
-  fileURLToPath(
-    new URL('../kernel/pipeline-assets/core/planar-refl-world-pos.wgsl', import.meta.url),
-  ),
-  'utf8',
-);
+const forwardWorldPos = buildKernel4BglPbrWgsl();
 const forwardEnvLookup = readFileSync(
   fileURLToPath(
     new URL(
@@ -41,13 +37,13 @@ const forwardEnvLookup = readFileSync(
 );
 const forwardOit = readFileSync(
   fileURLToPath(
-    new URL('../kernel/pipeline-assets/material/oit/lumen-eval-fs-oit.wgsl', import.meta.url),
+    new URL('../kernel/pipeline-assets/material/oit/dynamic-gi-eval-fs-oit.wgsl', import.meta.url),
   ),
   'utf8',
 );
 
 describe('Shared planar reflection sampling', () => {
-  it('projects the shading-normal reflection ray at the uniform radius (Unreal virtual sphere) with smooth quantization guard', () => {
+  it('projects the shading-normal reflection ray at the uniform radius (standard virtual sphere) with smooth quantization guard', () => {
     // Smoothstepped 10-bit GBuffer quantization guard preserves subtle water ripples while keeping flat mirrors jitter-free.
     expect(sample).toContain('let tiltBlend = smoothstep(2.0e-6, 1.0e-5, normalTiltSq);');
     expect(sample).toContain('let effDistortion = planar.capture.y * tiltBlend;');

@@ -54,7 +54,6 @@ fn atmosphere_aerial_coordinate(v:View, worldPosition:vec3<f32>, dimensions:vec3
   }
   let origin=atmosphere_observer(v.atmosphere,ray.origin);
   let range=v.atmosphereControl.z;
-  let first=start+range*pow(0.5/dimensions.z,2.0);
   let last=start+range*pow(1.0-0.5/dimensions.z,2.0);
   let inside=all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0));
   var exactWeight=0.0;
@@ -71,7 +70,11 @@ fn atmosphere_aerial_coordinate(v:View, worldPosition:vec3<f32>, dimensions:vec3
   if footprint>0.0 {
     exactWeight=max(exactWeight,1.0-smoothstep(footprint,2.0*footprint,abs(dot(up,ray.direction)-horizonCos)));
   }
-  return AtmosphereAerialCoordinate(origin,ray.direction,vec3<f32>(uv,sqrt(max((distance-start)/range,0.0))),distance,saturate((distance-start)/max(first-start,1e-6)),exactWeight);
+  let tDepth=max(distance-start,0.0);
+  let linear=max(tDepth/range,0.0);
+  // Match fast AP near-slice fade: quadratic slice weight 2*N^2*t/range with 1 cm fade-in.
+  let nearWeight=saturate(linear*2.0*dimensions.z*dimensions.z)*saturate(tDepth*100000.0);
+  return AtmosphereAerialCoordinate(origin,ray.direction,vec3<f32>(uv,sqrt(linear)),distance,nearWeight,exactWeight);
 }
 fn atmosphere_aerial_finish(v:View, point:AtmosphereAerialCoordinate, sampled:AtmosphereTransport, exact:AtmosphereTransport)->AtmosphereTransport {
   let luminance=sampled.luminance*point.nearWeight;

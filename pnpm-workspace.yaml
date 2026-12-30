@@ -36,7 +36,7 @@ shellEmulator: true
 minimumReleaseAgeExclude:
   - "@forgeax/*"
   - css-what@8.1.0
-  - minimatch@11.0.10
+  - minimatch@11.0.31
 patchedDependencies:
   '@actions/glob@0.7.0': patches/@actions__glob@0.7.0.patch
   '@deepseek-ai/cordis@4.0.4': patches/@deepseek-ai__cordis@4.0.4-native-service-read.patch
@@ -46,8 +46,6 @@ overrides:
   # These links keep private demos runnable without requiring their assets in SDK source installs.
   "@forgeax/app-light-function>@forgeax-assets/light-function": "link:./forgeax-engine-assets/demo-assets/light-function"
   "@forgeax/app-light-function>@forgeax-assets/light-function-materials": "link:./forgeax-engine-assets/demo-assets/light-function-materials"
-  "@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue"
-  "@forgeax/app-showcase-volumetric-clouds>@forgeax-assets/volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds"
   "@hono/node-server": "2.1.6"
   axios: "1.22.0"
   body-parser: "^2.4.0"
@@ -59,7 +57,7 @@ overrides:
   glob: "^14.0.6"
   hono: "4.13.27"
   joi: "^18.3.1"
-  minimatch: "^11.0.10"
+  minimatch: "^11.0.31"
   parse5: "8.1.1"
   postcss-selector-parser: "6.1.6"
   qs: "^6.16.1"

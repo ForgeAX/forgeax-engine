@@ -9,6 +9,7 @@ use crate::mesh::geom::Vec3;
 use crate::mesh::rewrite::flag_sharpness_with_fallback;
 use crate::mesh::{EditMesh, NONE};
 use crate::ops::packet::{json_f64, BinReader, OpError, OpPacketResult, OpReportPacket};
+use crate::ops::soft::OpBudget;
 
 const UNITS_PER_CORNER: usize = 24;
 
@@ -646,6 +647,62 @@ fn limit_surface_to_json(surface: &LimitSurface) -> String {
     }
     s.push_str("]}");
     s
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SubdLimitOptions<'a> {
+    pub vertices: Option<&'a [i32]>,
+    pub boundary: LimitBoundary,
+    pub crease_sharpness: f64,
+}
+
+impl Default for SubdLimitOptions<'_> {
+    fn default() -> Self {
+        Self {
+            vertices: None,
+            boundary: LimitBoundary::EdgeAndCorner,
+            crease_sharpness: f64::INFINITY,
+        }
+    }
+}
+
+/// Evaluate and snap vertices to the Catmull-Clark limit surface on a copy so `mesh` stays
+/// unchanged for branching or on failure.
+pub fn snap_to_limit_copy(
+    mesh: &EditMesh,
+    opts: &SubdLimitOptions<'_>,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, LimitSurface), OpError> {
+    budget
+        .validate("subd_limit")
+        .and_then(|()| budget.check_cancel("subd_limit"))
+        .and_then(|()| budget.check_faces("subd_limit", mesh.face_count()))
+        .map_err(|e| OpError::new(e.code.to_modeling_code(), e.reason))?;
+    let limit_budget = if budget.work_budget.is_finite() {
+        Some(budget.work_budget)
+    } else {
+        None
+    };
+    let surface = subdivision_limit(
+        mesh,
+        opts.vertices,
+        opts.boundary,
+        limit_budget,
+        opts.crease_sharpness,
+    )?;
+    budget
+        .check_cancel("subd_limit")
+        .map_err(|e| OpError::new(e.code.to_modeling_code(), e.reason))?;
+    let mut out = mesh.clone();
+    for (i, &v) in surface.vertices.iter().enumerate() {
+        out.set_position(
+            v,
+            surface.position[i * 3],
+            surface.position[i * 3 + 1],
+            surface.position[i * 3 + 2],
+        );
+    }
+    Ok((out, surface))
 }
 
 /// Packet entrypoint for both `limit()` (`apply_to_mesh == false`) and

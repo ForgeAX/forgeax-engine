@@ -49,13 +49,13 @@ describe('viewer native replay proxy client', () => {
             eventIndex: 1,
             passIndex: 0,
             attachment: {
-              resourceId: 'tex:lumen',
+              resourceId: 'tex:dynamic-gi',
               kind: 'texture',
               format: 'rgba8unorm',
               width: 1,
               height: 1,
               bytes: Buffer.from([12, 34, 56, 255]).toString('base64'),
-              provenance: { generation: 1, resourceId: 'tex:lumen', subresource: null },
+              provenance: { generation: 1, resourceId: 'tex:dynamic-gi', subresource: null },
             },
           },
         });

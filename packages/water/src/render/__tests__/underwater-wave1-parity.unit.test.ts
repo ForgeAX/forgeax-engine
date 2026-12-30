@@ -449,12 +449,12 @@ describe('Underwater Wave 1 package-isolated parity unit invariants', () => {
     ]) {
       expect(wgsl).not.toContain('if (is_front && u_planar_reflection.capture.x != 0.0)');
       expect(wgsl).toContain('if (u_planar_reflection.capture.x != 0.0)');
-      expect(wgsl).toContain(') * _slw_pr_fade, is_front);');
+      expect(wgsl).toContain(') * prFade,\n    isFront,');
       expect(wgsl).not.toContain('kernel_trace_inline_ssr');
     }
 
     for (const defWgsl of [programs.deferredFullWgsl, programs.deferredCompactWgsl]) {
-      expect(defWgsl).toContain('let _slw_pr = select(vec4<f32>(0.0), planar_refl, is_front);');
+      expect(defWgsl).toContain('let pr = select(vec4<f32>(0.0), ctx.planarRefl, ctx.isFront);');
     }
   });
 
@@ -951,10 +951,51 @@ describe('Underwater Wave 1 package-isolated parity unit invariants', () => {
       programs.deferredFullTemporalWgsl,
       programs.deferredCompactTemporalWgsl,
     ]) {
-      expect(defWgsl).toContain('let _slw_pr = select(vec4<f32>(0.0), planar_refl, is_front);');
-      expect(defWgsl).toContain('let _slw_pr_rad = _slw_pr.rgb / max(_slw_pr.a, 1e-3);');
-      expect(defWgsl).toContain('* (clamp(_slw_surf.coverage, 0.0, 1.0) * _slw_pr_cov)');
+      expect(defWgsl).toContain('let pr = select(vec4<f32>(0.0), ctx.planarRefl, ctx.isFront);');
+      expect(defWgsl).toContain('let prRad = planarRefl.rgb / max(planarRefl.a, 1e-3);');
+      expect(defWgsl).toContain('* (clamp(coverage, 0.0, 1.0) * prCov)');
       expect(defWgsl).not.toContain('_slw_shore_opa');
     }
+  });
+
+  it('preserves underwater TIR scattering/absorption outside Snell window, emits deep-water TIR volume radiance, and clamps above-water forward SLW env lookup to horizon', async () => {
+    const { WATER_SURFACE_WGSL } = await import('../../shaders/embedded.js');
+    expect(WATER_SURFACE_WGSL).toContain('undersideScattering = baseScattering * backTir;');
+    expect(WATER_SURFACE_WGSL).toContain('undersideAbsorption = baseAbsorption * backTir;');
+
+    const oceanAsset = createWaterMaterialAsset({
+      kind: 'ocean',
+      textures: WATER_CONTENT_TEXTURE_BINDINGS,
+    });
+    const programs = compileSingleLayerWaterProgramSet({
+      asset: oceanAsset,
+      vertexMode: 'quadtree',
+    });
+
+    // Both Forward and Deferred SLW must evaluate deep-water TIR asymptotic radiance outside Snell window.
+    for (const wgsl of [
+      programs.forwardWgsl,
+      programs.deferredFullWgsl,
+      programs.deferredCompactWgsl,
+      programs.deferredFullTemporalWgsl,
+      programs.deferredCompactTemporalWgsl,
+    ]) {
+      expect(wgsl).toContain('if ((*sm).camUnder) {');
+      expect(wgsl).toContain('let tir = clamp((*sm).opa - (*sm).surf.foam, 0.0, 1.0);');
+      expect(wgsl).toContain('((tirSky * 0.25 + tirSun) * tirAlbedo)');
+    }
+
+    // Forward SLW must clamp above-water grazing wave back-slope env lookup to horizon sky (y >= 0.015)
+    // via the macro-driven ShadingModel reflection direction contract.
+    expect(programs.forwardWgsl).toContain(
+      'let _sm_env_r = shadingModelAdjustEnvReflectionDir(r_dir_rot, n);',
+    );
+    expect(programs.forwardWgsl).toContain(
+      'normalize(vec3<f32>(rDirRot.x, max(rDirRot.y, 0.015), rDirRot.z))',
+    );
+    expect(programs.forwardWgsl).toContain('n.y > 0.0 && rDirRot.y < 0.015');
+    expect(programs.forwardWgsl).toContain(
+      'var env_rad = textureSampleLevel(t_env_cube, s_env_cube, _sm_env_r, spec_mip).rgb * ibl_scale * _env_tint;',
+    );
   });
 });

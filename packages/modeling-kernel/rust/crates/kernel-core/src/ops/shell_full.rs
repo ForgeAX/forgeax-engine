@@ -92,6 +92,11 @@ pub struct ShellFullReport {
     pub rims: Vec<i32>,
     pub diagnostics: Vec<ShellDiagnostic>,
     pub bevel_report: Option<BevelFullReport>,
+    pub requested_thickness: f64,
+    pub applied_thickness: f64,
+    pub clamped: bool,
+    pub limited_by: Option<&'static str>,
+    pub max_thickness: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -2005,7 +2010,7 @@ pub fn shell_full(
             code: "model-invalid-argument",
             message: "thickness is finite and greater than 0".to_string(),
             detail_json: format!("{{\"thickness\":{}}}", fmt_f64(opts.thickness)),
-            hint: None,
+            hint: Some("pass a finite positive shell thickness (thickness > 0)".to_string()),
         });
     }
     for fl in &opts.folds {
@@ -2190,6 +2195,9 @@ pub fn shell_full(
 
     let mut diagnostics: Vec<ShellDiagnostic> = Vec::new();
     let mut applied = opts.thickness;
+    let mut clamped = false;
+    let mut limited_by: Option<&'static str> = None;
+    let mut max_thickness: Option<f64> = None;
     if limit.thickness < opts.thickness {
         let by_str = if limit.by_collapse { "collapse" } else { "clearance" };
         let elem_key = if limit.by_collapse { "faces" } else { "vertices" };
@@ -2219,6 +2227,9 @@ pub fn shell_full(
             });
         }
         applied = limit.thickness * CLAMP_MARGIN;
+        clamped = true;
+        limited_by = Some(by_str);
+        max_thickness = Some(limit.thickness);
         diagnostics.push(ShellDiagnostic {
             severity: "warn",
             message: format!(
@@ -2359,7 +2370,14 @@ pub fn shell_full(
         taper_map.as_ref(),
         relief.as_ref(),
     ) {
-        Ok(rep) => Ok(rep),
+        Ok(mut rep) => {
+            rep.requested_thickness = opts.thickness;
+            rep.applied_thickness = applied;
+            rep.clamped = clamped;
+            rep.limited_by = limited_by;
+            rep.max_thickness = max_thickness;
+            Ok(rep)
+        }
         Err(e) => {
             *mesh = backup_before_poke;
             Err(e)
@@ -3307,6 +3325,11 @@ fn build_shell(
         rims,
         diagnostics: std::mem::take(diagnostics),
         bevel_report,
+        requested_thickness: thickness,
+        applied_thickness: thickness,
+        clamped: false,
+        limited_by: None,
+        max_thickness: None,
     })
 }
 

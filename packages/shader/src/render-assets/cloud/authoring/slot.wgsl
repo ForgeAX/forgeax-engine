@@ -1,6 +1,6 @@
 // One linkable volume module for tracing, secondary rays, shadow maps and capture.
 // The view constructs these from the sample, in world metres. See
-// VolumetricCloudMaterialPixelCommon.ush, UpdateMaterialCloudParam.
+//UpdateMaterialCloudParam.
 struct VolumeContext {
     positionMeters: vec3f,
     cameraRelativeMeters: vec3f,
@@ -22,7 +22,7 @@ struct VolumeSample {
     materialAO: f32,
 }
 
-// VolumetricCloud.usf, SampleExtinctionCoefficients / SampleAlbedo / SampleEmissive.
+//SampleExtinctionCoefficients / SampleAlbedo / SampleEmissive.
 fn volumeSample(ctx: VolumeContext, density: vec4f) -> VolumeSample {
     let sample = evaluateVolume(ctx, volumeParameters, density);
     return VolumeSample(

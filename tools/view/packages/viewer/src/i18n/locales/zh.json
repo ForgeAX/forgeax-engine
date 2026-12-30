@@ -3,6 +3,7 @@
     "projectPhase": {
       "preparing": "准备中",
       "starting": "启动中",
+      "ready": "已就绪",
       "running": "运行中",
       "failed": "失败"
     },
@@ -46,6 +47,15 @@
     "resourceOpening": "正在打开资产…",
     "resourceFailed": "资产预览不可用",
     "appTitle": "ForgeAX View",
+    "environment": {
+      "button": "环境",
+      "title": "环境与云（实时覆盖）",
+      "transientNote": "仅当前会话生效，不会写入 .pack.ts。",
+      "copyDiff": "复制差异",
+      "copied": "已复制",
+      "reset": "重置",
+      "modified": "已相对源配置修改"
+    },
     "language": "语言",
     "theme": "主题",
     "themeLight": "白天",

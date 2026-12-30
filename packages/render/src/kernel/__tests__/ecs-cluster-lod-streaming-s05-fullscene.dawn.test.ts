@@ -18,7 +18,7 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
-import type { ClusterLodDualViewSpec } from '@forgeax/engine-shader/kernel-srp';
+import type { ClusterLodDualViewSpec } from '@forgeax/engine-shader/kernel-frame';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -26,6 +26,7 @@ import {
   createCurvedIrregularBridgeMesh,
   createTwoToneGabledHouseMesh,
 } from '../../../../import/src/cluster-lod/index';
+import { clusterLodStreamingPlugin } from '../../cluster-lod/plugin';
 import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { DirectionalLight, Materials, MeshFilter, MeshRenderer } from '../../index';
@@ -249,7 +250,7 @@ describe.skipIf(SKIP_DAWN)(
     it('proves deduplicated over-budget F > B, main + shadow view LRU eviction & revisit recovery, separated GPU vs CPU demand, zero hidden CPU fallback on GPU request disconnect, Tier-2 unmet-group non-completion, moving train identity invariance, and 3-bad-sample detection', async () => {
       const { kernel, native } = await createOwnedHeadlessKernelWithDevice();
       const host = KernelRenderHost.create(kernel, {
-        renderPlugins: [standard3dBrowserPlugin()],
+        renderPlugins: [standard3dBrowserPlugin(), clusterLodStreamingPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

@@ -65,6 +65,7 @@ export { installRhiDebugHostHooks, rhiDebugPlugin } from './plugin';
 export type { TapeBlobEntry, TapeContainerIndex } from './protocol/codec';
 export {
   decodeTape,
+  decodeTapeAsync,
   decodeTapeContainerIndex,
   digestBytes as tapeDigest,
   encodeTape,
@@ -161,6 +162,10 @@ export {
   type TapeDiffSource,
   type TapeDiffSummary,
 } from './tape-diff';
+export * from './temporal-upscaler-diagnostics';
+export * from './temporal-upscaler-motion-metrics';
+export * from './temporal-upscaler-run-manifest';
+export * from './temporal-upscaler-visualize';
 export { decodeTexelRaw, decodeToRgba8 } from './texel-decode';
 export {
   bytesPerTexel,
@@ -168,8 +173,3 @@ export {
   type FormatInfo,
   formatInfo,
 } from './texel-layout';
-
-export * from './tsr-diagnostics';
-export * from './tsr-motion-metrics';
-export * from './tsr-run-manifest';
-export * from './tsr-visualize';

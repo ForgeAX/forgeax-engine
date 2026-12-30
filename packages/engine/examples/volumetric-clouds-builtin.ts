@@ -1,5 +1,5 @@
 import type {} from '@forgeax/engine/app';
-import { EngineContent, SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS } from '@forgeax/engine/content';
+import { EngineContent, VOLUMETRIC_CLOUD_PARAMETERS } from '@forgeax/engine/content';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { Materials, VolumetricCloudLayer, VolumetricCloudRendering } from '@forgeax/engine/render';
 import { cloudMaterialInstanceKind, cloudMaterialKind } from '@forgeax/engine/render/authoring';
@@ -32,15 +32,17 @@ export const presetCloudLayer: Plugin.Object<Record<string, never>> = {
   },
 };
 
-// Alternative Pack output. Load the resulting instance GUID in place of stratocumulus.
+// Alternative Pack output. Any parameter or any of the four texture slots can be overridden.
 export const customCloudInstance = Materials.volume.cloudInstance({
   material: EngineContent.clouds.material,
-  parameters: SIMPLE_VOLUMETRIC_CLOUD_PARAMETERS,
+  parameters: VOLUMETRIC_CLOUD_PARAMETERS,
   overrides: {
-    coverage: 0.58,
-    extinctionPerMeter: 0.0055,
-    anvilBias: 0.3,
-    erosionStrength: 0.42,
-    windVelocity: [15, 0, 0],
+    layoutScaleMeters: 86_000,
+    coverageBias: -0.06,
+    extinctionPerMeter: 0.024,
+    erosionWeight: 0.54,
+    wind: [18, 0, -10],
+    layoutPattern: EngineContent.clouds.textures.layoutCirrus,
+    heightProfile: EngineContent.clouds.textures.profileCirrus,
   },
 });

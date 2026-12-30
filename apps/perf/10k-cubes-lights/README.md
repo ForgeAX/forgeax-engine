@@ -10,7 +10,7 @@ This is one parameterized `engine-performance` pressure consumer. Its no-argumen
 | Seed | `0x010c0b35` (`PERF_WORKLOAD_SEED`, version `1`) |
 | Camera | Transform at the exact volume center `[0,0,0]`, rotating continuously in place |
 | ECS work | Named `perf-10k-cubes-rotate` Update system writes every cube quaternion every measured frame |
-| Lights | Defaults `16 PointLight + 16 SpotLight`; total is fail-fast bounded to the HDRP `256` light contract |
+| Lights | Defaults `16 PointLight + 16 SpotLight`; total is fail-fast bounded to the clustered `256` light contract |
 
 Scale parameters are query-string values (`cubes`, `pointLights`, `spotLights`) and are included in the workload fingerprint. They change counts only; seed, volume, mesh, material, camera law, pipeline, viewport, and rotation laws remain fixed.
 

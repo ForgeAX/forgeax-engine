@@ -133,14 +133,17 @@ describe('view sync narrow reads and zero-work guards', () => {
     expect(selectKernelSkylight(world, comps).diagnostics.source).toBe('physical-atmosphere');
 
     queried.length = 0;
-    entities.set(1, { Skylight: { equirect: 7, intensity: 1, rotation: [0, 0.5, 0, 0.866] } });
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, sourceCubemapAngle: 60 } });
     const eq = selectKernelSkylight(world, comps);
     expect(eq.diagnostics.source).toBe('specified-equirect');
     expect(eq.diagnostics.assetHandle).toBe(7);
+    expect(eq.rotation?.[0]).toBe(0);
+    expect(eq.rotation?.[1]).toBeCloseTo(0.5, 6);
+    expect(eq.rotation?.[2]).toBe(0);
+    expect(eq.rotation?.[3]).toBeCloseTo(Math.sqrt(3) / 2, 6);
     expect(queried).toEqual(['Skylight']);
 
-    const rotation = [0, 0.5, 0, 0.866];
-    const sky = { equirect: 0, generatedEquirect: 11, intensity: 2, rotation };
+    const sky = { equirect: 0, generatedEquirect: 11, intensity: 2, sourceCubemapAngle: 60 };
     entities.set(1, { Skylight: sky });
     queried.length = 0;
     const generated = selectKernelSkylight(world, comps);
@@ -148,7 +151,10 @@ describe('view sync narrow reads and zero-work guards', () => {
       source: 'specified-equirect',
       assetHandle: 11,
     });
-    expect(generated.rotation).toEqual(rotation);
+    expect(generated.rotation?.[0]).toBe(0);
+    expect(generated.rotation?.[1]).toBeCloseTo(0.5, 6);
+    expect(generated.rotation?.[2]).toBe(0);
+    expect(generated.rotation?.[3]).toBeCloseTo(Math.sqrt(3) / 2, 6);
     expect(queried).toEqual(['Skylight']);
     sky.equirect = 7;
     expect(selectKernelSkylight(world, comps).diagnostics.assetHandle).toBe(7);
@@ -160,6 +166,35 @@ describe('view sync narrow reads and zero-work guards', () => {
 
     entities.set(3, { Skylight: { equirect: 0, intensity: 1 } });
     expect(selectKernelSkylight(world, comps).diagnostics.duplicateEntityCount).toBe(1);
+
+    // Skylight.cubemapResolution narrow read: 0 -> default 128, explicit clamped pow2 [64..512].
+    entities.delete(3);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, cubemapResolution: 0 } });
+    expect(selectKernelSkylight(world, comps).cubemapResolution).toBe(128);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, cubemapResolution: 256 } });
+    expect(selectKernelSkylight(world, comps).cubemapResolution).toBe(256);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, cubemapResolution: 32 } });
+    expect(selectKernelSkylight(world, comps).cubemapResolution).toBe(64);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, cubemapResolution: 1024 } });
+    expect(selectKernelSkylight(world, comps).cubemapResolution).toBe(512);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, cubemapResolution: 200 } });
+    expect(selectKernelSkylight(world, comps).cubemapResolution).toBe(256);
+    entities.set(2, { Atmosphere: {} });
+    entities.set(1, { Skylight: { equirect: 0, intensity: 1, cubemapResolution: 256 } });
+    expect(selectKernelSkylight(world, comps).capture?.cubemapResolution).toBe(256);
+
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, sourceCubemapAngle: 0 } });
+    expect(selectKernelSkylight(world, comps).rotation).toEqual([0, 0, 0, 1]);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, sourceCubemapAngle: 180 } });
+    const rot180 = selectKernelSkylight(world, comps).rotation;
+    expect(rot180?.[1]).toBeCloseTo(1, 6);
+    expect(rot180?.[3]).toBeCloseTo(0, 6);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, sourceCubemapAngle: -90 } });
+    const rotNeg90 = selectKernelSkylight(world, comps).rotation;
+    expect(rotNeg90?.[1]).toBeCloseTo(-Math.SQRT1_2, 6);
+    expect(rotNeg90?.[3]).toBeCloseTo(Math.SQRT1_2, 6);
+    entities.set(1, { Skylight: { equirect: 7, intensity: 1, sourceCubemapAngle: Number.NaN } });
+    expect(selectKernelSkylight(world, comps).rotation).toEqual([0, 0, 0, 1]);
   });
 
   it('tracks atmosphere signature edits, AO inherit/explicit/disabled, SSR guard, and same-count camera replacement without row.get', () => {
@@ -181,7 +216,7 @@ describe('view sync narrow reads and zero-work guards', () => {
       [
         3,
         {
-          Atmosphere: { backgroundOnly: false, planetRadius: 6_360_000, atmosphereHeight: 60_000 },
+          Atmosphere: { planetRadius: 6_360_000, atmosphereHeight: 60_000 },
         },
       ],
       [4, { AmbientOcclusion: { enabled: true, bias: 0.25, radius: -1, intensity: -1 } }],
@@ -221,7 +256,7 @@ describe('view sync narrow reads and zero-work guards', () => {
       Transform: TransformTok,
       GlobalTransform: GlobalTransformTok,
       antialiasTaa: 2,
-      antialiasTsr: 5,
+      antialiasTemporalUpscaler: 5,
       exposureAuto: 1,
       aoInherit: -1,
       getActiveCameraEntity: () => undefined,
@@ -243,7 +278,7 @@ describe('view sync narrow reads and zero-work guards', () => {
     expect(sync.getAtmosphereIblSignature()).not.toBe(sig1);
 
     const sig2 = sync.getAtmosphereIblSignature();
-    (entities.get(3)?.Atmosphere as Record<string, unknown>).backgroundOnly = true;
+    (entities.get(3)?.Atmosphere as Record<string, unknown>).atmosphereHeight = 80_000;
     sync.sync(world, host, undefined, { disableSsr: true, disableGtao: true });
     expect(sync.getAtmosphereIblSignature()).not.toBe(sig2);
     expect(setPreOpaqueAoConfig).toHaveBeenLastCalledWith(undefined);
@@ -269,7 +304,7 @@ describe('view sync narrow reads and zero-work guards', () => {
       [
         3,
         {
-          Skylight: { color: [0.5, 0.6, 0.7], intensity: 1.5, equirect: 9, rotation: [0, 0, 0, 1] },
+          Skylight: { color: [0.5, 0.6, 0.7], intensity: 1.5, equirect: 9, sourceCubemapAngle: 0 },
         },
       ],
     ]);
@@ -430,7 +465,7 @@ describe('view sync narrow reads and zero-work guards', () => {
       Transform: TransformTok,
       GlobalTransform: GlobalTransformTok,
       antialiasTaa: 2,
-      antialiasTsr: 5,
+      antialiasTemporalUpscaler: 5,
       exposureAuto: 1,
       aoInherit: -1,
       getActiveCameraEntity: () => undefined,
@@ -484,7 +519,7 @@ describe('view sync narrow reads and zero-work guards', () => {
           Transform: { pos: [0, 5, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] },
         },
       ],
-      [2, { Atmosphere: { backgroundOnly: false } }],
+      [2, { Atmosphere: { planetRadius: 6_360_000 } }],
     ]);
     const { world, read } = createStrictNarrowWorld(entities);
     const readSpy = vi.spyOn(read, 'getArrayLength');
@@ -516,7 +551,7 @@ describe('view sync narrow reads and zero-work guards', () => {
       Transform: TransformTok,
       GlobalTransform: GlobalTransformTok,
       antialiasTaa: 2,
-      antialiasTsr: 5,
+      antialiasTemporalUpscaler: 5,
       exposureAuto: 1,
       aoInherit: -1,
       getActiveCameraEntity: () => undefined,
@@ -842,5 +877,183 @@ describe('view sync narrow reads and zero-work guards', () => {
     });
     expect(queried).toEqual(['Skylight']);
     expect(readCalls).toEqual(['Skylight#10.Skylight']);
+  });
+
+  it('matches narrow and full Atmosphere reads and refreshes signatures on single-field edits', () => {
+    const initialAtmo: Record<string, unknown> = {
+      planetRadius: 6_400_000,
+      atmosphereHeight: 65_000,
+      rayleighScattering: [5.1e-6, 12.9e-6, 31.5e-6],
+      rayleighScaleHeight: 8_200,
+      mieScattering: 3.1e-6,
+      mieAbsorption: 0.35e-6,
+      mieScaleHeight: 1_100,
+      mieAnisotropy: 0.76,
+      absorption: [0.6e-6, 1.8e-6, 0.09e-6],
+      absorptionPeakHeight: 24_000,
+      absorptionHalfWidth: 14_000,
+      groundAlbedo: [0.22, 0.25, 0.28],
+      multipleScattering: 1.05,
+      transmittanceMinLightElevationDegrees: -15,
+      skyLuminanceFactor: [1, 1, 1],
+      heightFogContribution: 0.65,
+      skyViewSampleCountMin: 6,
+      skyViewSampleCountMax: 40,
+      rayMarchSampleCountMin: 3,
+      rayMarchSampleCountMax: 28,
+      rayMarchDistanceToMaxSamplesMeters: 120_000,
+      transmittanceSmallFormat: true,
+      aerialPerspectiveDepth: 8,
+      aerialPerspectiveStart: 60,
+      aerialPerspectiveDistanceScale: 1.15,
+    };
+    const makeHarness = (useNarrow: boolean) => {
+      const cloned: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(initialAtmo)) {
+        cloned[k] = Array.isArray(v) ? [...v] : v;
+      }
+      const entities = new Map<number, RowData>([
+        [1, { Camera: { postProcessing: true, antialias: 0, exposureMode: 0, target: 0 } }],
+        [
+          2,
+          {
+            DirectionalLight: {
+              direction: [0, -0.7, -0.7],
+              color: [1, 1, 1],
+              useTemperature: false,
+              intensity: 10,
+              castShadow: false,
+              shadowFilter: 0,
+            },
+          },
+        ],
+        [3, { Atmosphere: cloned }],
+      ]);
+      const { world, read } = createStrictNarrowWorld(entities);
+      const rowWorld = {
+        components: { resolve: () => undefined },
+        get: () => ({ ok: false }),
+        query(spec: { readonly read: readonly unknown[] }) {
+          const comp = spec.read[0] as { name: string };
+          const ids = [...entities.entries()]
+            .filter(([, data]) => data[comp.name] !== undefined)
+            .map(([id]) => id);
+          return {
+            ok: true,
+            value: {
+              forEach(fn: (row: { readonly entity: number; get(c: unknown): unknown }) => void) {
+                for (const id of ids) {
+                  fn({
+                    entity: id,
+                    get: (c: unknown) => entities.get(id)?.[(c as { name: string }).name],
+                  });
+                }
+              },
+            },
+          };
+        },
+      };
+      const calls: Record<string, unknown>[] = [];
+      const host: KernelAutowireHostAdapter<unknown> = {
+        supportsCompute: true,
+        enableAtmosphereSky: (opts) => {
+          calls.push({ ...(opts as Record<string, unknown>) });
+          return ok({
+            setParams: (next: Record<string, unknown>) => calls.push({ ...next }),
+          } as never);
+        },
+        enableGtao: () => ok({} as never),
+        enableSsr: () => ok({} as never),
+        enableTaa: () => ok({ setBlendFactor: vi.fn(), resetHistory: vi.fn() } as never),
+        enableVolumetricFog: () =>
+          ok({
+            featureName: 'vf',
+            setMedia: () => false,
+            configureExtent: () => false,
+            setLightFunctionAtlas: vi.fn(),
+          } as never),
+        setFeatureEnabled: vi.fn(() => true),
+      };
+      const sync = new KernelAutowireSync<unknown>({
+        AmbientOcclusion: AoTok,
+        Atmosphere: AtmoTok,
+        Camera: CameraTok,
+        DirectionalLight: DirTok,
+        PointLight: PointTok,
+        SpotLight: SpotTok,
+        Skylight: SkylightTok,
+        ScreenSpaceReflection: SsrTok,
+        VolumetricFog: VolFogTok,
+        Transform: TransformTok,
+        GlobalTransform: GlobalTransformTok,
+        antialiasTaa: 2,
+        antialiasTsr: 5,
+        exposureAuto: 1,
+        aoInherit: -1,
+        getActiveCameraEntity: () => undefined,
+        onLightShaftError: vi.fn(),
+        ...(useNarrow ? { getWorldRead: () => read } : {}),
+      });
+      return { world: useNarrow ? world : rowWorld, host, sync, calls, atmo: cloned };
+    };
+
+    const narrow = makeHarness(true);
+    const full = makeHarness(false);
+    narrow.sync.sync(narrow.world, narrow.host);
+    full.sync.sync(full.world, full.host);
+    expect(narrow.calls.at(-1)).toEqual(full.calls.at(-1));
+    expect(narrow.sync.getAtmosphereAerialInput()).toEqual(full.sync.getAtmosphereAerialInput());
+    expect(narrow.sync.getAtmosphereIblSignature()).toBe(full.sync.getAtmosphereIblSignature());
+
+    const baseSig = narrow.sync.getAtmosphereIblSignature();
+    // Single-field skyLuminanceFactor: white -> non-white -> restored white
+    narrow.atmo.skyLuminanceFactor = [0.74, 1.1, 1.62];
+    narrow.sync.sync(narrow.world, narrow.host);
+    const tintedSig = narrow.sync.getAtmosphereIblSignature();
+    expect(tintedSig).not.toBe(baseSig);
+    expect(narrow.calls.at(-1)?.skyLuminanceFactor).toEqual([0.74, 1.1, 1.62]);
+    expect(narrow.sync.getAtmosphereAerialInput()?.skyLuminanceFactor).toEqual([0.74, 1.1, 1.62]);
+
+    narrow.atmo.skyLuminanceFactor = [1, 1, 1];
+    narrow.sync.sync(narrow.world, narrow.host);
+    expect(narrow.sync.getAtmosphereIblSignature()).toBe(baseSig);
+    expect(narrow.calls.at(-1)?.skyLuminanceFactor).toEqual([1, 1, 1]);
+
+    // Single-field aerialPerspectiveStart: 0 / 60 / 85 / 100 / 500 m
+    const startSigs = new Set<string | undefined>();
+    for (const startM of [0, 60, 85, 100, 500]) {
+      narrow.atmo.aerialPerspectiveStart = startM;
+      narrow.sync.sync(narrow.world, narrow.host);
+      expect(narrow.calls.at(-1)?.aerialPerspectiveStartDepth).toBe(startM);
+      expect(narrow.sync.getAtmosphereAerialInput()?.aerialPerspectiveStartDepth).toBe(startM);
+      startSigs.add(narrow.sync.getAtmosphereIblSignature());
+    }
+    expect(startSigs.size).toBe(5);
+
+    // Single-field heightFogContribution
+    narrow.atmo.heightFogContribution = 0;
+    narrow.sync.sync(narrow.world, narrow.host);
+    expect(narrow.calls.at(-1)?.heightFogContribution).toBe(0);
+    expect(narrow.sync.getAtmosphereAerialInput()?.heightFogContribution).toBe(0);
+    const zeroFogContribSig = narrow.sync.getAtmosphereIblSignature();
+    expect(zeroFogContribSig).not.toBe(baseSig);
+
+    // Single-field skyViewSampleCountMin/Max, transmittanceSmallFormat, aerialPerspectiveDepth
+    narrow.atmo.skyViewSampleCountMin = 8;
+    narrow.sync.sync(narrow.world, narrow.host);
+    const svMinSig = narrow.sync.getAtmosphereIblSignature();
+    expect(svMinSig).not.toBe(zeroFogContribSig);
+    expect(narrow.calls.at(-1)?.skyViewSampleCountMin).toBe(8);
+
+    narrow.atmo.transmittanceSmallFormat = false;
+    narrow.sync.sync(narrow.world, narrow.host);
+    const transSig = narrow.sync.getAtmosphereIblSignature();
+    expect(transSig).not.toBe(svMinSig);
+    expect(narrow.calls.at(-1)?.transmittanceSmallFormat).toBe(false);
+
+    narrow.atmo.aerialPerspectiveDepth = 4;
+    narrow.sync.sync(narrow.world, narrow.host);
+    expect(narrow.sync.getAtmosphereIblSignature()).not.toBe(transSig);
+    expect(narrow.calls.at(-1)?.fastAerialDepth).toBe(4);
   });
 });

@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 struct GtaoApplyUniforms {
   inv_proj: mat4x4<f32>,
   // x: strength [0..1], y: depthSensitivity, z: useMultiBounce (0|1), w: hasGbufDiffuse (0|1)
@@ -9,10 +8,14 @@ struct GtaoApplyUniforms {
 @group(0) @binding(1) var scene_color: texture_2d<f32>;
 @group(0) @binding(2) var ao_tex: texture_2d<f32>;
 @group(0) @binding(3) var gtao_raw: texture_2d<f32>;
-@group(0) @binding(4) var scene_depth: __FX_TPL_1__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(4) var scene_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(4) var scene_depth: texture_depth_2d;
+#endif
 @group(0) @binding(5) var gbuf_diffuse: texture_2d<f32>;
 
-// UE 5.x GTAOCommon.ush / Jimenez (2016) MultiBounceAO cubic fit:
+//.x / Jimenez (2016) MultiBounceAO cubic fit:
 // exact boundary conservation ao=0 -> 0 and ao=1 -> 1, lifting crevices with colored albedo bounce.
 fn gtao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   let a = 2.0404 * albedo - vec3<f32>(0.3324);
@@ -41,7 +44,11 @@ fn apply_view_z(uv: vec2<f32>, depth: f32) -> f32 {
 fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(scene_color, 0));
   let a_dims = vec2<i32>(textureDimensions(ao_tex, 0));
-  let d_dims = __FX_TPL_2__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(scene_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(scene_depth, 0));
+#endif
   let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
   let color = textureLoad(scene_color, cp, 0);
   let strength = saturate(u_apply.params.x);

@@ -146,7 +146,10 @@ impl log::Log for StderrErrorLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
-            eprintln!("[forgeax-native:error] {}: {}", record.target(), record.args());
+            forgeax_render_kernel_wgpu::platform_log::log_error(
+                "ForgeaxNative",
+                &format!("[forgeax-native:error] {}: {}", record.target(), record.args()),
+            );
         }
     }
 

@@ -98,6 +98,7 @@ export function WorkspaceCommandErrorHost({
   const transportNoticeIds = useRef(new Set<number>());
   const packNoticeIds = useRef(new Set<number>());
   const playNoticeIds = useRef(new Set<number>());
+  const assetOpenNoticeIds = useRef(new Set<number>());
   const activePageTypeRef = useRef(activePageType);
   activePageTypeRef.current = activePageType;
   const noticeLocalizers = useRef(new Map<number, (translate: typeof t) => {
@@ -164,6 +165,17 @@ export function WorkspaceCommandErrorHost({
     }
     playNoticeIds.current.clear();
   }, [playPhase]);
+
+  const openRequestPhase = workspace?.openRequest?.phase;
+  const openRequestSequence = workspace?.openRequest?.sequence;
+  useEffect(() => {
+    if (openRequestPhase === 'failed' || openRequestPhase === 'opening' || openRequestPhase === undefined) return;
+    if (assetOpenNoticeIds.current.size === 0) return;
+    for (const id of [...assetOpenNoticeIds.current]) {
+      dismissErrorNotice(id);
+    }
+    assetOpenNoticeIds.current.clear();
+  }, [openRequestPhase, openRequestSequence]);
 
   useEffect(() => {
     if (activePageType !== VIEW_PAGE_TYPES.scene || playNoticeIds.current.size === 0) return;
@@ -259,16 +271,25 @@ export function WorkspaceCommandErrorHost({
         persistent: true,
         onDismiss: () => {
           openKeys.current.delete(key);
-          transportNoticeIds.current.delete(noticeId);
-          packNoticeIds.current.delete(noticeId);
-          playNoticeIds.current.delete(noticeId);
+          for (const bucket of [
+            transportNoticeIds.current,
+            packNoticeIds.current,
+            playNoticeIds.current,
+            assetOpenNoticeIds.current,
+          ]) {
+            bucket.delete(noticeId);
+          }
           noticeLocalizers.current.delete(noticeId);
         },
       });
       noticeLocalizers.current.set(noticeId, localize);
-      if (transportError) transportNoticeIds.current.add(noticeId);
-      if (packError) packNoticeIds.current.add(noticeId);
-      if (playError) playNoticeIds.current.add(noticeId);
+      const trackNotice = (active: boolean, bucket: Set<number>) => {
+        if (active) bucket.add(noticeId);
+      };
+      trackNotice(transportError, transportNoticeIds.current);
+      trackNotice(packError, packNoticeIds.current);
+      trackNotice(playError, playNoticeIds.current);
+      trackNotice(operation === 'asset.open', assetOpenNoticeIds.current);
     });
   }, []);
 

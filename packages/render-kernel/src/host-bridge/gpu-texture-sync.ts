@@ -1,4 +1,5 @@
 import {
+  composeWgslModules,
   PROCEDURAL_V1_WGSL,
   TEXTURE_GENERATOR_VERTEX_ENTRY,
   TEXTURE_GENERATOR_VOLUME_GROUP,
@@ -11,7 +12,7 @@ import {
 import type {
   KernelResourceKey,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type {
   AssetHandle,
   AssetReferenceOwner,
@@ -553,12 +554,10 @@ function buildVolumeRasterFallbackWgsl(computeWgsl: string, rgba8: boolean): str
   const trimmed = (computeIdx >= 0 ? computeWgsl.slice(0, computeIdx) : computeWgsl)
     .replace(/@group\(0\)\s*@binding\(0\)\s*var<storage[^>]*>[^;]*;/g, '')
     .replace(/@group\(0\)\s*@binding\(1\)\s*var<uniform>\s*generatorExtent[^;]*;/g, '');
-  const template = rgba8
+  const sliceFragment = rgba8
     ? RENDER_WGSL_ASSETS['ecs/gpu-texture/fs-volume-slice-fragment']
     : RENDER_WGSL_ASSETS['ecs/gpu-texture/fs-volume-slice-volume-slice-params'];
-  return template
-    .replaceAll('__FX_RTPL_0__', String(trimmed))
-    .replaceAll('__FX_RTPL_1__', String(FULLSCREEN_VERTEX_WGSL));
+  return composeWgslModules([trimmed, FULLSCREEN_VERTEX_WGSL, sliceFragment]);
 }
 
 function parseWorkgroupSize(wgsl: string, entryName: string): readonly [number, number, number] {

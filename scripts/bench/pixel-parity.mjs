@@ -3,7 +3,7 @@
 //
 // Orchestrates the full capture pipeline:
 //   1. spawn × 1 vite preview for the selected target (port 4174 for
-//      @forgeax/parity-forgeax; 4175 for @forgeax/parity-urp-vs-hdrp).
+//      @forgeax/parity-forgeax; 4175 for @forgeax/parity-forward-vs-deferred).
 //   2. wait-on tcp 30s for the preview port.
 //   3. chromium.launch({ args: ['--enable-unsafe-webgpu', ...] }).
 //   4. browser.newContext + one page; two captures via window.__captureLeft
@@ -74,8 +74,8 @@ const BENCH_TARGETS = {
     reportFile: 'pixel-parity.json',
   },
   'parity-standard-lanes': {
-    filter: '@forgeax/parity-urp-vs-hdrp',
-    root: 'apps/parity/urp-vs-hdrp',
+    filter: '@forgeax/parity-forward-vs-deferred',
+    root: 'apps/parity/forward-vs-deferred',
     port: 4175,
     reportFile: 'pixel-parity-standard-lanes.json',
   },

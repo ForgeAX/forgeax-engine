@@ -5,6 +5,7 @@ import type {
   MriCategory,
   MriFileEntry,
   MriPackageEntry,
+  MriPluginBuildStatus,
   MriPluginCatalogEntry,
   MriPullChain,
   MriWasmFileReport,
@@ -34,8 +35,14 @@ import {
   CATEGORY_ORDER,
   formatBytes,
   formatCachedTime,
+  formatCategoryLabel,
+  formatGroupLabel,
+  formatKindLabel,
   formatNumber,
   formatPct,
+  formatRealmLabel,
+  formatTierLabel,
+  localizeDuplicateWarning,
   type MriNormalizedError,
   normalizeMriError,
   sortByField,
@@ -94,6 +101,14 @@ const DEFAULT_FILTER: TopologyFilter = {
   query: '',
 };
 
+const STATUS_LABEL_KEY: Record<MriPluginBuildStatus, MriTextKey> = {
+  kernel: 'statusKernel',
+  'bundled-eager': 'statusBundledEager',
+  'bundled-lazy': 'statusBundledLazy',
+  pruned: 'statusPruned',
+  unsupported: 'statusUnsupported',
+};
+
 function makeTranslator() {
   const catalog = getViewLocale() === 'zh' ? locales.zh : locales.en;
   return (key: MriTextKey, vars?: Record<string, string | number>): string => {
@@ -126,7 +141,7 @@ function PullChainView({
       </div>
       {hops.map((hop, idx) => (
         <div key={`${idx}:${hop}`} className="fx-mri-chain-step">
-          <span className="fx-mri-chain-arrow">{idx === 0 ? 'ENTRY' : '->'}</span>
+          <span className="fx-mri-chain-arrow">{idx === 0 ? t('pullChainEntry') : '->'}</span>
           <span>{hop}</span>
         </div>
       ))}
@@ -151,6 +166,7 @@ function PluginInspectorBody({
   readonly onSelectPlugin: (id: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
+  const locale = getViewLocale();
   const dependents = index?.dependents.get(plugin.id) ?? [];
   const fallbackPeers =
     plugin.fallbackGroup && index
@@ -160,7 +176,7 @@ function PluginInspectorBody({
     <>
       <div className="fx-mri-inspector-title">
         <span className="fx-mri-mono" style={{ wordBreak: 'break-all' }}>{plugin.id}</span>
-        <span className={`fx-mri-badge fx-mri-badge--${plugin.status}`}>{plugin.status}</span>
+        <span className={`fx-mri-badge fx-mri-badge--${plugin.status}`}>{t(STATUS_LABEL_KEY[plugin.status])}</span>
       </div>
       {plugin.summary && <p className="fx-mri-muted" style={{ margin: 0 }}>{plugin.summary}</p>}
       <dl className="fx-mri-kv">
@@ -168,8 +184,8 @@ function PluginInspectorBody({
         <dd className="fx-mri-mono">{plugin.packageName}</dd>
         <dt>{t('sourcePath')}</dt>
         <dd className="fx-mri-mono">{plugin.sourcePath}</dd>
-        <dt>tier / realm</dt>
-        <dd className="fx-mri-mono">{plugin.tier ?? 'domain'} / {plugin.realm}</dd>
+        <dt>{t('tierRealmLabel')}</dt>
+        <dd className="fx-mri-mono">{formatTierLabel(plugin.tier ?? 'domain', locale)} / {formatRealmLabel(plugin.realm, locale)}</dd>
         <dt>{t('colRaw')}</dt>
         <dd className="fx-mri-mono">{formatBytes(plugin.rawBytes)}</dd>
       </dl>
@@ -241,17 +257,91 @@ function PluginInspectorBody({
   );
 }
 
+function FileInspectorBody({
+  file,
+  wasmReport,
+  locale,
+  onJumpToWasm,
+  t,
+}: {
+  readonly file: MriFileEntry;
+  readonly wasmReport: MriWasmFileReport | undefined;
+  readonly locale: string;
+  readonly onJumpToWasm: (path: string) => void;
+  readonly t: ReturnType<typeof makeTranslator>;
+}) {
+  const isBundleBin = file.category === 'asset' && file.path.endsWith('.bin');
+  const topModules = (file.topModules ?? []).slice().sort((a, b) => b.rawBytes - a.rawBytes).slice(0, 5);
+  return (
+    <aside className="fx-mri-inspector" data-mri-inspector="file">
+      <div className="fx-mri-inspector-title">
+        <span className="fx-mri-mono" style={{ wordBreak: 'break-all' }}>{file.path}</span>
+        <span className="fx-mri-badge">{formatCategoryLabel(file.category, locale)}</span>
+      </div>
+      <p className="fx-mri-muted fx-mri-mono" style={{ margin: 0 }}>
+        {formatBytes(file.rawBytes)} raw · {formatBytes(file.gzipBytes)} gzip
+        {file.isEntry ? ` · ${t('entryBadge')}` : ''}
+      </p>
+      {wasmReport ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <p className="fx-mri-muted" style={{ margin: 0 }}>
+            {t('wasmInspectorSummary', {
+              sections: wasmReport.sections.length,
+              debug:
+                wasmReport.debugNameBytes === 0
+                  ? t('wasmStripped')
+                  : t('wasmDebugBytes', { bytes: formatBytes(wasmReport.debugNameBytes) }),
+            })}
+          </p>
+          <div>
+            <Button
+              size="compact"
+              variant="primary"
+              data-mri-jump-wasm="true"
+              onClick={() => onJumpToWasm(file.path)}
+            >
+              {t('wasmJumpButton')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div>
+          <p className="fx-mri-section-label">{isBundleBin ? t('topAssetsTitle') : t('topModulesTitle')}</p>
+          {topModules.length === 0 ? (
+            <p className="fx-mri-muted" style={{ margin: 0 }}>{t('topModulesEmpty')}</p>
+          ) : (
+            <div className="fx-mri-table-wrap" data-mri-top-modules="true">
+              <table className="fx-mri-table">
+                <tbody>
+                  {topModules.map((mod) => (
+                    <tr key={mod.id}>
+                      <td className="fx-mri-mono" style={{ fontSize: '11px', wordBreak: 'break-all' }}>{mod.id}</td>
+                      <td className="is-num fx-mri-mono">{formatBytes(mod.rawBytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  );
+}
+
 function SharedInspector({
   report,
   index,
   selection,
   onSelectPlugin,
+  onJumpToWasm,
   t,
 }: {
   readonly report: ModularityMriReport;
   readonly index: TopologyIndex | null;
   readonly selection: Selection;
   readonly onSelectPlugin: (id: string) => void;
+  readonly onJumpToWasm: (path: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
   if (!selection) {
@@ -276,6 +366,7 @@ function SharedInspector({
       </aside>
     );
   }
+  const locale = getViewLocale();
   if (selection.kind === 'capability') {
     const cap: MriCapabilityEntry | undefined = report.capabilities.find((c) => c.id === selection.id);
     if (!cap) return null;
@@ -284,11 +375,11 @@ function SharedInspector({
         <div className="fx-mri-inspector-title">
           <span className="fx-mri-mono">{cap.id}</span>
           <span className={`fx-mri-badge ${cap.status === 'bundled' ? 'fx-mri-badge--bundled-eager' : 'fx-mri-badge--pruned'}`}>
-            {cap.status === 'pruned' ? t('statusPrunedZero') : cap.status}
+            {cap.status === 'pruned' ? t('statusPrunedZero') : t('attrBundled')}
           </span>
         </div>
         <p className="fx-mri-muted" style={{ margin: 0 }}>
-          {cap.displayName} · {cap.group} · {formatBytes(cap.rawBytes)} · {formatNumber(cap.fileCount)} files
+          {cap.displayName} · {formatGroupLabel(cap.group, locale)} · {formatBytes(cap.rawBytes)} · {t('filesUnit', { count: formatNumber(cap.fileCount) })}
         </p>
         <PullChainView pullChain={cap.pullChain} t={t} />
       </aside>
@@ -306,7 +397,7 @@ function SharedInspector({
           </span>
         </div>
         <p className="fx-mri-muted fx-mri-mono" style={{ margin: 0 }}>
-          {pkg.kind} · {formatNumber(pkg.moduleCount)} mods · {formatBytes(pkg.rawBytes)} raw / {formatBytes(pkg.gzipBytesEst)} gzip {t('estSuffix')}
+          {formatKindLabel(pkg.kind, locale)} · {t('modsUnit', { count: formatNumber(pkg.moduleCount) })} · {formatBytes(pkg.rawBytes)} raw ({t('rawPreMinifySuffix')}) / {formatBytes(pkg.gzipBytesEst)} gzip {t('estSuffix')}
         </p>
         {pkg.chunks.length > 0 && (
           <div>
@@ -324,52 +415,49 @@ function SharedInspector({
   }
   const file: MriFileEntry | undefined = report.files.find((f) => f.path === selection.path);
   if (!file) return null;
-  const topModules = (file.topModules ?? []).slice().sort((a, b) => b.rawBytes - a.rawBytes).slice(0, 5);
+  const wasmReport =
+    file.category === 'wasm' ? report.wasm.find((w) => w.path === file.path) : undefined;
   return (
-    <aside className="fx-mri-inspector" data-mri-inspector="file">
-      <div className="fx-mri-inspector-title">
-        <span className="fx-mri-mono" style={{ wordBreak: 'break-all' }}>{file.path}</span>
-        <span className="fx-mri-badge">{file.category}</span>
-      </div>
-      <p className="fx-mri-muted fx-mri-mono" style={{ margin: 0 }}>
-        {formatBytes(file.rawBytes)} raw · {formatBytes(file.gzipBytes)} gzip
-        {file.isEntry ? ` · ${t('entryBadge')}` : ''}
-      </p>
-      <div>
-        <p className="fx-mri-section-label">{t('topModulesTitle')}</p>
-        {topModules.length === 0 ? (
-          <p className="fx-mri-muted" style={{ margin: 0 }}>{t('topModulesEmpty')}</p>
-        ) : (
-          <div className="fx-mri-table-wrap" data-mri-top-modules="true">
-            <table className="fx-mri-table">
-              <tbody>
-                {topModules.map((mod) => (
-                  <tr key={mod.id}>
-                    <td className="fx-mri-mono" style={{ fontSize: '11px', wordBreak: 'break-all' }}>{mod.id}</td>
-                    <td className="is-num fx-mri-mono">{formatBytes(mod.rawBytes)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </aside>
+    <FileInspectorBody
+      file={file}
+      wasmReport={wasmReport}
+      locale={locale}
+      onJumpToWasm={onJumpToWasm}
+      t={t}
+    />
   );
 }
 
 function WasmBreakdownCard({
   wasmFiles,
+  focusedWasmPath,
   t,
 }: {
   readonly wasmFiles: readonly MriWasmFileReport[];
+  readonly focusedWasmPath: string | null;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
+  const totalDebugBytes = wasmFiles.reduce((sum, file) => sum + file.debugNameBytes, 0);
+  useEffect(() => {
+    if (!focusedWasmPath) return;
+    const node = [...document.querySelectorAll<HTMLElement>('[data-mri-wasm-path]')].find(
+      (el) => el.dataset.mriWasmPath === focusedWasmPath,
+    );
+    node?.scrollIntoView({ block: 'center' });
+  }, [focusedWasmPath]);
+
   return (
-    <section className="fx-mri-card" data-mri-wasm="true">
+    <section className="fx-mri-card" data-mri-wasm="true" data-mri-wasm-debug-total={totalDebugBytes}>
       <div className="fx-mri-card-head">
         <h3 className="fx-mri-card-title">{t('wasmTitle')}</h3>
-        <span className="fx-mri-mono fx-mri-muted">{wasmFiles.length}</span>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          {totalDebugBytes > 0 && (
+            <span className="fx-mri-badge fx-mri-badge--warn">
+              {t('wasmDebugTotal', { bytes: formatBytes(totalDebugBytes) })}
+            </span>
+          )}
+          <span className="fx-mri-mono fx-mri-muted">{wasmFiles.length}</span>
+        </div>
       </div>
       {wasmFiles.length === 0 ? (
         <p className="fx-mri-muted" style={{ margin: 0 }}>{t('wasmEmpty')}</p>
@@ -377,8 +465,13 @@ function WasmBreakdownCard({
         wasmFiles.map((file) => {
           const sections = file.sections.slice().sort((a, b) => b.rawBytes - a.rawBytes);
           const total = Math.max(1, file.rawBytes);
+          const isFocused = focusedWasmPath === file.path;
           return (
-            <div key={file.path} className="fx-mri-wasm-block">
+            <div
+              key={file.path}
+              data-mri-wasm-path={file.path}
+              className={isFocused ? 'fx-mri-wasm-block is-focused' : 'fx-mri-wasm-block'}
+            >
               <div className="fx-mri-card-head" style={{ marginBottom: 6 }}>
                 <span className="fx-mri-mono" style={{ fontSize: '12px', fontWeight: 600 }}>{file.path}</span>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -442,14 +535,148 @@ function WasmBreakdownCard({
   );
 }
 
+function RuntimeProbeCard({
+  runtime,
+  totalRawBytes,
+  t,
+}: {
+  readonly runtime: ModularityMriReport['runtime'];
+  readonly totalRawBytes: number;
+  readonly t: ReturnType<typeof makeTranslator>;
+}) {
+  if (!runtime) {
+    return (
+      <section className="fx-mri-card" data-mri-runtime="absent">
+        <div className="fx-mri-card-head">
+          <h3 className="fx-mri-card-title">{t('runtimeTitle')}</h3>
+          <Status tone="info" pill>{t('staticOnly')}</Status>
+        </div>
+        <p className="fx-mri-muted" style={{ margin: 0 }}>{t('runtimeNotRun')}</p>
+      </section>
+    );
+  }
+  const hasErrors = runtime.consoleErrors.length > 0 || runtime.pageErrors.length > 0;
+  const overEmitted = runtime.bootWireRawBytes > totalRawBytes && totalRawBytes > 0;
+  return (
+    <section className="fx-mri-card" data-mri-runtime="present">
+      <div className="fx-mri-card-head">
+        <h3 className="fx-mri-card-title">{t('runtimeTitle')}</h3>
+        <Status tone="success" pill>{t('runtimeCaptured')}</Status>
+      </div>
+      <div className="fx-mri-runtime-grid">
+        <div className="fx-mri-kpi">
+          <div className="fx-mri-kpi-label">{t('runtimeWireRaw')}</div>
+          <div className="fx-mri-kpi-value">{formatBytes(runtime.bootWireRawBytes)}</div>
+        </div>
+        <div className="fx-mri-kpi">
+          <div className="fx-mri-kpi-label">{t('runtimeWireGzip')}</div>
+          <div className="fx-mri-kpi-value">{formatBytes(runtime.bootWireGzipBytes)}</div>
+        </div>
+        <div className="fx-mri-kpi">
+          <div className="fx-mri-kpi-label">{t('runtimeRequests')}</div>
+          <div className="fx-mri-kpi-value">{formatNumber(runtime.requestCount)}</div>
+        </div>
+        <div className="fx-mri-kpi">
+          <div className="fx-mri-kpi-label">{t('runtimeConsoleErrors')}</div>
+          <div className="fx-mri-kpi-value">{runtime.consoleErrors.length}</div>
+        </div>
+        <div className="fx-mri-kpi">
+          <div className="fx-mri-kpi-label">{t('runtimePageErrors')}</div>
+          <div className="fx-mri-kpi-value">{runtime.pageErrors.length}</div>
+        </div>
+        {overEmitted && (
+          <div style={{ gridColumn: '1 / -1' }} data-mri-runtime-over="true">
+            <InlineFeedback
+              tone="warning"
+              title={t('runtimeWireOverTitle', {
+                ratio: (runtime.bootWireRawBytes / totalRawBytes).toFixed(2),
+              })}
+            >
+              {t('runtimeWireOverNote', {
+                wire: formatBytes(runtime.bootWireRawBytes),
+                total: formatBytes(totalRawBytes),
+              })}
+            </InlineFeedback>
+          </div>
+        )}
+        {runtime.repeatedUrls && runtime.repeatedUrls.length > 0 && (
+          <div style={{ gridColumn: '1 / -1' }} data-mri-runtime-repeated="true">
+            <p className="fx-mri-section-label">
+              {t('runtimeRepeatedTitle', { count: runtime.repeatedUrls.length })}
+            </p>
+            <p className="fx-mri-muted" style={{ margin: '0 0 6px' }}>
+              {t('runtimeRepeatedNote')}
+            </p>
+            <div className="fx-mri-table-wrap">
+              <table className="fx-mri-table">
+                <thead>
+                  <tr>
+                    <th>{t('runtimeRepeatedUrl')}</th>
+                    <th className="is-num">{t('runtimeRepeatedCount')}</th>
+                    <th className="is-num">{t('runtimeRepeatedUnit')}</th>
+                    <th className="is-num">{t('runtimeRepeatedTotal')}</th>
+                    <th className="is-num">{t('runtimeRepeatedWasted')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runtime.repeatedUrls.map((row) => (
+                    <tr key={row.url}>
+                      <td className="fx-mri-mono" style={{ wordBreak: 'break-all' }}>{row.url}</td>
+                      <td className="is-num fx-mri-mono">{formatNumber(row.count)}x</td>
+                      <td className="is-num fx-mri-mono">{formatBytes(row.unitBytes)}</td>
+                      <td className="is-num fx-mri-mono">{formatBytes(row.totalRawBytes)}</td>
+                      <td className="is-num fx-mri-mono">{formatBytes(row.repeatedRawBytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        {runtime.renderPasses && runtime.renderPasses.length > 0 && (
+          <div style={{ gridColumn: '1 / -1' }}>
+            <p className="fx-mri-section-label">{t('runtimePasses')}</p>
+            <div className="fx-mri-chips">
+              {runtime.renderPasses.map((pass) => (
+                <span key={pass} className="fx-mri-chip">{pass}</span>
+              ))}
+            </div>
+          </div>
+        )}
+        {runtime.pluginTree !== undefined && (
+          <details style={{ gridColumn: '1 / -1' }} data-mri-plugin-tree="true">
+            <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 12 }}>
+              {t('runtimePluginTree')}
+            </summary>
+            <pre className="fx-mri-pre">{JSON.stringify(runtime.pluginTree, null, 2)}</pre>
+          </details>
+        )}
+        {hasErrors && (
+          <div style={{ gridColumn: '1 / -1' }}>
+            <InlineFeedback tone="error" title={t('runtimeConsoleErrors')}>
+              <ul className="fx-mri-list">
+                {[...runtime.consoleErrors, ...runtime.pageErrors].map((msg, i) => (
+                  <li key={`${i}:${msg}`}>{msg}</li>
+                ))}
+              </ul>
+            </InlineFeedback>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function OverviewView({
   report,
   selection,
+  focusedWasmPath,
   onSelect,
   t,
 }: {
   readonly report: ModularityMriReport;
   readonly selection: Selection;
+  readonly focusedWasmPath: string | null;
   readonly onSelect: (next: Selection) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
@@ -472,14 +699,23 @@ function OverviewView({
             .filter((pkg) => pkg.used && pkg.rawBytes > 0)
             .map((pkg) => ({
               id: pkg.name,
-              label: pkg.name.replace('@forgeax/', ''),
+              label: pkg.name.replace(/^@forgeax\/(?:engine-)?/, ''),
               group: pkg.kind,
               value: byteMode === 'raw' ? pkg.rawBytes : pkg.gzipBytesEst,
             }));
     return buildTreemapRects(items, 920, 260, 64);
   }, [report, treemapMode, byteMode]);
 
+  const locale = getViewLocale();
   const cov = report.architecture?.coverage;
+  const warningLabel =
+    s.duplicateModuleWarnings.length === 1
+      ? t('warningOne')
+      : t('warningMany', { count: s.duplicateModuleWarnings.length });
+  const peerLabel =
+    fallbackPeers.length === 1
+      ? t('peerOne')
+      : t('peerMany', { count: fallbackPeers.length });
 
   return (
     <div className="fx-mri-main" data-mri-view="overview">
@@ -504,12 +740,14 @@ function OverviewView({
         <div className="fx-mri-kpi">
           <div className="fx-mri-kpi-label">{t('kpiPlugins')}</div>
           <div className="fx-mri-kpi-value">{cov ? formatNumber(cov.totalPlugins) : '—'}</div>
-          <div className="fx-mri-kpi-note">
+          <div className="fx-mri-kpi-note" data-mri-kpi="plugins-note">
             {cov
               ? t('kpiPluginsNote', {
+                  kernel: cov.kernelCount,
                   eager: cov.bundledEagerCount,
                   lazy: cov.bundledLazyCount,
                   pruned: cov.prunedCount,
+                  unsupported: cov.unsupportedCount,
                 })
               : t('kpiPluginsUnavailable')}
           </div>
@@ -520,7 +758,7 @@ function OverviewView({
             {s.duplicateModuleWarnings.length} / {fallbackPeers.length}
           </div>
           <div className="fx-mri-kpi-note">
-            {t('kpiWarningsNote', { dups: s.duplicateModuleWarnings.length, peers: fallbackPeers.length })}
+            {t('kpiWarningsNote', { warnings: warningLabel, peers: peerLabel })}
           </div>
         </div>
       </div>
@@ -533,7 +771,7 @@ function OverviewView({
           >
             <ul className="fx-mri-list">
               {s.duplicateModuleWarnings.map((warning) => (
-                <li key={warning}>{warning}</li>
+                <li key={warning}>{localizeDuplicateWarning(warning, t)}</li>
               ))}
             </ul>
           </InlineFeedback>
@@ -550,8 +788,11 @@ function OverviewView({
             <ul className="fx-mri-list">
               {fallbackPeers.map((peer) => (
                 <li key={`${peer.fallbackGroup}:${peer.stem}`}>
-                  {peer.fallbackGroup} / {peer.stem} ({peer.reason}):{' '}
-                  {peer.peers.map((p) => `${p.path} ${formatBytes(p.rawBytes)}`).join(', ')}
+                  {t('fallbackPeerRow', {
+                    group: peer.fallbackGroup,
+                    stem: peer.stem,
+                    peers: peer.peers.map((p) => `${p.path} ${formatBytes(p.rawBytes)}`).join(', '),
+                  })}
                 </li>
               ))}
             </ul>
@@ -604,7 +845,7 @@ function OverviewView({
             return (
               <span key={cat} className="fx-mri-legend-item">
                 <span className="fx-mri-swatch" style={{ background: CAT_COLOR[cat] }} />
-                <span>{cat}:</span>
+                <span>{formatCategoryLabel(cat, locale)}:</span>
                 <span className="fx-mri-mono">{formatBytes(val)}</span>
               </span>
             );
@@ -710,63 +951,8 @@ function OverviewView({
         )}
       </section>
 
-      <WasmBreakdownCard wasmFiles={report.wasm} t={t} />
-
-      <section className="fx-mri-card" data-mri-runtime={report.runtime ? 'present' : 'absent'}>
-        <div className="fx-mri-card-head">
-          <h3 className="fx-mri-card-title">{t('runtimeTitle')}</h3>
-          <Status tone={report.runtime ? 'success' : 'info'} pill>
-            {report.runtime ? t('runtimeCaptured') : t('staticOnly')}
-          </Status>
-        </div>
-        {!report.runtime ? (
-          <p className="fx-mri-muted" style={{ margin: 0 }}>{t('runtimeNotRun')}</p>
-        ) : (
-          <div className="fx-mri-runtime-grid">
-            <div className="fx-mri-kpi">
-              <div className="fx-mri-kpi-label">{t('runtimeWireRaw')}</div>
-              <div className="fx-mri-kpi-value">{formatBytes(report.runtime.bootWireRawBytes)}</div>
-            </div>
-            <div className="fx-mri-kpi">
-              <div className="fx-mri-kpi-label">{t('runtimeWireGzip')}</div>
-              <div className="fx-mri-kpi-value">{formatBytes(report.runtime.bootWireGzipBytes)}</div>
-            </div>
-            <div className="fx-mri-kpi">
-              <div className="fx-mri-kpi-label">{t('runtimeRequests')}</div>
-              <div className="fx-mri-kpi-value">{formatNumber(report.runtime.requestCount)}</div>
-            </div>
-            <div className="fx-mri-kpi">
-              <div className="fx-mri-kpi-label">{t('runtimeConsoleErrors')}</div>
-              <div className="fx-mri-kpi-value">{report.runtime.consoleErrors.length}</div>
-            </div>
-            <div className="fx-mri-kpi">
-              <div className="fx-mri-kpi-label">{t('runtimePageErrors')}</div>
-              <div className="fx-mri-kpi-value">{report.runtime.pageErrors.length}</div>
-            </div>
-            {report.runtime.renderPasses && report.runtime.renderPasses.length > 0 && (
-              <div style={{ gridColumn: '1 / -1' }}>
-                <p className="fx-mri-section-label">{t('runtimePasses')}</p>
-                <div className="fx-mri-chips">
-                  {report.runtime.renderPasses.map((pass) => (
-                    <span key={pass} className="fx-mri-chip">{pass}</span>
-                  ))}
-                </div>
-              </div>
-            )}
-            {(report.runtime.consoleErrors.length > 0 || report.runtime.pageErrors.length > 0) && (
-              <div style={{ gridColumn: '1 / -1' }}>
-                <InlineFeedback tone="error" title={t('runtimeConsoleErrors')}>
-                  <ul className="fx-mri-list">
-                    {[...report.runtime.consoleErrors, ...report.runtime.pageErrors].map((msg, i) => (
-                      <li key={`${i}:${msg}`}>{msg}</li>
-                    ))}
-                  </ul>
-                </InlineFeedback>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      <WasmBreakdownCard wasmFiles={report.wasm} focusedWasmPath={focusedWasmPath} t={t} />
+      <RuntimeProbeCard runtime={report.runtime} totalRawBytes={s.totalRawBytes} t={t} />
     </div>
   );
 }
@@ -788,6 +974,7 @@ function AttributionFilterControls({
   readonly onGroupChange: (next: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
+  const locale = getViewLocale();
   if (subTab === 'capabilities') {
     return (
       <>
@@ -798,7 +985,7 @@ function AttributionFilterControls({
         </Select>
         <Select aria-label={t('colGroup')} value={groupFilter} onChange={(e) => onGroupChange(e.target.value)}>
           <option value="all">{t('attrAllGroups')}</option>
-          {capGroups.map((g) => <option key={g} value={g}>{g}</option>)}
+          {capGroups.map((g) => <option key={g} value={g}>{formatGroupLabel(g, locale)}</option>)}
         </Select>
       </>
     );
@@ -813,10 +1000,10 @@ function AttributionFilterControls({
         </Select>
         <Select aria-label={t('colKind')} value={groupFilter} onChange={(e) => onGroupChange(e.target.value)}>
           <option value="all">{t('attrAllKinds')}</option>
-          <option value="engine">engine</option>
-          <option value="npm">npm</option>
-          <option value="project">project</option>
-          <option value="virtual">virtual</option>
+          <option value="engine">{formatKindLabel('engine', locale)}</option>
+          <option value="npm">{formatKindLabel('npm', locale)}</option>
+          <option value="project">{formatKindLabel('project', locale)}</option>
+          <option value="virtual">{formatKindLabel('virtual', locale)}</option>
         </Select>
       </>
     );
@@ -824,7 +1011,7 @@ function AttributionFilterControls({
   return (
     <Select aria-label={t('catCategory')} value={groupFilter} onChange={(e) => onGroupChange(e.target.value)}>
       <option value="all">{t('attrAllCategories')}</option>
-      {CATEGORY_ORDER.map((c) => <option key={c} value={c}>{c}</option>)}
+      {CATEGORY_ORDER.map((c) => <option key={c} value={c}>{formatCategoryLabel(c, locale)}</option>)}
     </Select>
   );
 }
@@ -836,6 +1023,7 @@ function AttributionRows({
   filteredFiles,
   selection,
   onSelect,
+  onJumpToWasm,
   t,
 }: {
   readonly subTab: AttrSubTab;
@@ -844,8 +1032,10 @@ function AttributionRows({
   readonly filteredFiles: readonly ModularityMriReport['files'][number][];
   readonly selection: Selection;
   readonly onSelect: (next: Selection) => void;
+  readonly onJumpToWasm: (path: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
+  const locale = getViewLocale();
   if (subTab === 'capabilities') {
     const maxCapBytes = Math.max(1, ...filteredCaps.map((c) => c.rawBytes));
     if (filteredCaps.length === 0) {
@@ -872,7 +1062,7 @@ function AttributionRows({
                 <div className="fx-mri-mono">{cap.id}</div>
                 <div className="fx-mri-muted">{cap.displayName}</div>
               </td>
-              <td>{cap.group}</td>
+              <td>{formatGroupLabel(cap.group, locale)}</td>
               <td>
                 <span className={`fx-mri-badge ${cap.status === 'bundled' ? 'fx-mri-badge--bundled-eager' : 'fx-mri-badge--pruned'}`}>
                   {cap.status === 'pruned' ? t('statusPrunedZero') : t('attrBundled')}
@@ -906,6 +1096,12 @@ function AttributionRows({
       <>
         {filteredPkgs.map((pkg) => {
           const selected = selection?.kind === 'package' && selection.name === pkg.name;
+          const loadBadge =
+            pkg.used && pkg.pullChain !== undefined
+              ? pkg.pullChain.dynamic
+                ? { cls: 'fx-mri-badge--bundled-lazy', label: t('loadLazy') }
+                : { cls: 'fx-mri-badge--kernel', label: t('loadEager') }
+              : undefined;
           return (
             <tr
               key={pkg.name}
@@ -914,11 +1110,16 @@ function AttributionRows({
               onClick={() => onSelect({ kind: 'package', name: pkg.name })}
             >
               <td className="fx-mri-mono">{pkg.name}</td>
-              <td>{pkg.kind}</td>
+              <td>{formatKindLabel(pkg.kind, locale)}</td>
               <td>
-                <span className={`fx-mri-badge ${pkg.used ? 'fx-mri-badge--bundled-eager' : 'fx-mri-badge--pruned'}`}>
-                  {pkg.used ? t('attrUsed') : t('attrUnused')}
-                </span>
+                <div style={{ display: 'inline-flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className={`fx-mri-badge ${pkg.used ? 'fx-mri-badge--bundled-eager' : 'fx-mri-badge--pruned'}`}>
+                    {pkg.used ? t('attrUsed') : t('attrUnused')}
+                  </span>
+                  {loadBadge && (
+                    <span className={`fx-mri-badge ${loadBadge.cls}`}>{loadBadge.label}</span>
+                  )}
+                </div>
               </td>
               <td className="is-num fx-mri-mono">{formatNumber(pkg.moduleCount)}</td>
               <td style={{ width: 90 }}>
@@ -953,10 +1154,13 @@ function AttributionRows({
             key={file.path}
             data-mri-row={`file:${file.path}`}
             className={selected ? 'is-clickable is-selected' : 'is-clickable'}
-            onClick={() => onSelect({ kind: 'file', path: file.path })}
+            onClick={() => {
+              onSelect({ kind: 'file', path: file.path });
+              if (file.category === 'wasm') onJumpToWasm(file.path);
+            }}
           >
             <td className="fx-mri-mono">{file.path}</td>
-            <td>{file.category}</td>
+            <td>{formatCategoryLabel(file.category, locale)}</td>
             <td className="is-num fx-mri-mono">{formatBytes(file.gzipBytes)}</td>
             <td style={{ width: 90 }}>
               <div className="fx-mri-inline-bar">
@@ -977,6 +1181,7 @@ function AttributionView({
   query,
   onQueryChange,
   onSelect,
+  onJumpToWasm,
   t,
 }: {
   readonly report: ModularityMriReport;
@@ -984,20 +1189,30 @@ function AttributionView({
   readonly query: string;
   readonly onQueryChange: (next: string) => void;
   readonly onSelect: (next: Selection) => void;
+  readonly onJumpToWasm: (path: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
 }) {
   const [subTab, setSubTab] = useState<AttrSubTab>('capabilities');
   const [statusFilter, setStatusFilter] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
-  const [sortKey, setSortKey] = useState<'name' | 'rawBytes'>('rawBytes');
-  const [sortDir, setSortDir] = useState<1 | -1>(-1);
+  const [sortByTab, setSortByTab] = useState<
+    Record<AttrSubTab, { readonly key: 'name' | 'rawBytes'; readonly dir: 1 | -1 }>
+  >({
+    capabilities: { key: 'rawBytes', dir: -1 },
+    packages: { key: 'rawBytes', dir: -1 },
+    files: { key: 'rawBytes', dir: -1 },
+  });
+  const { key: sortKey, dir: sortDir } = sortByTab[subTab];
 
   const toggleSort = (key: 'name' | 'rawBytes') => {
-    if (sortKey === key) setSortDir((d) => (d === 1 ? -1 : 1));
-    else {
-      setSortKey(key);
-      setSortDir(key === 'name' ? 1 : -1);
-    }
+    setSortByTab((prev) => {
+      const current = prev[subTab];
+      const next =
+        current.key === key
+          ? { key, dir: (current.dir === 1 ? -1 : 1) as 1 | -1 }
+          : { key, dir: (key === 'name' ? 1 : -1) as 1 | -1 };
+      return { ...prev, [subTab]: next };
+    });
   };
   const q = query.trim().toLowerCase();
 
@@ -1093,7 +1308,12 @@ function AttributionView({
       </Toolbar>
 
       <div className="fx-mri-card" style={{ padding: 0 }}>
-        <div className="fx-mri-table-wrap" style={{ border: 0 }}>
+        {subTab === 'packages' && (
+          <p className="fx-mri-table-note" data-mri-packages-preminify-note="true">
+            {t('packagesRawNote')}
+          </p>
+        )}
+        <div className="fx-mri-table-wrap fx-mri-attr-table-wrap" style={{ border: 0 }}>
           <table className="fx-mri-table">
             <thead>
               <tr>
@@ -1102,7 +1322,15 @@ function AttributionView({
                 {subTab !== 'files' && <th>{t('colStatus')}</th>}
                 <th className="is-num">{subTab === 'packages' ? t('colMods') : subTab === 'files' ? t('colGzip') : t('colFiles')}</th>
                 <th>{t('colSize')}</th>
-                <th className="is-sortable is-num" onClick={() => toggleSort('rawBytes')}>{t('colRaw')}</th>
+                <th className="is-sortable is-num" onClick={() => toggleSort('rawBytes')}>
+                  {subTab === 'packages' ? (
+                    <Tooltip content={t('packagesRawNote')} placement="bottom">
+                      <span>{t('colRawPreMinify')}</span>
+                    </Tooltip>
+                  ) : (
+                    t('colRaw')
+                  )}
+                </th>
                 {subTab === 'packages' && <th className="is-num">{t('colGzipEst')}</th>}
               </tr>
             </thead>
@@ -1114,6 +1342,7 @@ function AttributionView({
                 filteredFiles={filteredFiles}
                 selection={selection}
                 onSelect={onSelect}
+                onJumpToWasm={onJumpToWasm}
                 t={t}
               />
             </tbody>
@@ -1174,7 +1403,7 @@ function MriHeaderBar({
             </Select>
           </label>
           <Tooltip content={t('runtimeDisabledHint')} disabled={runtimeAllowed} placement="bottom">
-            <span>
+            <span className="fx-mri-checkbox-wrap">
               <Checkbox
                 label={t('runtimeProbe')}
                 checked={runtimeAllowed && runtimeProbe}
@@ -1275,10 +1504,12 @@ function MriReportWorkspace({
   topologyIndex,
   activeTab,
   selection,
+  focusedWasmPath,
   topoFilter,
   attrQuery,
   onTabChange,
   onSelect,
+  onJumpToWasm,
   onTopoFilterChange,
   onAttrQueryChange,
   t,
@@ -1287,10 +1518,12 @@ function MriReportWorkspace({
   readonly topologyIndex: ReturnType<typeof buildTopologyIndex> | null;
   readonly activeTab: ActiveTab;
   readonly selection: Selection;
+  readonly focusedWasmPath: string | null;
   readonly topoFilter: TopologyFilter;
   readonly attrQuery: string;
   readonly onTabChange: (next: ActiveTab) => void;
   readonly onSelect: (next: Selection) => void;
+  readonly onJumpToWasm: (path: string) => void;
   readonly onTopoFilterChange: (next: TopologyFilter) => void;
   readonly onAttrQueryChange: (next: string) => void;
   readonly t: ReturnType<typeof makeTranslator>;
@@ -1332,7 +1565,13 @@ function MriReportWorkspace({
 
       <div className="fx-mri-body">
         {activeTab === 'overview' && (
-          <OverviewView report={report} selection={selection} onSelect={onSelect} t={t} />
+          <OverviewView
+            report={report}
+            selection={selection}
+            focusedWasmPath={focusedWasmPath}
+            onSelect={onSelect}
+            t={t}
+          />
         )}
         {activeTab === 'topology' && (
           <ModularityTopology
@@ -1352,6 +1591,7 @@ function MriReportWorkspace({
             query={attrQuery}
             onQueryChange={onAttrQueryChange}
             onSelect={onSelect}
+            onJumpToWasm={onJumpToWasm}
             t={t}
           />
         )}
@@ -1360,6 +1600,7 @@ function MriReportWorkspace({
           index={topologyIndex}
           selection={selection}
           onSelectPlugin={(id) => onSelect({ kind: 'plugin', id })}
+          onJumpToWasm={onJumpToWasm}
           t={t}
         />
       </div>
@@ -1370,15 +1611,17 @@ function MriReportWorkspace({
 function buildMetaBadge(
   meta: ReportMeta | null,
   report: ModularityMriReport | null,
+  locale: string,
   t: ReturnType<typeof makeTranslator>,
 ): string | undefined {
-  if (meta?.cachedAt) return t('cachedLabel', { time: formatCachedTime(meta.cachedAt) });
-  if (report) return t('generatedLabel', { time: formatCachedTime(report.generatedAt) });
+  if (meta?.cachedAt) return t('cachedLabel', { time: formatCachedTime(meta.cachedAt, locale) });
+  if (report) return t('generatedLabel', { time: formatCachedTime(report.generatedAt, locale) });
   return undefined;
 }
 
 export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost }) {
   useDiagnosticTranslation();
+  const locale = getViewLocale();
   const t = makeTranslator();
 
   const [target, setTarget] = useState<AnalyzeTarget>('browser');
@@ -1390,12 +1633,14 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
   const [elapsedSec, setElapsedSec] = useState(0);
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [selection, setSelection] = useState<Selection>(null);
+  const [focusedWasmPath, setFocusedWasmPath] = useState<string | null>(null);
   const [topoFilter, setTopoFilter] = useState<TopologyFilter>(DEFAULT_FILTER);
   const [attrQuery, setAttrQuery] = useState('');
   const [copied, setCopied] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const skipCacheTargetRef = useRef<AnalyzeTarget | null>(null);
   const runtimeAllowed = target === 'browser';
 
   useEffect(() => {
@@ -1415,8 +1660,16 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
   }, [phase]);
 
   useEffect(() => {
+    if (skipCacheTargetRef.current === target) {
+      skipCacheTargetRef.current = null;
+      return;
+    }
     const controller = new AbortController();
     let active = true;
+    setReport(null);
+    setMeta(null);
+    setSelection(null);
+    setError(null);
     setPhase('loading-cache');
     void host.readCached(target, controller.signal).then((outcome) => {
       if (!active || controller.signal.aborted) return;
@@ -1481,7 +1734,10 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
         return;
       }
       setReport(validated.report);
-      setTarget(validated.report.target);
+      if (validated.report.target !== target) {
+        skipCacheTargetRef.current = validated.report.target;
+        setTarget(validated.report.target);
+      }
       setMeta({ source: 'file', fileName: file.name });
       setError(null);
       setSelection(null);
@@ -1497,6 +1753,12 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
     }
   }
 
+  const jumpToWasm = (path: string) => {
+    setSelection({ kind: 'file', path });
+    setFocusedWasmPath(path);
+    setActiveTab('overview');
+  };
+
   const statusAttr = report ? 'loaded' : phase === 'loading-cache' ? 'loading' : 'empty';
 
   return (
@@ -1507,7 +1769,7 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
         runtimeProbe={runtimeProbe}
         phase={phase}
         report={report}
-        metaBadge={buildMetaBadge(meta, report, t)}
+        metaBadge={buildMetaBadge(meta, report, locale, t)}
         fileInputRef={fileInputRef}
         onTargetChange={setTarget}
         onRuntimeChange={setRuntimeProbe}
@@ -1550,10 +1812,20 @@ export function ModularityMriPanel({ host }: { readonly host: ModularityMriHost 
           topologyIndex={topologyIndex}
           activeTab={activeTab}
           selection={selection}
+          focusedWasmPath={focusedWasmPath}
           topoFilter={topoFilter}
           attrQuery={attrQuery}
-          onTabChange={setActiveTab}
-          onSelect={setSelection}
+          onTabChange={(next) => {
+            setActiveTab(next);
+            if (next !== 'overview') setFocusedWasmPath(null);
+          }}
+          onSelect={(next) => {
+            setSelection(next);
+            if (next?.kind !== 'file' || !report.wasm.some((w) => w.path === next.path)) {
+              setFocusedWasmPath(null);
+            }
+          }}
+          onJumpToWasm={jumpToWasm}
           onTopoFilterChange={setTopoFilter}
           onAttrQueryChange={setAttrQuery}
           t={t}

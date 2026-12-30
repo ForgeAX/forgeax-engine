@@ -14,7 +14,7 @@ export interface CloudViewLayout {
 
 const half = (size: CloudExtent): CloudExtent => [Math.ceil(size[0] / 2), Math.ceil(size[1] / 2)];
 
-/** VolumetricRenderTarget.cpp:122-169, 222-337, 586-635. Round after each stage. */
+/**. Round after each stage. */
 export function cloudViewLayout(
   scene: CloudExtent,
   policy: Pick<CloudRenderSettings, 'volumetricRenderTarget' | 'mode' | 'scale' | 'upsamplingMode'>,

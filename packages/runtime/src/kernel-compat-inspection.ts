@@ -55,7 +55,7 @@ import { materialShaderTemplateOffersPointShadows } from '@forgeax/engine-shader
 import {
   AUTO_EXPOSURE_HISTOGRAM_BYTES,
   AUTO_EXPOSURE_RASTER_HISTOGRAM_BYTES,
-} from '@forgeax/engine-shader/srp-auto-exposure';
+} from '@forgeax/engine-shader/feature-auto-exposure';
 import { type MaterialAsset, ok } from '@forgeax/engine-types';
 import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type {
@@ -1209,7 +1209,6 @@ function buildEnvironmentInspection(
   };
 } {
   let hasAtmosphere = false;
-  let backgroundOnly = false;
   let perPixel = false;
   let mieScattering = 0;
   if (world !== undefined) {
@@ -1219,7 +1218,6 @@ function buildEnvironmentInspection(
         if (hasAtmosphere) return;
         const a = row.get(Atmosphere);
         hasAtmosphere = true;
-        backgroundOnly = a.backgroundOnly === true;
         mieScattering = a.mieScattering;
       });
     }
@@ -1237,7 +1235,7 @@ function buildEnvironmentInspection(
       });
     }
   }
-  const activeTransport = hasAtmosphere && !backgroundOnly;
+  const activeTransport = hasAtmosphere;
   const aerialQuality: 'fast' | 'rgb' =
     profile.atmosphere?.aerialPerspectiveQuality ?? effectiveAerialQuality ?? 'rgb';
   const transport = activeTransport
@@ -1255,7 +1253,7 @@ function buildEnvironmentInspection(
       };
   return {
     activeSignature: hasAtmosphere
-      ? `atmosphere:${backgroundOnly ? 'background' : 'full'}:${transport.solar}:${transport.aerial}:${mieScattering.toExponential(3)}`
+      ? `atmosphere:full:${transport.solar}:${transport.aerial}:${mieScattering.toExponential(3)}`
       : 'none',
     transport,
   };
@@ -2024,9 +2022,9 @@ function buildDirectionalShadowInspection(
         );
         requested = DIRECTIONAL_FILTER_LABELS[filter] ?? 'pcfVogel';
         mapSize = Math.max(1, Math.round(dl.mapSize || 2048));
-        shadowAngularRadius = Number.isFinite(dl.shadowAngularRadius)
-          ? dl.shadowAngularRadius
-          : 0.00465;
+        shadowAngularRadius = Number.isFinite(dl.sourceAngle)
+          ? 0.5 * Math.max(0, dl.sourceAngle) * (Math.PI / 180)
+          : 0.5 * 0.5357 * (Math.PI / 180);
         maxPenumbraTexels = Number.isFinite(dl.maxPenumbraTexels) ? dl.maxPenumbraTexels : 32;
         writerPasses = Math.max(1, Math.min(4, Math.round(dl.cascadeCount || 1)));
         if (
@@ -2144,7 +2142,7 @@ const CAMERA_ANTIALIAS_LABELS = [
   'fxaa',
   'taa',
   'msaa',
-  'tsr',
+  'temporal-upscaler',
   'smaa',
   'msaa-fxaa',
 ] as const;
@@ -2414,7 +2412,7 @@ export function resolveCompatHasStorageTexture(
   );
 }
 
-export function resolveCompatRasterTsr(
+export function resolveCompatRasterTemporalUpscaler(
   deviceCaps: KernelDeviceCaps | undefined,
   backendKind: KernelRuntimeRenderer['backendKind'],
 ): boolean {
@@ -2440,6 +2438,9 @@ export function buildCompatCapabilities(
       storageBuffer: deviceCaps?.storageBuffer ?? rhiBackend !== 'wgpu-webgl2',
       rgba16floatRenderable: deviceCaps?.rgba16floatRenderable ?? true,
       rg11b10ufloatRenderable: deviceCaps?.rg11b10ufloatRenderable ?? false,
+      textureCompressionBc: deviceCaps?.textureCompressionBc === true,
+      textureCompressionAstc: deviceCaps?.textureCompressionAstc === true,
+      textureCompressionEtc2: deviceCaps?.textureCompressionEtc2 === true,
       timestampQuery: deviceCaps?.timestampQuery === true,
       timestampPeriodNanoseconds: deviceCaps?.timestampPeriodNanoseconds ?? null,
       ...(deviceCaps?.samplerAliasing === undefined
@@ -2676,7 +2677,7 @@ export function createCompatInspection(params: {
     shadowMeta.directionalCascades,
     shadowMeta.pointShadows,
   );
-  const rasterTsr = !capabilities.compute || !capabilities.storageTexture;
+  const rasterTemporalUpscaler = !capabilities.compute || !capabilities.storageTexture;
   const cameraViews =
     params.committedCameraViews ??
     params.targetRegistry.inspectCameraViews(
@@ -2686,7 +2687,7 @@ export function createCompatInspection(params: {
       params.deviceGeneration,
       perFramePassNames,
       explicitlyHidden,
-      rasterTsr,
+      rasterTemporalUpscaler,
     );
   const dofInspection = params.host.inspectDepthOfField();
   const ssrDependencies = buildSsrDependenciesInspection(
@@ -2942,7 +2943,7 @@ export function createCompatInspection(params: {
       params.height,
       params.temporalSnapshot,
       params.targetRegistry.getTemporalResourceBytes(),
-      rasterTsr,
+      rasterTemporalUpscaler,
     ),
     temporalTarget: buildCompatTemporalTargetInspection(antialias, params.width, params.height),
     dynamicResolution: buildCompatDynamicResolutionInspection(

@@ -173,7 +173,7 @@ async function captureSkyWork(
         desc: { baseMipLevel: mip - 1, mipLevelCount: 1, dimension: 'cube' },
       });
     }
-    // ReflectionEnvironmentRealTimeCapture.cpp:1301-1304 projects SH from
+    // projects SH from
     // the just-convolved cube. This includes mip 0 and the final diffuse mip.
     const fullCube = {
       baseMipLevel: 0,
@@ -261,7 +261,9 @@ export async function verifyPhysicalSkyIbl(
       },
     })
     .unwrap();
-  let atmosphere = world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+  let atmosphere = world
+    .spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } })
+    .unwrap();
   const lease = renderer.attach(world).unwrap();
   const errors: unknown[] = [];
   let recovering = false,
@@ -347,7 +349,9 @@ export async function verifyPhysicalSkyIbl(
     world.despawn(atmosphere).unwrap();
     const solid = await sample('atmosphere-removed', false);
     expect(energy(patch(solid, 56))).toBeLessThan(2);
-    atmosphere = world.spawn({ component: Atmosphere, data: { backgroundOnly: true } }).unwrap();
+    atmosphere = world
+      .spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } })
+      .unwrap();
     expect(maxDelta(day, await sample('recovered', true))).toBeLessThan(
       Math.max(0.001, reference * 0.0001),
     );

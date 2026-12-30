@@ -1,18 +1,17 @@
-//! UE 5.9.0-aligned adaptive multi-card builder (`MeshCardBuild`) for Lumen Surface Cache.
+//! Adaptive multi-card builder (`MeshCardBuild`) for the Surface Cache.
 //!
-//! Aligns with UE 5.9.0 `MeshCardRepresentationUtilities.cpp:259-688, 865-960` and
-//! `LumenMeshCards.cpp:17, 134, 880-935`:
-//! - **Adaptive Voxel Resolution**: extent-adaptive grid targeting `~0.20m` voxels up to
+//! Operates directly in SI meters with reusable scratch buffers:
+//! - **Adaptive Voxel Resolution**: extent-adaptive grid targeting `~0.20 m` voxels up to
 //!   `32x32x32` (`SC_MAX_VOXEL_GRID_DIM = 32`) using a single reusable `CardBuildScratch`
 //!   buffer (zero per-direction heap allocations).
 //! - **Hemisphere Visibility Interior-Face Culling**: builds a compact 4 KiB 3D occupancy bitset
 //!   and area-weighted normal grid per submesh, running a fast 32-ray stratified hemisphere 3D DDA
 //!   raycast per surfel to discard trapped interior surfels (`NumHits > 0.8 * N && NumBackFaceHits > 0.2 * N`)
 //!   and weight retained surfels by `Coverage * (Visibility + 1.0)`.
-//! - **Foliage / Mostly-Two-Sided Box Fallback (`bMostlyTwoSided`)**: emits 6 clean bounding-box
-//!   cards (`SetCardsFromBounds`) instead of depth-peeling noisy interior leaf clusters.
-//! - **`MeshCardsMinSize` Face Culling**: provides UE's `0.10m` (`0.01 m^2`) projected face area
-//!   culling predicate with `0.2x` (`0.002 m^2`) emissive relaxation.
+//! - **Foliage / Mostly-Two-Sided Box Fallback (`mostly_two_sided`)**: emits 6 clean bounding-box
+//!   cards (`build_cards_from_bounds`) instead of depth-peeling noisy interior leaf clusters.
+//! - **Minimum Card Face Area Culling**: filters sliver faces below `0.10 m` side (`0.01 m^2`)
+//!   with a `0.2x` (`0.002 m^2`) relaxation for emissive light sources.
 
 use crate::surface_cache::{shuffle_card_axes, shuffle_card_axes_abs, CARD_AXIS_FRAMES};
 use forgeax_render_kernel_core::scene::SubmeshRange;
@@ -20,14 +19,14 @@ use forgeax_render_kernel_core::scene::SubmeshRange;
 /// Hard hardware ceiling matching the 32-bit `CardLookup[6]` bitmask in `GpuMeshCards`.
 pub const SC_MAX_CARDS_PER_MESH: usize = 32;
 
-/// Target voxel size in meters (`0.20m`, within UE 5.9.0 `0.15m–0.25m` runtime card-build budget).
+/// Target voxel size in SI meters (`0.20 m`) for extent-adaptive card placement.
 pub const SC_TARGET_VOXEL_SIZE_M: f32 = 0.20;
 /// Maximum adaptive voxel grid dimension along any axis (`32x32x32` = `32768` voxels).
 pub const SC_MAX_VOXEL_GRID_DIM: usize = 32;
 
-/// UE 5.9.0 `r.LumenScene.SurfaceCache.MeshCardsMinSize = 10.0 cm` (`0.10 m`, `LumenMeshCards.cpp:17`).
+/// Minimum card face linear dimension in SI meters (`0.10 m`, giving `0.01 m^2` minimum face area).
 pub const SC_MESH_CARDS_MIN_SIZE_M: f32 = 0.10;
-/// UE 5.9.0 emissive face area relaxation (`0.2x`, `LumenMeshCards.cpp:134`).
+/// Minimum face area relaxation factor (`0.2x`, giving `0.002 m^2`) for emissive surfaces.
 pub const SC_MESH_CARDS_EMISSIVE_AREA_SCALE: f32 = 0.2;
 
 const MAX_GRID_UV: usize = SC_MAX_VOXEL_GRID_DIM * SC_MAX_VOXEL_GRID_DIM; // 1024
@@ -35,9 +34,9 @@ const MAX_GRID_TOTAL: usize = MAX_GRID_UV * SC_MAX_VOXEL_GRID_DIM; // 32768 (fit
 const OCC_WORDS: usize = MAX_GRID_TOTAL / 64; // 512 u64s = 4 KiB
 const UV_MASK_WORDS: usize = MAX_GRID_UV / 64; // 16 u64s = 128 B
 
-/// UE 5.9.0 `NumRayDirectionsOverHemisphere = 32` (`MeshCardRepresentationUtilities.cpp:705`).
+/// Stratified hemisphere ray count for voxel surfel visibility evaluation.
 const NUM_HEMISPHERE_RAYS: usize = 32;
-/// UE 5.9.0 `ComputeSurfelVisibility` discard thresholds (`MeshCardRepresentationUtilities.cpp:337-339`).
+/// Trapped-interior surfel discard thresholds (total hit fraction and back-face hit fraction).
 const SURFEL_VIS_MIN_HIT_FRACTION: f32 = 0.8;
 const SURFEL_VIS_MIN_BACKFACE_FRACTION: f32 = 0.2;
 
@@ -75,7 +74,7 @@ pub struct MeshCardBuildTemplate {
     pub local_bounds: ([f32; 3], [f32; 3]),
     /// True when at least one valid finite triangle was processed.
     pub has_geometry: bool,
-    /// True when this template marks a mostly-two-sided / foliage mesh (`SetCardsFromBounds`).
+    /// True when this template marks a mostly-two-sided / foliage mesh (`build_cards_from_bounds`).
     pub mostly_two_sided: bool,
     /// Adaptively generated or cooked cards (`0..=SC_MAX_CARDS_PER_MESH`).
     pub cards: Vec<CardTemplateEntry>,
@@ -237,8 +236,7 @@ pub fn build_cooked_card_template(
     })
 }
 
-/// UE 5.9.0 `MeshCardRepresentation::SetCardsFromBounds` (`MeshCardRepresentation.cpp:151-189`):
-/// emits 6 clean axis-aligned bounding-box cards covering `(local_min, local_max)`.
+/// Emits 6 canonical axis-aligned bounding-box cards covering `(local_min, local_max)`.
 pub fn build_cards_from_bounds(local_min: [f32; 3], local_max: [f32; 3]) -> Vec<CardTemplateEntry> {
     CARD_AXIS_FRAMES
         .iter()
@@ -251,8 +249,8 @@ pub fn build_cards_from_bounds(local_min: [f32; 3], local_max: [f32; 3]) -> Vec<
         .collect()
 }
 
-/// UE 5.9.0 `LumenMeshCards::GetCardMinSurfaceArea` (`LumenMeshCards.cpp:129-134`), in `m^2`:
-/// `0.10m * 0.10m = 0.01 m^2` for standard surfaces, relaxed by `0.2x` (`0.002 m^2`) for emissive.
+/// Minimum projected card face area in `m^2`:
+/// `0.10 m * 0.10 m = 0.01 m^2` for standard surfaces, relaxed by `0.2x` (`0.002 m^2`) for emissive.
 #[inline]
 pub fn card_min_surface_area_m2(is_emissive_light_source: bool) -> f32 {
     let base = SC_MESH_CARDS_MIN_SIZE_M * SC_MESH_CARDS_MIN_SIZE_M;
@@ -263,8 +261,8 @@ pub fn card_min_surface_area_m2(is_emissive_light_source: bool) -> f32 {
     }
 }
 
-/// UE 5.9.0 `MeshCardCullTest` (`LumenMeshCards.cpp:880-895`): returns `true` when the card's
-/// projected world-space face area exceeds `card_min_surface_area_m2(is_emissive_light_source)`.
+/// Returns `true` when the card's projected world-space face area in `m^2` exceeds
+/// `card_min_surface_area_m2(is_emissive_light_source)`.
 #[inline]
 pub fn card_passes_min_size_cull(
     local_min: [f32; 3],
@@ -284,8 +282,8 @@ pub fn card_passes_min_size_cull(
     face_area > card_min_surface_area_m2(is_emissive_light_source)
 }
 
-/// UE 5.9.0 extent-adaptive voxel grid dimensions (`MeshCardRepresentationUtilities.cpp:544-565`).
-/// Targets `SC_TARGET_VOXEL_SIZE_M` (`0.20m`) voxels up to `SC_MAX_VOXEL_GRID_DIM` (`32x32x32`).
+/// Computes extent-adaptive voxel grid dimensions in SI meters.
+/// Targets `SC_TARGET_VOXEL_SIZE_M` (`0.20 m`) voxels up to `SC_MAX_VOXEL_GRID_DIM` (`32x32x32`).
 /// Returns `([vx, vy, vz], voxel_size_m)`.
 pub fn compute_adaptive_voxel_grid(local_min: [f32; 3], local_max: [f32; 3]) -> ([usize; 3], f32) {
     let size = [
@@ -586,7 +584,7 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// Frisvad orthonormal tangent basis matching UE 5.9.0 `GetTangentBasisFrisvad`.
+/// Branch-minimal orthonormal tangent basis (Frisvad 2012, JGT 16(3)).
 #[inline]
 fn tangent_basis_frisvad(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     if n[2] < -0.999999 {
@@ -733,9 +731,8 @@ fn build_3d_occupancy_grid(
     }
 }
 
-/// Evaluates UE 5.9.0 `ComputeSurfelVisibility` (`MeshCardRepresentationUtilities.cpp:259-345`)
-/// via a fast 3D DDA traversal across 32 stratified hemisphere directions over the compact voxel
-/// occupancy bitset.
+/// Evaluates surfel hemisphere visibility via a fast 3D DDA traversal across 32 stratified
+/// hemisphere directions over the compact voxel occupancy bitset.
 ///
 /// Returns `(valid, visibility)` where `valid == false` discards trapped interior surfels
 /// (`NumHits > 0.8 * N && NumBackFaceHits > 0.2 * N`) and `visibility in [0.0, 1.0]` weights
@@ -1028,7 +1025,7 @@ fn build_direction_clusters(
         return (0.0, Vec::new());
     }
 
-    // UE 5.9.0 Hemisphere Visibility Interior-Face Culling (`ComputeSurfelVisibility`):
+    // Hemisphere visibility interior-face culling:
     // discard trapped interior surfels (NumHits > 0.8*N && NumBackFaceHits > 0.2*N),
     // weight surviving surfels by `area * (visibility + 1.0)`, and rebuild `col_depth_mask`
     // and tight bounds from surviving exterior/valid surfels only.
@@ -1360,9 +1357,8 @@ fn build_single_range_template(
         };
     }
 
-    // UE 5.9.0 `MeshCardRepresentationUtilities.cpp:912`: two-sided foliage / mostly-two-sided
-    // meshes revert to 6 clean bounding-box projection cards (`SetCardsFromBounds`) instead of
-    // depth-peeling noisy interior leaf clusters.
+    // Two-sided foliage / mostly-two-sided meshes emit 6 clean bounding-box projection cards
+    // (`build_cards_from_bounds`) instead of depth-peeling noisy interior leaf clusters.
     if mostly_two_sided {
         return MeshCardBuildTemplate {
             local_bounds: (bmin, bmax),

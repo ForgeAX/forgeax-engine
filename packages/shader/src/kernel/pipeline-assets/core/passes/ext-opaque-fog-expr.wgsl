@@ -53,16 +53,12 @@ struct FallbackSceneUniform {
   clip_planes_ext: array<vec4<f32>, 5>,
   translated_world_origin: vec4<f32>,
 };
-__FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_draw: DrawUniform;
-__FX_TPL_34__
 @group(0) @binding(3) var<uniform> u_scene: FallbackSceneUniform;
 @group(0) @binding(8) var t_shadow_csm: texture_depth_2d_array;
-__FX_CONTACT_BINDING____FX_TPL_1__
 @group(0) @binding(12) var t_env_cube: texture_cube<f32>;
-@group(0) @binding(13) var t_cluster_data: texture_2d<u32>;__FX_TPL_2__
-__FX_SSAO_BINDING__
-@group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;__FX_TPL_3____FX_TPL_4____FX_TPL_5__
+@group(0) @binding(13) var t_cluster_data: texture_2d<u32>;
+@group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;
 
 struct VsOut {
   @invariant @builtin(position) pos: vec4<f32>,
@@ -80,9 +76,10 @@ fn vs_main(
   @location(0) pos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,__FX_TPL_6__
+  @location(3) tangent: vec4<f32>,
+UNIFORM_SKIN_INPUTS
 ) -> VsOut {
-__FX_TPL_7__
+UNIFORM_SKIN_TRANSFORM
   let wp = model_mat * vec4<f32>(pos, 1.0);
   var o: VsOut;
   o.pos = u_scene.view_proj * wp;
@@ -113,26 +110,6 @@ __FX_TPL_7__
   return o;
 }
 
-__FX_TPL_8__
-__FX_TPL_9__
-
-__FX_TPL_10__
-__FX_TPL_11__
-
-__FX_TPL_12__
-__FX_TPL_13__
-__FX_TPL_14__
-
-__FX_TPL_15__
-__FX_TPL_16__
-__FX_TPL_17__
-
-__FX_TPL_18__
-
-__FX_TPL_19__
-__FX_TPL_20__
-__FX_TPL_21__
-__FX_TPL_22__
 fn fb_load_cluster_texel(texel: u32) -> vec4<u32> {
   let width = max(textureDimensions(t_cluster_data).x, 1u);
   return textureLoad(t_cluster_data, vec2<i32>(i32(texel % width), i32(texel / width)), 0);
@@ -179,37 +156,74 @@ fn fb_cluster_cell_range(world_pos: vec3<f32>) -> vec2<u32> {
   return vec2<u32>(fb_load_cluster_word(grid_base), fb_load_cluster_word(grid_base + 1u));
 }
 
-__FX_TPL_23__
-
-__FX_TPL_24__
 @fragment
-fn __FX_TPL_25__(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-__FX_TPL_35__
+fn UNIFORM_FS_ENTRY(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+UNIFORM_UV_SETUP
   let dpos_dx = dpdx(in.world_pos);
   let dpos_dy = dpdy(in.world_pos);
 
-__FX_ALPHA_HASH__
-__FX_CLIP_PLANES__
-__FX_TPL_36__
-__FX_DRAW_BASE__
-__FX_OPAQUE_FOG_SETUP__
-__FX_LIGHT_BEGIN__
-__FX_TPL_44__
+#ifndef DEFAULT_OPAQUE
+  let _fb_ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
+  let _fb_ah_t = alphaHashThreshold(in.local_pos, _fb_ah_deriv);
+#endif
+#ifdef USE_CLIP_PLANES
+UNIFORM_CLIP_PLANES_BLOCK
+#endif
+UNIFORM_SAMPLE_BLOCK
+#ifdef DEFAULT_OPAQUE
+  var base = tex.rgb * u_draw.albedo.rgb;
+  let alpha = saturate(eff_tex_a * u_draw.albedo.a);
+  const is_transparent = false;
+#else
+UNIFORM_DRAW_BASE_BLOCK
+#endif
+#ifdef UNFOGGED_OPAQUE
+#ifndef DEFAULT_OPAQUE
+  let external_opaque_fog = !is_transparent;
+#endif
+#else
+  let fb_filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
+  let fb_extra_flags = u32(max(u_scene.shadow_pcss_params.z, 0.0) + 0.5);
+  let external_opaque_fog = ((fb_filter_flags & EXTERNAL_OPAQUE_FOG_FLAG) != 0u || (fb_extra_flags & 1u) != 0u) && !is_transparent;
+#endif
+#ifdef DEFAULT_OPAQUE
+  let fb_exposure = u_scene.camera_pos_exposure.w;
+  var lit_raw: vec3<f32>;
+  {
+#else
+#ifdef SCENE_COLOR_ONLY
+  let fb_exposure = u_scene.camera_pos_exposure.w;
+#else
+  let fb_direct_flags = u32(max(u_scene.direct_output_params.w, 0.0) + 0.5);
+  let fb_skip_tm = (mat_flags & 262144u) != 0u && u_scene.direct_output_params.x >= 0.5 && (fb_direct_flags & 8u) != 0u;
+  let fb_exposure = select(u_scene.camera_pos_exposure.w, 1.0, fb_skip_tm);
+#endif
+  var lit_raw = base * fb_exposure;
+  if (!is_unlit) {
+#endif
+UNIFORM_NORMAL_BASIS
   var n = geom_n;
-__FX_TPL_37__
-  let fb_normal_spread = __FX_TPL_38__;
+UNIFORM_NORMAL_BLOCK
+  let fb_normal_spread = UNIFORM_NORMAL_SPREAD;
   var roughness = clamp(specularAntiAliasedRoughness(max(u_draw.pbr_params.x * mr_tex.g, 0.045), fb_normal_spread), 0.045, 1.0);
-  let metallic = __FX_METALLIC__;
-__FX_TPL_27__
-  __FX_MATERIAL_AO__
-__FX_TPL_28__
+#ifdef NON_METAL
+  let metallic = 0.0;
+#else
+  let metallic = saturate(u_draw.pbr_params.y * mr_tex.b);
+#endif
+UNIFORM_PRE_BRDF_DECAL
+#ifdef UNOCCLUDED_MATERIAL
+  let ao = 1.0;
+#else
+  var ao = mix(1.0, occ_tex, u_draw.emissive_occ.w);
+#endif
+UNIFORM_SCREEN_AO
   let emissive = u_draw.emissive_occ.rgb * emissive_tex;
 
   let v_raw = u_scene.camera_pos_exposure.xyz - in.world_pos;
   let v_len = length(v_raw);
   let v_persp = select(vec3<f32>(0.0, 0.0, 1.0), v_raw / v_len, v_len > 1e-5);
   let vp_row3 = vec3<f32>(u_scene.view_proj[0].w, u_scene.view_proj[1].w, u_scene.view_proj[2].w);
-  const fb_prefiltered_perspective = __FX_PREFILTERED_PERSPECTIVE__;
   let is_ortho = !fb_prefiltered_perspective && dot(vp_row3, vp_row3) < 1e-8;
   // Reverse-Z orthographic projection maps near -> 1 and far -> 0, so +row2(view_proj) points toward the camera.
   let ortho_raw = vec3<f32>(u_scene.view_proj[0].z, u_scene.view_proj[1].z, u_scene.view_proj[2].z);
@@ -220,12 +234,12 @@ __FX_TPL_28__
   let spec_int = f32(u_draw.light_meta.y) * 0.001;
   let fb_kd_f0_d = vec3<f32>(u_draw.physical3.w);
   var f0_dielectric = fb_kd_f0_d;
-__FX_TPL_39__
+UNIFORM_PHYSICAL_IRIDESCENCE
   let dielectric_f90 = saturate(spec_int);
   let spec_f90 = mix(dielectric_f90, 1.0, metallic);
   let f0 = mix(f0_dielectric, base, metallic);
-__FX_TPL_40__
-  __FX_UNIFORM_DFG_SETUP__
+UNIFORM_PHYSICAL_PARAMS
+UNIFORM_DFG_SETUP
   let fb_kd_omm = max(1.0 - metallic, 0.0);
 
   let recv_shadow = u_draw.normal_extra.w > 0.5;
@@ -233,15 +247,15 @@ __FX_TPL_40__
   if (recv_shadow && u_scene.shadow_params.x > 0.5) {
     fb_dir_shadow = fb_sample_dir_shadow(in.world_pos, geom_n, in.pos.xy);
   }
-__FX_TPL_29__
+UNIFORM_CONTACT_VIS
 
   var direct = vec3<f32>(0.0);
-__FX_TPL_43__
+UNIFORM_DIRECT_LIGHTING
 
   let hemi = mix(u_scene.ground_color_light_count.rgb, u_scene.sky_color_intensity.rgb, n.y * 0.5 + 0.5);
   let r2 = roughness * roughness;
   var fb_ibl_n = n;
-__FX_TPL_41__
+UNIFORM_PHYSICAL_NORMAL
   let off_smooth = saturate(1.0 - r2);
   let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
   let r_dir = normalize(mix(fb_ibl_n, reflect(-v, fb_ibl_n), off_lerp));
@@ -258,14 +272,15 @@ __FX_TPL_41__
     env_rad = textureSampleLevel(t_env_cube, s_albedo, r_dir, spec_mip).rgb * ibl_scale;
     env_irr = textureSampleLevel(t_env_cube, s_albedo, n, max_mip).rgb * ibl_scale;
   }
-__FX_TPL_32____FX_TPL_33__
+UNIFORM_SSR_EVAL
+UNIFORM_PLANAR_EVAL
   let _fb_horizon_ao = standardHorizonSpecularOcclusion(r_dir, geom_n);
-  var ambient = sum_ibl(eval_ibl_multiscatter_dfg(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad * _fb_horizon_ao, env_irr, env_irr, __FX_UNIFORM_DFG__));
+  var ambient = sum_ibl(eval_ibl_multiscatter_dfg(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad * _fb_horizon_ao, env_irr, env_irr, UNIFORM_DFG_EXPR));
   var emissive_out = emissive;
-__FX_TPL_42__
+UNIFORM_PHYSICAL_INDIRECT
   lit_raw = (ambient + direct + emissive_out) * fb_exposure;
 
   }
 
-__FX_OUTPUT__
+UNIFORM_OUTPUT_BLOCK
 }

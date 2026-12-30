@@ -1,5 +1,4 @@
-// SI-metric WGSL implementation of Grid2D_OceanPatch Stage 2:
-//   (OceanSurfaceEmitter_2, GPUComputeScript_7 Shader #5 @ 0x2c70ee: ScratchModule001 / YASC45FFT)
+// SI-metric spectral ocean FFT Stage 2: Radix-2 Stockham inverse FFT along Y.
 
 const OCEAN_FFT_SIZE: u32 = 512u;
 const OCEAN_FFT_WORKGROUP_SIZE: u32 = 256u;
@@ -33,7 +32,7 @@ struct OceanFftParams {
 
 var<workgroup> fft_group_shared: array<vec2<f32>, OCEAN_FFT_SIZE>;
 
-//  spectral ocean FFT — ComplexMultEqs(ZA, ZB)
+// Complex multiplication: (a_r + i a_i) * (b_r + i b_i)
 fn complex_mult_eqs(za: vec2<f32>, zb: vec2<f32>) -> vec2<f32> {
   return vec2<f32>(za.x * zb.x - za.y * zb.y, za.x * zb.y + za.y * zb.x);
 }

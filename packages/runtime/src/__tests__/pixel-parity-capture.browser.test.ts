@@ -47,7 +47,7 @@ it('captures nonempty equal Standard scenes after native canvas presentation', a
   delete window.__captureRight;
   const disposalFailures: unknown[] = [];
   try {
-    const { bootstrapReady } = await import('../../../../apps/parity/urp-vs-hdrp/src/main');
+    const { bootstrapReady } = await import('../../../../apps/parity/forward-vs-deferred/src/main');
     const earlyCaptureLeft = window.__captureLeft;
     const earlyCaptureRight = window.__captureRight;
     const firstCapture = earlyCaptureLeft?.();

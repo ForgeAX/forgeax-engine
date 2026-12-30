@@ -97,7 +97,7 @@ export function cookTerrain(
           for (let l = 0; l < layerCount; l++)
             if ((source.weights[sample * layerCount + l] ?? 0) > 0) active.add(l);
         }
-      // Height layers remain active even at zero author weight: UE's epsilon participates.
+      // Height-blended layers remain active even at zero author weight because the blend epsilon participates.
       for (let l = 0; l < layerCount; l++) if (source.layers[l]?.blend === 'height') active.add(l);
       const activeLayers = [...active].sort((a, b) => a - b);
       if (materialEncoding.kind === 'weights' && activeLayers.length > 4)

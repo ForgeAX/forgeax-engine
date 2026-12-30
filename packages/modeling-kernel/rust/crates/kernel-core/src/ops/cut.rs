@@ -908,6 +908,43 @@ pub fn plane_cut_report(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaneCutKeep {
+    Both,
+    Positive,
+    Negative,
+}
+
+/// Slice mesh across plane `(point, normal)` retaining both halves, only the positive half,
+/// or only the negative half, optionally capping openings with `material`.
+#[allow(clippy::too_many_arguments)]
+pub fn plane_cut_with_keep(
+    mesh: &mut EditMesh,
+    point: Vec3,
+    normal: Vec3,
+    keep: PlaneCutKeep,
+    fill_holes_cap: bool,
+    tolerance: f64,
+    material: Option<i32>,
+    attr: Attribution,
+) -> Result<PlaneCutReport, KernelError> {
+    let (n, positive_only) = match keep {
+        PlaneCutKeep::Both => (normal, false),
+        PlaneCutKeep::Positive => (normal, true),
+        PlaneCutKeep::Negative => ([-normal[0], -normal[1], -normal[2]], true),
+    };
+    plane_cut_report(
+        mesh,
+        point,
+        n,
+        positive_only,
+        fill_holes_cap,
+        tolerance,
+        material,
+        attr,
+    )
+}
+
 /// Slice mesh across plane `(point, normal)`, inserting cut edges on the plane;
 /// when `positive_only` is true, removes the negative half and optionally caps the cut loops.
 pub fn slice_or_plane_cut(

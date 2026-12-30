@@ -27,7 +27,7 @@ pub const OP_SLAB_UPSERT_NODES: u16 = 0x0C;
 pub const OP_SLAB_FREE_SLOTS: u16 = 0x0D;
 pub const OP_SLAB_SET_LOCAL_TRS: u16 = 0x0E;
 pub const OP_SLAB_COMPUTE_SKIN_JOINTS: u16 = 0x0F;
-/// Sets per-object UE 5.9-style instance payload (`RandomID` + `PerInstanceCustomData` floats)
+/// Sets per-object instance payload (`random_id` + per-instance custom data floats)
 /// for individual / CPU-expanded object rows.
 pub const OP_SET_INSTANCE_PAYLOAD: u16 = 0x10;
 
@@ -38,14 +38,14 @@ pub const INSTANCE_FLAG_WORLD_SPACE: u16 = 1 << 2;
 pub const INSTANCE_FLAG_MEMBER_BOUNDS: u16 = 1 << 3;
 /// Appends `[num_custom_data_floats: u32, custom_data: f32[num_custom_data_floats * count]]`.
 pub const INSTANCE_FLAG_HAS_CUSTOM_DATA: u16 = 1 << 4;
-/// Appends `randoms: f32[count]` (UE 5.9 `PerInstanceRandom` in `[0, 1)`).
+/// Appends `randoms: f32[count]` (per-instance deterministic random values in `[0, 1)`).
 pub const INSTANCE_FLAG_HAS_RANDOMS: u16 = 1 << 5;
 
 /// High-bit tag in `PHYS_DRAW*` `first_instance` indicating an `InstanceBatch` offset
 /// inside `Scene4BglState`'s pre-filled batch identity region of `instance_rows_buf`.
 pub const BATCH_INSTANCE_BIT: u32 = 0x8000_0000;
 
-/// Per-object UE 5.9 `FInstanceSceneData` payload (`RandomID` + `PerInstanceCustomData`).
+/// Per-object instance data payload (`random_id` + per-instance custom float attributes).
 #[derive(Debug, Clone, Default)]
 pub struct ObjectInstancePayload {
     pub random_id: f32,
@@ -81,14 +81,15 @@ pub const OBJ_FLAG_TRANSPARENT: u32 = 1 << 4;
 pub const OBJ_FLAG_MASKED: u32 = 1 << 5;
 pub const OBJ_FLAG_GPU_DRIVEN: u32 = 1 << 6;
 pub const OBJ_FLAG_STATIC: u32 = 1 << 7;
-/// UE 5.9.0 `ERayTracingSceneLayer::FarField` explicit opt-in flag (HLOD / Landscape / distant architecture).
+/// Explicit opt-in flag routing distant proxy geometry (terrain, distant architecture) to the
+/// dedicated distant-layer ray-tracing TLAS instead of the near-field TLAS.
 pub const OBJ_FLAG_RAY_TRACING_FAR_FIELD: u32 = 1 << 8;
 /// Raster-only scene row excluded from TLAS/BLAS and Surface Cache (e.g. discrete raster LOD slots).
 pub const OBJ_FLAG_SKIP_RT: u32 = 1 << 9;
 /// RT and Surface-Cache-only proxy row (`OBJ_FLAG_VISIBLE == 0`, skipped by raster/cull/shadow passes).
 pub const OBJ_FLAG_RT_ONLY: u32 = 1 << 10;
 
-/// Returns true iff an object row participates in hardware ray tracing and Lumen Surface Cache.
+/// Returns true iff an object row participates in hardware ray tracing and the Surface Cache.
 #[inline]
 pub const fn obj_flags_participate_in_rt(obj_flags: u32) -> bool {
     (obj_flags & (OBJ_FLAG_VISIBLE | OBJ_FLAG_RT_ONLY)) != 0
@@ -176,7 +177,7 @@ pub struct LightRecord {
     pub intensity: f32,
     pub color: [f32; 3],
     pub outer_cone_cos: f32,
-    /// UE 5.9 `ULightComponentBase::IndirectLightingIntensity` (defaults to `1.0`; `0.0` disables GI).
+    /// Scalar multiplier for indirect / global illumination contribution (defaults to `1.0`; `0.0` disables GI).
     pub indirect_lighting_intensity: f32,
     /// Rect: unit half-height axis and length. Others: `[inner_cone_cos, decay, shadow_intensity, 0]`.
     pub extra: [f32; 4],
@@ -252,7 +253,7 @@ pub struct RetainedRenderScene {
     pub skin_dirty_ranges: Vec<(u32, u32)>,
     /// Bulk `InstancedMesh` batches keyed by owning `object_id` (`OP_SET_INSTANCES`).
     pub instance_batches: HashMap<u32, InstanceBatch, FastBuildHasher>,
-    /// Per-object UE 5.9 `RandomID` + `PerInstanceCustomData` payloads (`OP_SET_INSTANCE_PAYLOAD`).
+    /// Per-object `random_id` + custom-data float payloads (`OP_SET_INSTANCE_PAYLOAD`).
     pub object_instance_payloads: HashMap<u32, ObjectInstancePayload, FastBuildHasher>,
     pub instance_payload_dirty: bool,
     pub total_batch_instances: u32,

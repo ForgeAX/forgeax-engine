@@ -1,6 +1,6 @@
 // Dual-backend E2E verification for `createKernelRenderer` + automatic `AssetRegistry` sync
 // (MeshAsset / MaterialAsset / TextureAsset + live revision re-upload) + automatic ECS component
-// SRP feature synchronization (Atmosphere, AmbientOcclusion -> GTAO, ScreenSpaceReflection -> SSR).
+// RenderPath feature synchronization (Atmosphere, AmbientOcclusion -> GTAO, ScreenSpaceReflection -> SSR).
 
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPrimitiveMesh } from '@forgeax/engine-geometry';
@@ -22,7 +22,7 @@ import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { createKernelRenderer } from '../createKernelRenderer';
 
-describe('createKernelRenderer zero-boilerplate ECS + AssetRegistry + SRP cutover (Dawn WebGPU)', () => {
+describe('createKernelRenderer zero-boilerplate ECS + AssetRegistry + RenderPath cutover (Dawn WebGPU)', () => {
   it('renders a 56-sphere Bevy PBR metallic-roughness grid + unlit sphere with zero manual mesh/material registration', async () => {
     const renderer = (
       await createKernelRenderer(null, {

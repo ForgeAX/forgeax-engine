@@ -8,8 +8,6 @@ struct BloomPrefilterUniform {
 @group(0) @binding(0) var t_src: texture_2d<f32>;
 @group(0) @binding(1) var s_src: sampler;
 @group(0) @binding(2) var<uniform> u_prefilter: BloomPrefilterUniform;
-__FX_TPL_0__
-__FX_TPL_1__
 
 fn bloomKarisLuma(color: vec3<f32>) -> f32 {
   return min(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), u_prefilter.params1.z);

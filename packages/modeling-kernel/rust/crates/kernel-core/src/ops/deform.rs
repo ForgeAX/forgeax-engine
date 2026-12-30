@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::dmath::{atan2, cos, sin};
 use crate::error::KernelError;
 use crate::mesh::bvh::TriSoupBvh;
 use crate::mesh::geom::{
@@ -13,7 +14,7 @@ use crate::mesh::rewrite::triangulate_loop;
 use crate::mesh::{edge_key, EditMesh, EDGE_SHARP, NONE};
 use crate::ops::soft::{
     apply_field_positions, apply_vertex_positions, apply_vertex_positions_oriented,
-    compute_falloff_weights, DeformReport, FalloffSpec,
+    compute_falloff_weights, run_non_destructive, DeformReport, FalloffSpec, OpBudget,
 };
 use crate::solve::{build_cotangent_laplacian, solve_pcg, solve_pcg_warm, CsrMatrix, TripletList};
 
@@ -168,8 +169,8 @@ pub fn twist_vertices(
         let p = mesh.position(v);
         let t = ((p[ax] - r0) / span).clamp(0.0, 1.0);
         let ang = t * total;
-        let c = ang.cos();
-        let s = ang.sin();
+        let c = cos(ang);
+        let s = sin(ang);
         let du = p[u_ax] - orig[u_ax];
         let dv = p[v_ax] - orig[v_ax];
         let mut out = p;
@@ -509,8 +510,8 @@ pub fn bend_report(
         let beyond = (s - hi).max(0.0);
         let r = radius - d;
         let mut q = p;
-        q[a] = lo + r * phi.sin() + beyond * phi.cos();
-        q[b] = orig[b] + sign * (radius - r * phi.cos() + beyond * phi.sin());
+        q[a] = lo + r * sin(phi) + beyond * cos(phi);
+        q[b] = orig[b] + sign * (radius - r * cos(phi) + beyond * sin(phi));
         q
     })?;
     Ok((report, radius))
@@ -536,8 +537,8 @@ pub fn twist_report(
     apply_field_positions(mesh, verts, tolerance, |p| {
         let t = ((p[a] - lo) / span).clamp(0.0, 1.0);
         let ang = theta * t;
-        let c = ang.cos();
-        let s = ang.sin();
+        let c = cos(ang);
+        let s = sin(ang);
         let x = p[u] - orig[u];
         let y = p[w] - orig[w];
         let mut q = p;
@@ -778,6 +779,40 @@ pub fn taubin_smooth_report(
     pin_sharp: bool,
     tolerance: f64,
 ) -> Result<(DeformReport, usize, f64, f64), KernelError> {
+    taubin_smooth_report_with_budget(
+        mesh,
+        verts,
+        iterations,
+        lambda,
+        mu,
+        pin_boundary,
+        pin_sharp,
+        tolerance,
+        &OpBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn taubin_smooth_report_with_budget(
+    mesh: &mut EditMesh,
+    verts: &[i32],
+    iterations: usize,
+    lambda: f64,
+    mu: f64,
+    pin_boundary: bool,
+    pin_sharp: bool,
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<(DeformReport, usize, f64, f64), KernelError> {
+    budget.validate("smooth")?;
+    budget.check_cancel("smooth")?;
+    budget.check_faces("smooth", mesh.face_count())?;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
     if iterations < 1 || iterations > 1000 {
         return Err(KernelError::invalid_value(
             "iterations",
@@ -830,6 +865,7 @@ pub fn taubin_smooth_report(
     };
     let rough_before = roughness(&current);
     for _ in 0..iterations {
+        budget.check_cancel("smooth")?;
         for factor in [lambda, mu] {
             let step: Vec<(i32, Vec3)> = free.iter().map(|&v| (v, laplacian(v, &current))).collect();
             for (v, d) in step {
@@ -923,6 +959,16 @@ fn draft_settle(p: Vec3, planes: &[DraftPlane]) -> Option<Vec3> {
     Some(out)
 }
 
+/// Structured report for `apply_draft_prism_report`.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftReport {
+    pub drafted_faces: usize,
+    pub moved_vertices: usize,
+    pub angle_deg: f64,
+    pub direction: Vec3,
+    pub neutral_height: f64,
+}
+
 /// Draft planar prism walls about a perpendicular neutral plane with exact plane-intersection
 /// vertex settling and inversion rollback.
 pub fn apply_draft_prism(
@@ -933,7 +979,25 @@ pub fn apply_draft_prism(
     angle_deg: f64,
     tolerance: f64,
 ) -> Result<usize, KernelError> {
+    Ok(apply_draft_prism_report(mesh, faces, neutral, direction, angle_deg, tolerance)?.drafted_faces)
+}
+
+/// Draft planar prism walls about a perpendicular neutral plane and return structured report.
+pub fn apply_draft_prism_report(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    neutral: &[i32],
+    direction: Vec3,
+    angle_deg: f64,
+    tolerance: f64,
+) -> Result<DraftReport, KernelError> {
     const PARALLEL: f64 = 1e-9;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
     let n_len = length(direction);
     if !(n_len > 0.0) || !n_len.is_finite() || !(angle_deg > 0.0 && angle_deg < 45.0) {
         return Err(KernelError::invalid_value(
@@ -976,7 +1040,7 @@ pub fn apply_draft_prism(
         ));
     };
     let rad = angle_deg.to_radians();
-    let (ca, sa) = (rad.cos(), rad.sin());
+    let (ca, sa) = (cos(rad), sin(rad));
     let mut planes: HashMap<i32, DraftPlane> = HashMap::new();
     let mut drafted: HashMap<i32, DraftPlane> = HashMap::new();
     for &f in faces {
@@ -1107,7 +1171,13 @@ pub fn apply_draft_prism(
         }
     }
 
-    Ok(faces.len())
+    Ok(DraftReport {
+        drafted_faces: faces.len(),
+        moved_vertices: moved.len(),
+        angle_deg,
+        direction: dir,
+        neutral_height: height,
+    })
 }
 
 pub fn spherize_vertices(
@@ -1730,6 +1800,8 @@ pub struct ShrinkwrapReport {
     pub missed_verts: Vec<i32>,
     pub missed_at: Vec<Vec3>,
     pub farthest: f64,
+    pub max_residual: f64,
+    pub mean_residual: f64,
     pub blended: usize,
 }
 
@@ -1754,7 +1826,7 @@ fn angle_weighted_vertex_normals(mesh: &EditMesh, verts: &HashSet<i32>) -> HashM
             let here = mesh.position(v);
             let prev = sub(mesh.position(mesh.h_vert[mesh.h_prev[h as usize] as usize]), here);
             let next = sub(mesh.position(mesh.h_vert[mesh.h_next[h as usize] as usize]), here);
-            let angle = length(cross(next, prev)).atan2(dot(next, prev));
+            let angle = atan2(length(cross(next, prev)), dot(next, prev));
             let entry = sums.entry(v).or_insert([0.0; 3]);
             *entry = add(*entry, scale(n, angle));
         }
@@ -1778,8 +1850,77 @@ pub fn shrinkwrap_report(
     falloff: Option<FalloffSpec>,
     tolerance: f64,
 ) -> Result<ShrinkwrapReport, KernelError> {
+    shrinkwrap_report_with_budget(
+        mesh,
+        verts,
+        target_pos,
+        target_indices,
+        same_mesh_target_faces,
+        mode,
+        project_dir,
+        offset,
+        max_distance,
+        falloff,
+        tolerance,
+        &OpBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn shrinkwrap_report_with_budget(
+    mesh: &mut EditMesh,
+    verts: &[i32],
+    target_pos: &[f64],
+    target_indices: &[u32],
+    same_mesh_target_faces: Option<&[i32]>,
+    mode: u8, // 0 = nearest, 1 = project_dir, 2 = project_normal
+    project_dir: Vec3,
+    offset: f64,
+    max_distance: f64,
+    falloff: Option<FalloffSpec>,
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<ShrinkwrapReport, KernelError> {
+    budget.validate("shrinkwrap")?;
+    budget.check_cancel("shrinkwrap")?;
+    budget.check_faces("shrinkwrap", mesh.face_count())?;
     if target_indices.is_empty() {
         return Err(KernelError::invalid_value("onto", "target surface is empty"));
+    }
+    if mode > 2 {
+        return Err(KernelError::invalid_value(
+            "mode",
+            "mode must be 0 (nearest), 1 (project_dir), or 2 (project_normal)",
+        ));
+    }
+    if !offset.is_finite() {
+        return Err(KernelError::invalid_value("offset", "offset must be finite"));
+    }
+    if max_distance.is_nan() || max_distance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "maxDistance",
+            "maxDistance must be >= 0 (or Infinity)",
+        ));
+    }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
+    if mode == 1 && (!project_dir.iter().all(|c| c.is_finite()) || length(project_dir) == 0.0) {
+        return Err(KernelError::invalid_value(
+            "direction",
+            "project direction must be finite and non-zero",
+        ));
+    }
+    if let Some(f) = falloff {
+        if !f.radius.is_finite() || f.radius <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "falloff.radius",
+                "falloff.radius is a finite length > 0",
+            ));
+        }
     }
     let weights = compute_falloff_weights(mesh, verts, falloff);
     if let Some(t_faces) = same_mesh_target_faces {
@@ -1866,8 +2007,13 @@ pub fn shrinkwrap_report(
     let mut missed_count = 0usize;
     let mut wrapped = 0usize;
     let mut farthest = 0.0f64;
+    let mut max_residual = 0.0f64;
+    let mut sum_residual = 0.0f64;
 
-    for &v in &moving {
+    for (idx, &v) in moving.iter().enumerate() {
+        if (idx & 63) == 0 {
+            budget.check_cancel("shrinkwrap")?;
+        }
         let p = mesh.position(v);
         let hit_opt: Option<(Vec3, Vec3, f64)> = if mode == 0 {
             bvh.nearest_filtered(p, f64::INFINITY, |_| true).and_then(|hit| {
@@ -1916,7 +2062,11 @@ pub fn shrinkwrap_report(
         farthest = farthest.max(dist);
         let goal = add(pt, scale(nrm, offset));
         let w = weights[&v];
-        proposed.push((v, add(p, scale(sub(goal, p), w))));
+        let moved_to = add(p, scale(sub(goal, p), w));
+        let residual = length(sub(moved_to, goal));
+        max_residual = max_residual.max(residual);
+        sum_residual += residual;
+        proposed.push((v, moved_to));
     }
 
     let deform = match apply_vertex_positions(mesh, &proposed, tolerance) {
@@ -1929,6 +2079,11 @@ pub fn shrinkwrap_report(
         }
         Err(err) => return Err(err),
     };
+    let mean_residual = if wrapped > 0 {
+        sum_residual / (wrapped as f64)
+    } else {
+        0.0
+    };
     Ok(ShrinkwrapReport {
         deform,
         wrapped,
@@ -1936,6 +2091,8 @@ pub fn shrinkwrap_report(
         missed_verts,
         missed_at,
         farthest,
+        max_residual,
+        mean_residual,
         blended,
     })
 }
@@ -2142,6 +2299,46 @@ pub fn implicit_smooth_report(
     solver_max_iter: Option<usize>,
     tolerance: f64,
 ) -> Result<ImplicitSmoothReport, KernelError> {
+    implicit_smooth_report_with_budget(
+        mesh,
+        verts,
+        lambda,
+        iterations,
+        extra_pins,
+        pin_boundary,
+        pin_sharp,
+        preserve_volume,
+        solver_tol,
+        solver_max_iter,
+        tolerance,
+        &OpBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn implicit_smooth_report_with_budget(
+    mesh: &mut EditMesh,
+    verts: &[i32],
+    lambda: f64,
+    iterations: usize,
+    extra_pins: &HashSet<i32>,
+    pin_boundary: bool,
+    pin_sharp: bool,
+    preserve_volume: bool,
+    solver_tol: f64,
+    solver_max_iter: Option<usize>,
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<ImplicitSmoothReport, KernelError> {
+    budget.validate("smooth.implicit")?;
+    budget.check_cancel("smooth.implicit")?;
+    budget.check_faces("smooth.implicit", mesh.face_count())?;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
     if !lambda.is_finite() || !(lambda > 0.0) || lambda > 1e6 {
         return Err(KernelError::invalid_value(
             "lambda",
@@ -2204,7 +2401,9 @@ pub fn implicit_smooth_report(
     let mut curv_var_before = 0.0f64;
 
     let coords = ['x', 'y', 'z'];
+    let mut work_spent = 0.0f64;
     for step in 0..iterations {
+        budget.spend_work(&mut work_spent, "smooth.implicit", n)?;
         let stencil = build_canonical_cotan_stencil(mesh, &free_set, &current, "smooth.implicit")?;
         if step == 0 {
             curv_var_before = mean_curvature_variance(&stencil, &free, &current);
@@ -2368,9 +2567,9 @@ fn extract_rotation_muller(a: &[f64; 9], q: &mut [f64; 4]) -> [f64; 9] {
             break;
         }
         let half = w * 0.5;
-        let sh = half.sin();
+        let sh = sin(half);
         let turn = [
-            half.cos(),
+            cos(half),
             (omega[0] * s / w) * sh,
             (omega[1] * s / w) * sh,
             (omega[2] * s / w) * sh,
@@ -2417,6 +2616,44 @@ pub fn arap_report(
     solver_max_iter: Option<usize>,
     tolerance: f64,
 ) -> Result<ArapReport, KernelError> {
+    arap_report_with_budget(
+        mesh,
+        verts,
+        handle_targets,
+        extra_pins,
+        pin_boundary,
+        pin_sharp,
+        iterations,
+        solver_tol,
+        solver_max_iter,
+        tolerance,
+        &OpBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn arap_report_with_budget(
+    mesh: &mut EditMesh,
+    verts: &[i32],
+    handle_targets: &[(i32, Vec3, [f64; 9])],
+    extra_pins: &HashSet<i32>,
+    pin_boundary: bool,
+    pin_sharp: bool,
+    iterations: usize,
+    solver_tol: f64,
+    solver_max_iter: Option<usize>,
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<ArapReport, KernelError> {
+    budget.validate("arap")?;
+    budget.check_cancel("arap")?;
+    budget.check_faces("arap", mesh.face_count())?;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
     if iterations < 1 || iterations > 200 {
         return Err(KernelError::invalid_value(
             "iterations",
@@ -2557,7 +2794,9 @@ pub fn arap_report(
     let mut max_residual = 0.0f64;
     let coords = ['x', 'y', 'z'];
 
+    let mut work_spent = 0.0f64;
     for it in 0..iterations {
+        budget.spend_work(&mut work_spent, "arap", n)?;
         let mut rhs = [vec![0.0; n], vec![0.0; n], vec![0.0; n]];
         for (i, &v) in free.iter().enumerate() {
             let p = rest[&v];
@@ -2654,6 +2893,332 @@ pub fn arap_report(
         max_edge_strain,
         mean_edge_strain,
         energies,
+    })
+}
+
+// ---- Unified structured options & non-destructive copy entrypoints -------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct BendOptions {
+    pub axis: usize,
+    pub toward: u8,
+    pub angle_deg: f64,
+    pub range: Option<[f64; 2]>,
+    pub origin: Option<Vec3>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TwistOptions {
+    pub axis: usize,
+    pub angle_deg: f64,
+    pub range: Option<[f64; 2]>,
+    pub origin: Option<Vec3>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TaperOptions {
+    pub axis: usize,
+    pub factor: f64,
+    pub axes_mask: u8,
+    pub range: Option<[f64; 2]>,
+    pub origin: Option<Vec3>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LatticeOptions {
+    pub resolution: [usize; 3],
+    pub bounds: Option<(Vec3, Vec3)>,
+    pub offsets: Vec<([usize; 3], Vec3)>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CurveDeformOptions {
+    pub stations_flat: Vec<f64>,
+    pub axis: usize,
+    pub origin: Option<Vec3>,
+    pub stretch: bool,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DraftOptions {
+    pub direction: Vec3,
+    pub angle_deg: f64,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TaubinSmoothOptions {
+    pub iterations: usize,
+    pub lambda: f64,
+    pub mu: f64,
+    pub pin_boundary: bool,
+    pub pin_sharp: bool,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImplicitSmoothOptions {
+    pub lambda: f64,
+    pub iterations: usize,
+    pub extra_pins: HashSet<i32>,
+    pub pin_boundary: bool,
+    pub pin_sharp: bool,
+    pub preserve_volume: bool,
+    pub solver_tol: f64,
+    pub solver_max_iter: Option<usize>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArapOptions {
+    pub handle_targets: Vec<(i32, Vec3, [f64; 9])>,
+    pub extra_pins: HashSet<i32>,
+    pub pin_boundary: bool,
+    pub pin_sharp: bool,
+    pub iterations: usize,
+    pub solver_tol: f64,
+    pub solver_max_iter: Option<usize>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShrinkwrapOptions<'a> {
+    pub target_pos: &'a [f64],
+    pub target_indices: &'a [u32],
+    pub same_mesh_target_faces: Option<&'a [i32]>,
+    pub mode: u8,
+    pub project_dir: Vec3,
+    pub offset: f64,
+    pub max_distance: f64,
+    pub falloff: Option<FalloffSpec>,
+    pub tolerance: f64,
+}
+
+pub fn bend_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &BendOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport, f64), KernelError> {
+    budget.validate("bend")?;
+    budget.check_cancel("bend")?;
+    budget.check_faces("bend", mesh.face_count())?;
+    let (out, (report, radius)) = run_non_destructive(mesh, |work| {
+        bend_report(
+            work,
+            verts,
+            opts.axis,
+            opts.toward,
+            opts.angle_deg,
+            opts.range,
+            opts.origin,
+            opts.tolerance,
+        )
+    })?;
+    budget.check_cancel("bend")?;
+    Ok((out, report, radius))
+}
+
+pub fn twist_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &TwistOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport), KernelError> {
+    budget.validate("twist")?;
+    budget.check_cancel("twist")?;
+    budget.check_faces("twist", mesh.face_count())?;
+    run_non_destructive(mesh, |work| {
+        twist_report(
+            work,
+            verts,
+            opts.axis,
+            opts.angle_deg,
+            opts.range,
+            opts.origin,
+            opts.tolerance,
+        )
+    })
+}
+
+pub fn taper_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &TaperOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport), KernelError> {
+    budget.validate("taper")?;
+    budget.check_cancel("taper")?;
+    budget.check_faces("taper", mesh.face_count())?;
+    run_non_destructive(mesh, |work| {
+        taper_report(
+            work,
+            verts,
+            opts.axis,
+            opts.factor,
+            opts.axes_mask,
+            opts.range,
+            opts.origin,
+            opts.tolerance,
+        )
+    })
+}
+
+pub fn lattice_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &LatticeOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport, usize), KernelError> {
+    budget.validate("lattice")?;
+    budget.check_cancel("lattice")?;
+    budget.check_faces("lattice", mesh.face_count())?;
+    let (out, (report, outside)) = run_non_destructive(mesh, |work| {
+        lattice_report(
+            work,
+            verts,
+            opts.resolution,
+            opts.bounds,
+            &opts.offsets,
+            opts.tolerance,
+        )
+    })?;
+    Ok((out, report, outside))
+}
+
+pub fn curve_deform_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &CurveDeformOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport, f64, f64), KernelError> {
+    budget.validate("curve_deform")?;
+    budget.check_cancel("curve_deform")?;
+    budget.check_faces("curve_deform", mesh.face_count())?;
+    let (out, (report, total, stretch)) = run_non_destructive(mesh, |work| {
+        curve_deform_report(
+            work,
+            verts,
+            &opts.stations_flat,
+            opts.axis,
+            opts.origin,
+            opts.stretch,
+            opts.tolerance,
+        )
+    })?;
+    Ok((out, report, total, stretch))
+}
+
+pub fn apply_draft_copy(
+    mesh: &EditMesh,
+    faces: &[i32],
+    neutral: &[i32],
+    opts: &DraftOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DraftReport), KernelError> {
+    budget.validate("apply_draft")?;
+    budget.check_cancel("apply_draft")?;
+    budget.check_faces("apply_draft", mesh.face_count())?;
+    run_non_destructive(mesh, |work| {
+        apply_draft_prism_report(work, faces, neutral, opts.direction, opts.angle_deg, opts.tolerance)
+    })
+}
+
+pub fn taubin_smooth_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &TaubinSmoothOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, DeformReport, usize, f64, f64), KernelError> {
+    let (out, (report, pinned, before, after)) = run_non_destructive(mesh, |work| {
+        taubin_smooth_report_with_budget(
+            work,
+            verts,
+            opts.iterations,
+            opts.lambda,
+            opts.mu,
+            opts.pin_boundary,
+            opts.pin_sharp,
+            opts.tolerance,
+            budget,
+        )
+    })?;
+    Ok((out, report, pinned, before, after))
+}
+
+pub fn implicit_smooth_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &ImplicitSmoothOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, ImplicitSmoothReport), KernelError> {
+    run_non_destructive(mesh, |work| {
+        implicit_smooth_report_with_budget(
+            work,
+            verts,
+            opts.lambda,
+            opts.iterations,
+            &opts.extra_pins,
+            opts.pin_boundary,
+            opts.pin_sharp,
+            opts.preserve_volume,
+            opts.solver_tol,
+            opts.solver_max_iter,
+            opts.tolerance,
+            budget,
+        )
+    })
+}
+
+pub fn arap_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &ArapOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, ArapReport), KernelError> {
+    run_non_destructive(mesh, |work| {
+        arap_report_with_budget(
+            work,
+            verts,
+            &opts.handle_targets,
+            &opts.extra_pins,
+            opts.pin_boundary,
+            opts.pin_sharp,
+            opts.iterations,
+            opts.solver_tol,
+            opts.solver_max_iter,
+            opts.tolerance,
+            budget,
+        )
+    })
+}
+
+pub fn shrinkwrap_copy(
+    mesh: &EditMesh,
+    verts: &[i32],
+    opts: &ShrinkwrapOptions<'_>,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, ShrinkwrapReport), KernelError> {
+    run_non_destructive(mesh, |work| {
+        shrinkwrap_report_with_budget(
+            work,
+            verts,
+            opts.target_pos,
+            opts.target_indices,
+            opts.same_mesh_target_faces,
+            opts.mode,
+            opts.project_dir,
+            opts.offset,
+            opts.max_distance,
+            opts.falloff,
+            opts.tolerance,
+            budget,
+        )
     })
 }
 

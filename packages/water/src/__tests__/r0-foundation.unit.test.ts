@@ -97,7 +97,7 @@ describe('water R0 meters, Pack cooking, and zero-ceremony WaterSystem', () => {
     expect(cooked.geometrySnapshot?.collisionDescriptor?.version).toBe(1);
     expect(validateWaterRuntimeAsset(cooked).ok).toBe(true);
 
-    //  WaterBodyCustomComponent.h:24-25: Custom (Transition) bodies never affect WaterMesh or WaterInfo.
+    // Custom standalone water bodies never affect WaterMesh or WaterInfo.
     const customMeshOverrideGuid = guid('8');
     const customCooked = await cookBody({
       ...riverBody(),

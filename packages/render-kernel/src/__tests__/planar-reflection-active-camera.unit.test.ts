@@ -346,7 +346,7 @@ describe('EcsReflectionSync planar reflection active/observer camera contract', 
       expect(uvP[1]).toBeCloseTo(uvQ[1], 4);
     }
 
-    // UE 5.9 PlanarReflectionRendering.cpp: standard un-oblique projection keeps z_ndc = 0 on the
+    //standard un-oblique projection keeps z_ndc = 0 on the
     // real far plane (no w-sign flip or 15m finite collapse) so atmosphere & cloud rays stay valid.
     const invVp = kernelMat4Invert(refl.viewProj, new Float32Array(16));
     for (const ny of [-0.5, 0, 0.5]) {

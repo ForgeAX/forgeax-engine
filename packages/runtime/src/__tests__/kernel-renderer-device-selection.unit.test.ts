@@ -1,5 +1,6 @@
 import { err, ok } from '@forgeax/engine-types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildCompatCapabilities } from '../kernel-compat-inspection';
 
 const mocks = vi.hoisted(() => ({
   ensureKernelModuleReady: vi.fn(),
@@ -584,5 +585,50 @@ describe('createKernelRenderer single device decision per creation attempt', () 
       windowedRes.value.dispose();
     }
     expect(observedHeadless).toEqual([true, false]);
+  });
+});
+
+describe.each(['webgpu', 'webgl2'] as const)('%s texture compression', (renderBackend) => {
+  it.each([
+    [true, false, undefined],
+    [undefined, true, false],
+    [false, undefined, true],
+  ])('reports only enabled formats (BC %s, ASTC %s, ETC2 %s)', async (bc, astc, etc2) => {
+    stubNavigator({ gpu: { requestAdapter: async () => ({}) } });
+    const owned = makeOwnedHost(renderBackend);
+    Object.assign(owned.kernel, {
+      textureCompressionBc: bc,
+      textureCompressionAstc: astc,
+      textureCompressionEtc2: etc2,
+    });
+    mocks.createKernelRenderHostForCanvas.mockResolvedValueOnce(ok(owned));
+
+    const renderer = (await createKernelRenderer(null, { renderBackend })).unwrap();
+    try {
+      const expected = {
+        textureCompressionBc: bc ?? false,
+        textureCompressionAstc: astc ?? false,
+        textureCompressionEtc2: etc2 ?? false,
+      };
+      const { kernelDeviceCaps, backendKind } = renderer;
+      expect(kernelDeviceCaps).toMatchObject(expected);
+      expect(buildCompatCapabilities(kernelDeviceCaps, backendKind).capabilities).toMatchObject(
+        expected,
+      );
+    } finally {
+      renderer.dispose();
+    }
+  });
+});
+
+it.each([
+  'webgpu',
+  'wgpu-webgl2',
+  'native-kernel',
+] as const)('reports no texture compression on %s without device caps', (backend) => {
+  expect(buildCompatCapabilities(undefined, backend).capabilities).toMatchObject({
+    textureCompressionBc: false,
+    textureCompressionAstc: false,
+    textureCompressionEtc2: false,
   });
 });

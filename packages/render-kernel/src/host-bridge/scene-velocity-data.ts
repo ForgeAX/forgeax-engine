@@ -1,8 +1,8 @@
-// Scene-level velocity history and active-mover tracker modeled on UE 5.9
+// Scene-level velocity history and active-mover tracker modeled on
 // `FSceneVelocityData` / `FComponentVelocityData` (`ScenePrivate.h`) and
 // `ResolvePendingTeleports` / `StartFrame` (`RendererScene.cpp`).
 
-/** Default idle frame threshold before reclaiming stationary entries (UE 5.9 `StartFrame` ~100 frames). */
+/** Default idle frame threshold before reclaiming stationary entries (`StartFrame` ~100 frames). */
 export const DEFAULT_VELOCITY_IDLE_RECLAIM_FRAMES = 100;
 
 /** Element-wise matrix delta threshold matching ForgeAX velocity precision. */
@@ -171,7 +171,7 @@ export class SceneVelocityData {
 
   /**
    * Seeds `previousLocalToWorld` for an idle-reclaimed entity from its last published
-   * scene matrix before the new transform overwrites it (matching UE 5.9 `UpdateTransform`).
+   * scene matrix before the new transform overwrites it (matching `UpdateTransform`).
    * Intentionally a no-op unless the entity was evicted by idle reclamation so explicit
    * resets, teleports, skips, and fresh spawns never resurrect stale history.
    */
@@ -194,7 +194,7 @@ export class SceneVelocityData {
 
   /**
    * Marks an entity as teleported so its next evaluated frame snaps previous history to current
-   * without emitting a false motion spike (matching UE 5.9 `ResolvePendingTeleports`).
+   * without emitting a false motion spike (matching `ResolvePendingTeleports`).
    */
   markTeleport(eNum: number): void {
     this.reclaimedEntities.delete(eNum);
@@ -205,7 +205,7 @@ export class SceneVelocityData {
   }
 
   /**
-   * Resolves queued teleports against existing committed entries (UE 5.9 `ResolvePendingTeleports`).
+   * Resolves queued teleports against existing committed entries (`ResolvePendingTeleports`).
    * Pending teleport markers remain armed until `commitFrame(true)` so rejected submits stay safe.
    */
   resolvePendingTeleports(): void {
@@ -389,7 +389,7 @@ export class SceneVelocityData {
   }
 
   /**
-   * Commits or rolls back staged velocity state (matching UE 5.9 `StartFrame` history roll,
+   * Commits or rolls back staged velocity state (matching `StartFrame` history roll,
    * 1-frame settle tail promotion, skip reclamation, and periodic ~100-frame idle cleanup).
    */
   commitFrame(submitted: boolean): void {

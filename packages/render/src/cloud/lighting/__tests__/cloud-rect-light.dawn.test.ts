@@ -37,7 +37,7 @@ it('integrates finite rect emitters in the cloud light grid, including grazing e
   let point = cloud_volume_context(vec3f(0,6000,-100) + offsets[id.x], ray, 0.0);
   result[id.x] = vec4f(cloud_local_lighting(point,ray,vec3f(0.7,0.5,0.6))[0], 1.0);
 }`;
-  // RectLight.ush:107-157, independent double-precision sum of four weighted
+  //independent double-precision sum of four weighted
   // edge cross products. Red is a square, green is 1x3, blue has zero area.
   const expected = [
     [1.746446074, 1.268716538],

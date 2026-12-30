@@ -5,21 +5,21 @@ import {
   parseReflectionWire,
   validate,
 } from '../../../shader-compiler/src/naga/index';
+import { PHYSICAL_IRIDESCENCE_WGSL } from '../feature-physical-iridescence.js';
 import { buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
 import type { UniformCoatMap } from '../kernel/standard-material-slots.js';
-import { UNIFORM_PBR_FLAGS_ALL } from '../kernel-srp/shared-shaders.js';
-import { getCachedUniformPbrBgl } from '../kernel-srp/standard-renderer-resources.js';
-import type { KernelStandardMaterialInput, TextureId } from '../kernel-srp/types.js';
+import { UNIFORM_PBR_FLAGS_ALL } from '../kernel-frame/shared-shaders.js';
+import { getCachedUniformPbrBgl } from '../kernel-frame/standard-renderer-resources.js';
+import type { KernelStandardMaterialInput, TextureId } from '../kernel-frame/types.js';
 import {
   admittedCoatMap,
   resolveUniformMaterialLayers,
   uniformMaterialLayersChanged,
-} from '../kernel-srp/uniform-material-layers.js';
+} from '../kernel-frame/uniform-material-layers.js';
 import {
   registerPhysicalMaterialWgsl,
   resetPhysicalMaterialWgsl,
 } from '../physical-material-registry.js';
-import { PHYSICAL_IRIDESCENCE_WGSL } from '../srp-physical-iridescence.js';
 
 const textures = new Map([
   ['one', 1 as TextureId],

@@ -5,7 +5,7 @@ import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import type { Plugin } from '@forgeax/engine/plugin';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   type CameraExposure,
   DirectionalLight,
@@ -108,7 +108,8 @@ function exposureForControls(automatic: boolean, ev: number): CameraExposure {
     kind: 'auto',
     fallback: 1,
     compensationEv,
-    rangeEv: [-20, 11],
+    minBrightness: -20,
+    maxBrightness: 11,
     rates: [3, 1],
   };
 }
@@ -179,11 +180,11 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
 
       const size = host.drawingBufferSize?.();
       const aspect = size && size.height > 0 ? size.width / size.height : 16 / 9;
-      const camera = spawnCamera(world, SPONZA.camera, aspect, ANTIALIAS_TSR);
+      const camera = spawnCamera(world, SPONZA.camera, aspect, ANTIALIAS_TEMPORAL_UPSCALER);
       yield () => {
         world.despawn(camera).unwrap();
       };
-      // Keep native 1080p strictly at 100% TSR; only adapt down to 1080p internal
+      // Keep native 1080p strictly at 100% temporal upscaling; only adapt down to 1080p internal
       // when the output exceeds 1080p (e.g. 4K borderless fullscreen).
       let drsEnabled = true;
       let lastDrsHeight = size?.height ?? 1080;
@@ -229,10 +230,11 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
             exposureMode: proj.exposureMode,
             exposure: proj.exposure,
             compensationEv: proj.compensationEv,
-            rangeEv: proj.rangeEv,
+            minBrightness: proj.minBrightness,
+            maxBrightness: proj.maxBrightness,
             rates: proj.rates,
             tonemap: TONEMAP_FILMIC,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
           })
           .unwrap();
       };
@@ -284,7 +286,7 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
         const pitchDeg = (roam.pitch * 180) / Math.PI;
         const [cx, cy, cz] = roam.origin;
         const dims = host.drawingBufferSize?.();
-        const summaryLine = `ForgeaX Case | pos=(${cx.toFixed(2)}, ${cy.toFixed(2)}, ${cz.toFixed(2)}) yaw=${yawDeg.toFixed(1)}deg pitch=${pitchDeg.toFixed(1)}deg | GI=${mode}(${gi.traversal}) Shadows=${hwrtShadows ? 'hwrt' : 'csm'} TSR=${drsPct}`;
+        const summaryLine = `ForgeaX Case | pos=(${cx.toFixed(2)}, ${cy.toFixed(2)}, ${cz.toFixed(2)}) yaw=${yawDeg.toFixed(1)}deg pitch=${pitchDeg.toFixed(1)}deg | GI=${mode}(${gi.traversal}) Shadows=${hwrtShadows ? 'hwrt' : 'csm'} Upscale=${drsPct}`;
         const data: Record<string, unknown> = {
           trigger,
           frame: frameCounter,
@@ -530,7 +532,7 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
           byId('sp-gi-probe')?.setAttribute('aria-pressed', String(mode === 'screen-probe'));
           setToggleButton('sp-shadows', hwrtShadows, hwrtShadows ? 'G · HWRT Shadows ON' : 'G · HWRT Shadows OFF (CSM)');
           setToggleButton('sp-refl', reflections, reflections ? 'L · Reflections ON' : 'L · Reflections OFF');
-          setToggleButton('sp-drs', drsEnabled, drsEnabled ? 'T · DRS Auto' : 'T · TSR 100%');
+          setToggleButton('sp-drs', drsEnabled, drsEnabled ? 'T · DRS Auto' : 'T · Upscale 100%');
           setToggleButton(
             'sp-exp-auto',
             automaticExposure,
@@ -560,8 +562,8 @@ export const sponzaPlayer: Plugin.Object<{ readonly scene: string }> = {
               extent.internalWidth !== extent.outputWidth ||
               extent.internalHeight !== extent.outputHeight;
             return scaled
-              ? `${extent.internalWidth}×${extent.internalHeight}→${extent.outputWidth}×${extent.outputHeight} (TSR ${pct}%)`
-              : `${extent.outputWidth}×${extent.outputHeight} (TSR ${pct}%)`;
+              ? `${extent.internalWidth}×${extent.internalHeight}→${extent.outputWidth}×${extent.outputHeight} (Upscale ${pct}%)`
+              : `${extent.outputWidth}×${extent.outputHeight} (Upscale ${pct}%)`;
           }
           return dims && dims.width > 0 ? `${dims.width}×${dims.height}` : '';
         };

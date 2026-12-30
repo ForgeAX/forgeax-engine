@@ -234,16 +234,28 @@ describe('ScriptablePack standard output producers', () => {
     expect(result.value.artifacts).toEqual({});
   });
 
-  it('rejects legacy parent-bearing materials explicitly', async () => {
+  it('projects parent-bearing child materials with a parent ref edge', async () => {
     const result = await materialAssetOutputProducer.produce({
       guid: AssetGuid.format(MATERIAL_GUID),
-      sourceKey: 'material/legacy-child',
-      asset: { kind: 'material', parent: PARENT_GUID, values: {} } as unknown as MaterialAsset,
+      sourceKey: 'material/child',
+      asset: {
+        kind: 'material',
+        parent: PARENT_GUID,
+        staticSwitches: { clearcoat: true },
+        values: { roughness: 0.25 },
+      },
     });
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(JSON.stringify(result.error.detail)).toContain('material-parent-unsupported');
-    }
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.refs).toEqual([
+      { guid: AssetGuid.format(PARENT_GUID), sourceField: { fieldName: 'parent' } },
+    ]);
+    expect(result.value.payload).toEqual({
+      kind: 'material',
+      parent: 0,
+      staticSwitches: { clearcoat: true },
+      values: { roughness: 0.25 },
+    });
   });
 
   it('projects refs while keeping string texture authoring compact', async () => {

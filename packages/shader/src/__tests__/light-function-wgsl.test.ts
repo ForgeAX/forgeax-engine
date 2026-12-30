@@ -404,8 +404,8 @@ fn fs_main(@location(0) worldPos : vec3<f32>) -> @location(0) vec4<f32> {
     ).toBe(false);
   });
 
-  it('validates UE 5.9 4x bake supersample flag, light-function-screen.wgsl, and single-light Deferred WGSL with Naga', async () => {
-    // 1. Path B bake shader carries UE 5.9 4x supersample branch on uniform flag 0x100u.
+  it('validates 4x bake supersample flag, light-function-screen.wgsl, and single-light Deferred WGSL with Naga', async () => {
+    // 1. Path B bake shader carries 4x supersample branch on uniform flag 0x100u.
     expect(LIGHT_FUNCTION_ATLAS_BAKE_WGSL).toContain('LF_BAKE_FLAG_SUPERSAMPLE : u32 = 0x100u');
     expect(LIGHT_FUNCTION_ATLAS_BAKE_WGSL).toContain(
       '0.25 * lightFunctionBake.texelSizeTimeFlags.xy',

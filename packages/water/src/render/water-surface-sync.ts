@@ -1,10 +1,6 @@
-// SI-metric (m, m/s, m^-1) & ForgeaX RH Y-up thin surface sync orchestrator:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshSceneProxy.cpp (GetDynamicMeshElements, lines 488-705)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterMeshComponent.cpp (UpdateWaterMesh, lines 339-612)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (UpdateGPUBuffers & SetupView, lines 107-367, 637-786)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (UpdateWaterInfoTexture, lines 641-912)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (GetConstantSurfaceZ/Depth/Velocity, lines 247-256, 352-358, 546-576)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyCustomComponent.cpp (StaticMesh surface path, lines 75-134)
+// SI-metric (m, m/s, m^-1) & ForgeAX RH Y-up surface draw orchestrator:
+// builds tile-tree and static-mesh Single-Layer Water draws, packs per-frame wave/body/zone GPU
+// buffers, and manages procedural detail texture baking and material program caching.
 
 import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
@@ -68,17 +64,17 @@ import {
 import { WATER_NORMAL_FIELD_WGSL } from '../shaders/embedded.js';
 import type { WaterZoneSnapshot } from '../system.js';
 import {
-  buildWaterQuadTreeForWindow,
+  buildWaterTileTreeForWindow,
   extractWaterFrustumFromViewProjection,
-  traverseWaterQuadTreeForView,
+  traverseWaterTileTreeForView,
   WATER_DEFAULT_LOD_SCALE,
   WATER_DEFAULT_TESSELLATION_FACTOR,
   WATER_UNBOUNDED_FRUSTUM,
   type WaterBounds3D,
   type WaterFrustum,
-  type WaterQuadTree,
-  type WaterQuadTreeBuilderBody,
+  type WaterSurfaceQuadtree,
   type WaterTileMesh,
+  type WaterTileTreeBuilderBody,
 } from '../water-mesh.js';
 import {
   type CookedGerstnerWaveSet,
@@ -130,7 +126,7 @@ export const WATER_PROCEDURAL_BAKE_KERNEL_FEATURE = 'kernel.water-procedural-bak
  */
 export const WATER_DERIVED_ENTITY_BASE = 0x4000_0000;
 
-/**  WaterZoneActor.cpp:771-775: FallbackDepth = 3000.0 cm -> 30.0 m when WaterInfo is absent. */
+/** Default fallback ground depth (m) when no WaterInfo texture is available for a zone. */
 const DEFAULT_ZONE_GROUND_FALLBACK_DEPTH_M = 30.0;
 
 /** Sentinel WaterBody index for standalone Single-Layer Water MeshRenderer surfaces (no WaterBody). */
@@ -387,8 +383,8 @@ function installProceduralBakeTargetPass(
 }
 
 /**
- * Zero-byte RenderGraph procedural texture generator for Water detail maps
- * (`T_Water_TilingNormal_With_Height_02_Softened`, `RiverFlowmap_Normal`, `T_WaterFlow_01_Foam_Tiled`, `LowResBlurredNoise`).
+ * Zero-byte RenderGraph procedural texture generator for the 4 Water detail maps
+ * (`tiling-normal-height`, `river-flow-normal`, `foam-tiled`, `low-res-noise`).
  */
 export function createWaterProceduralBakeFeature(
   assets: KernelAssetApi & KernelOwnedAssetApi,
@@ -647,9 +643,9 @@ export interface WaterSurfaceSyncAdapter {
   publishedOceanField(): WaterOceanFftOutput | undefined;
 }
 
-interface CachedZoneQuadTreeEntry {
+interface CachedZoneTileTreeEntry {
   readonly signature: string;
-  readonly quadTree: WaterQuadTree;
+  readonly quadTree: WaterSurfaceQuadtree;
 }
 
 interface CachedCompiledSlwMaterialEntry {
@@ -701,11 +697,10 @@ function entityHasStandardMeshDraw(world: World, entity: EntityHandle): boolean 
   );
 }
 
-/** Exact affine AABB projection (ForgeaX FBox::TransformBy center + abs-basis extent). */
 /**
  * Packs a `MeshAsset` into the 12-float interleaved kernel vertex layout (`pos3 + norm3 + uv2 + tan4`),
- * encoding linear vertex colors (`River` polar flow speed & angle) as `tangent = [r, g, b, 3.0 + a]`
- * so `slw-material-lowering.ts` (`has_vcolor`) unpacks `waterVertexFlowXZ` 1:1 without split streams.
+ * encoding linear vertex colors (river polar flow speed & angle) as `tangent = [r, g, b, 3.0 + a]`
+ * so `slw-material-lowering.ts` unpacks `waterVertexFlowXZ` without separate color streams.
  */
 function packInterleaved12FloatVertices(
   count: number,
@@ -1045,8 +1040,8 @@ function inferPresetKind(
 }
 
 /**
- * Extracts active primary camera view-projection matrix, near-plane corner distance, and post-process toggle
- * from the ECS World (`WaterSubsystem.cpp:820-835` & `WaterMeshSceneProxy.cpp:528`).
+ * Extracts active primary camera view-projection matrix, near-plane corner distance, and
+ * post-process enabled state from the ECS World.
  */
 function invertAffineWorldMatrix16(m: readonly number[]): Float64Array | undefined {
   if (m.length < 16) return undefined;
@@ -1099,11 +1094,10 @@ function invertAffineWorldMatrix16(m: readonly number[]): Float64Array | undefin
 }
 
 /**
- * Packs 64B `WaterExclusionVolumeGpu` rows (`@group(1) @binding(8)` in `water-waves.wgsl:98-103, 318-341`):
+ * Packs 64B `WaterExclusionVolumeGpu` rows (`@group(1) @binding(8)` in `water-waves.wgsl`):
  * - Entries `[0..maxBodyIndex]` hold per-body `(obbStart, obbCount, 0, 0)` as `u32` words in `row0`;
  * - Entries `[obbStart .. obbStart + obbCount)` hold 3x4 affine world-to-normalized-local-OBB rows
- *   `row0..row2` such that `|dot(row_k, vec4(worldPos, 1.0))| <= 1.0` iff `worldPos` lies inside the OBB
- *   (`WaterBodyExclusionVolume.cpp:62-82` & `WaterBodyComponent.cpp:387-415`).
+ *   `row0..row2` such that `|dot(row_k, vec4(worldPos, 1.0))| <= 1.0` iff `worldPos` lies inside the OBB.
  */
 function packExclusionVolumeObb(
   vol: WaterResolvedBodyFrameRecord['snapshot']['exclusionVolumes'][number],
@@ -1522,7 +1516,7 @@ export class EcsWaterSurfaceSync {
   private readonly prevBodyTimeByGuid = new Map<string, number>();
 
   private readonly fallbackCollector = new WaterRenderWorldCollector();
-  private readonly zoneQuadTrees = new Map<string, CachedZoneQuadTreeEntry>();
+  private readonly zoneQuadTrees = new Map<string, CachedZoneTileTreeEntry>();
 
   // GPU resource ownership on host.source for leak-free cleanup.
   private readonly uploadedTileMeshes = new Set<string>();
@@ -1626,8 +1620,7 @@ export class EcsWaterSurfaceSync {
 
   /**
    * Called from `KernelWaterSystems.syncFeatures` before `syncDraws`.
-   * Guards primary sliding-window & underwater state against offscreen capture views
-   * (`Water view orchestrator::ShouldHaveWaterZoneViewData`, `WaterViewExtension.cpp:778-786`).
+   * Guards primary sliding-window and underwater state against offscreen capture views.
    */
   beginFrameView(
     world: World,
@@ -2366,13 +2359,12 @@ export class EcsWaterSurfaceSync {
   }
 
   /**
-   * Computes GPU `WaterBodyData.header.w` flags for `WaterBodyData`
-   * (`@ 0xa8ef UseFixedZ = false`, `@ 0xaab9 UseWaterInfoTexture = true`):
-   * - QuadTree bodies (`Lake`, `Ocean`, `River`) with `WaterInfoTexture`: strictly `USE_WATER_INFO` (NO `USE_FIXED_Z`),
-   *   so River-to-Lake / River-to-Ocean Transition tiles smoothly decode merged `WaterInfoTexture` height without cliffs (`[P0-05]`);
-   * - QuadTree bodies without `WaterInfoTexture`: `USE_FIXED_Z | USE_FIXED_DEPTH`;
-   * - Non-QuadTree `StaticMesh` (`Custom`, override, standalone River): `USE_FIXED_DEPTH | DISABLE_DYNAMIC_BOUNDS_CLIP`
-   *   (standalone River spline segments read `COLOR_0` per-vertex flow via `ABI-6`; uncolored custom mesh overrides fall back to `USE_FIXED_VELOCITY`).
+   * Computes GPU `WaterBodyData.header.w` flags:
+   * - Tile-tree bodies (`lake`, `ocean`, `river`) with `WaterInfoTexture`: `USE_WATER_INFO` only,
+   *   so transition tiles smoothly decode merged `WaterInfoTexture` elevation without seams;
+   * - Tile-tree bodies without `WaterInfoTexture`: `USE_FIXED_Z | USE_FIXED_DEPTH`;
+   * - Static-mesh bodies (`custom`, override, standalone river): `USE_FIXED_DEPTH | DISABLE_DYNAMIC_BOUNDS_CLIP`
+   *   (standalone river segments read per-vertex flow colors; uncolored overrides fall back to `USE_FIXED_VELOCITY`).
    */
   private computeGpuBodyFlags(
     world: World,
@@ -2449,7 +2441,7 @@ export class EcsWaterSurfaceSync {
       if (zoneBodies.length === 0 && !hasExplicitStandaloneFar) continue;
 
       const quadTree = this.getOrBuildZoneQuadTree(zoneRecord, zoneBodies, liveQuadTreeCacheKeys);
-      const traversal = traverseWaterQuadTreeForView({
+      const traversal = traverseWaterTileTreeForView({
         quadTree,
         observerPositionM: observerM,
         tessellationFactor: zoneAsset.tessellationFactor ?? WATER_DEFAULT_TESSELLATION_FACTOR,
@@ -2726,7 +2718,7 @@ export class EcsWaterSurfaceSync {
 
   private collectZoneQuadTreeBuilderBodies(
     zoneBodies: readonly CollectedWaterBodyRecord[],
-    builderBodies: WaterQuadTreeBuilderBody[],
+    builderBodies: WaterTileTreeBuilderBody[],
     sigParts: string[],
   ): void {
     for (const cand of zoneBodies) {
@@ -2774,7 +2766,7 @@ export class EcsWaterSurfaceSync {
     zoneRecord: WaterResolvedZoneFrameRecord,
     zoneBodies: readonly CollectedWaterBodyRecord[],
     liveKeys: Set<string>,
-  ): WaterQuadTree {
+  ): WaterSurfaceQuadtree {
     const cacheKey = `${this.primaryViewId}:${zoneRecord.guid}`;
     liveKeys.add(cacheKey);
     const existing = this.zoneQuadTrees.get(cacheKey);
@@ -2783,7 +2775,7 @@ export class EcsWaterSurfaceSync {
     }
 
     const far = this.resolveZoneFarMeshConfig(zoneRecord);
-    const builderBodies: WaterQuadTreeBuilderBody[] = [];
+    const builderBodies: WaterTileTreeBuilderBody[] = [];
     const sigParts: string[] = [
       `w:${zoneRecord.window.quadTreeCenterXZ[0].toFixed(4)},${zoneRecord.window.quadTreeCenterXZ[1].toFixed(4)}`,
       `e:${zoneRecord.window.extentInTilesXZ[0]}x${zoneRecord.window.extentInTilesXZ[1]}@${zoneRecord.window.effectiveTileSizeM.toFixed(4)}`,
@@ -2797,7 +2789,7 @@ export class EcsWaterSurfaceSync {
       return existing.quadTree;
     }
 
-    const quadTree = buildWaterQuadTreeForWindow(zoneRecord.window, builderBodies, {
+    const quadTree = buildWaterTileTreeForWindow(zoneRecord.window, builderBodies, {
       farDistanceMaterialKey: far.farMaterialKey,
       farDistanceMeshExtentM: far.authoredFarExtentM,
       defaultFarDistanceMeshHeightM: far.defaultFarHeightM,
@@ -2935,7 +2927,7 @@ export class EcsWaterSurfaceSync {
           ]
         : [0, 0, 0, 0];
 
-    // Grid2D_OceanPatch ScratchModule005 (@ 0x24f6b1): OceanDomainSize = 150.0 cm -> 1.50 m (normalDomainSizeM, NOT 2.50 m domainLengthM).
+    // Use normalDomainSizeM (1.50 m default) for surface normal patch UV tiling when specified.
     const oceanNormalDomainM = oceanOutput?.valid
       ? oceanOutput.normalDomainSizeM > 0
         ? oceanOutput.normalDomainSizeM

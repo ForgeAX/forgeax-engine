@@ -162,7 +162,7 @@ it('modulates a point light through a baked light function on a kernel-owned dev
   expect(b / plainG).toBeLessThan(0.12);
 });
 
-it('supports UE 5.9 Path B high slotResolution (512) and 4x bake supersampling on real GPU', {
+it('supports Path B high slotResolution (512) and 4x bake supersampling on real GPU', {
   timeout: 180_000,
 }, async () => {
   const plain = await renderWall(false);
@@ -183,7 +183,7 @@ it('supports UE 5.9 Path B high slotResolution (512) and 4x bake supersampling o
   expect(b / plainG).toBeLessThan(0.12);
 });
 
-it('renders UE 5.9 Path A full-resolution screen-space Deferred Light Function (deferredUsesAtlas=false & atlasCompatible=false) without double-lighting', {
+it('renders Path A full-resolution screen-space Deferred Light Function (deferredUsesAtlas=false & atlasCompatible=false) without double-lighting', {
   timeout: 180_000,
 }, async () => {
   const plain = await renderWall(false, { renderPath: 'deferred' });

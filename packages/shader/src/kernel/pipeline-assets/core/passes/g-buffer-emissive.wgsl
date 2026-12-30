@@ -1,17 +1,4 @@
-__FX_TPL_0__
-__FX_TPL_1__
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-__FX_TPL_2__
-
-__FX_TPL_3__
-__FX_TPL_4__
-
-__FX_TPL_5__
-
-__FX_TPL_6__
-
-__FX_TPL_7__
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {

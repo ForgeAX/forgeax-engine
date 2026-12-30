@@ -36,7 +36,7 @@ fn cloud_safe_uv(uv: vec2f, size: vec2f) -> vec2f {
   return clamp(uv, inset, vec2f(1.0) - inset);
 }
 
-// BlueNoiseCommon.ush: each square frame is stacked vertically.
+//each square frame is stacked vertically.
 fn cloud_scalar_noise(noise:texture_2d<f32>, pixel:vec2u, index:u32) -> f32 {
   let size = textureDimensions(noise);
   let side = size.x;

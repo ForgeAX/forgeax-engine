@@ -95,13 +95,68 @@ const GENERIC_COMMAND_ERROR_CODES = new Set([
   'native-cook-failed',
 ]);
 
+const PLUGIN_WRAPPER_ERROR_CODES = new Set([
+  'plugin-module-invalid',
+  'plugin-startup-failed',
+  'plugin-effect-failed',
+]);
+
+const STACK_LOCATION_RE = /(?:https?:\/\/[^/\s)]+\/|file:\/\/[^\s)]*?\/)?((?:assets|src|packages|tools)\/[^\s()?:]+)(?:\?[^:\s)]*)?(:(\d+:\d+))/;
+
+function extractSourceLocation(source: Record<string, unknown>): string | undefined {
+  const filePath = errorText(source.filePath);
+  const line = typeof source.line === 'number' && Number.isFinite(source.line) && source.line > 0 ? Math.trunc(source.line) : undefined;
+  const column = typeof source.column === 'number' && Number.isFinite(source.column) && source.column > 0 ? Math.trunc(source.column) : undefined;
+  if (filePath && line !== undefined) {
+    return column !== undefined ? `${filePath}:${line}:${column}` : `${filePath}:${line}`;
+  }
+  const stack = errorText(source.stack);
+  if (!stack) return undefined;
+  for (const rawLine of stack.split('\n').slice(1)) {
+    const match = STACK_LOCATION_RE.exec(rawLine);
+    if (match?.[1] && match[2] && !match[1].startsWith('@vite/')) return `${match[1]}${match[2]}`;
+  }
+  return undefined;
+}
+
+function isWrapperSource(source: Record<string, unknown>): boolean {
+  const code = errorText(source.code);
+  return code !== undefined && (GENERIC_COMMAND_ERROR_CODES.has(code) || PLUGIN_WRAPPER_ERROR_CODES.has(code));
+}
+
+function formatConcreteCauseMessage(sources: readonly Record<string, unknown>[]): string | undefined {
+  let hasWrapper = false;
+  let deepest: Record<string, unknown> | undefined;
+  let deepestMessage: string | undefined;
+  for (const source of sources) {
+    if (isWrapperSource(source)) hasWrapper = true;
+    const message = errorText(source.message);
+    if (!hasWrapper || !message || isOpaqueWorkspaceDiagnostic(message) || isWrapperSource(source)) continue;
+    deepest = source;
+    deepestMessage = message;
+  }
+  if (!deepest || !deepestMessage) return undefined;
+  const location = extractSourceLocation(deepest);
+  if (location && !deepestMessage.includes(location)) return `${deepestMessage} (${location})`;
+  return deepestMessage;
+}
+
 export function formatWorkspaceCommandError(error: unknown) {
   const sources = collectDiagnosticSources(error);
   const codes = sources.map((source) => source?.code);
-  const specificCode = pickDiagnostic(
-    codes.filter((value) => typeof value !== 'string' || !GENERIC_COMMAND_ERROR_CODES.has(value)),
+  const pluginCodes = codes.filter(
+    (value): value is string => typeof value === 'string' && PLUGIN_WRAPPER_ERROR_CODES.has(value),
   );
-  const code = specificCode ?? pickDiagnostic(codes);
+  const innermostPluginCode = pluginCodes.at(-1);
+  const specificCode = pickDiagnostic(
+    codes.filter(
+      (value) =>
+        typeof value !== 'string' ||
+        (!GENERIC_COMMAND_ERROR_CODES.has(value) && !PLUGIN_WRAPPER_ERROR_CODES.has(value)),
+    ),
+  );
+  const code = specificCode ?? innermostPluginCode ?? pickDiagnostic(codes);
+  const deepestMessage = formatConcreteCauseMessage(sources);
   const expected = pickDiagnostic(sources.map((source) => source?.expected));
   const hint = pickDiagnostic([
     ...sources.map((source) => source?.hint),
@@ -113,8 +168,16 @@ export function formatWorkspaceCommandError(error: unknown) {
     : error === undefined || error === null
       ? undefined
       : String(error);
-  const description = pickDiagnostic([expected, hint, rawMessage, code]);
-  const visibleHint = hint && hint !== description ? hint : undefined;
+  const description = deepestMessage ?? pickDiagnostic([expected, hint, rawMessage, code]);
+  const visibleHint = deepestMessage
+    ? pickDiagnostic([
+        ...sources.filter((source) => PLUGIN_WRAPPER_ERROR_CODES.has(errorText(source.code) ?? '')).reverse().map((source) => source.hint),
+        ...sources.map((source) => source.hint),
+        expected,
+      ])
+    : hint && hint !== description
+      ? hint
+      : undefined;
   let detailsText: string | undefined;
   try {
     const json = JSON.stringify(serializeErrorValue(error), null, 2);
@@ -125,7 +188,7 @@ export function formatWorkspaceCommandError(error: unknown) {
   return {
     code,
     description,
-    hint: visibleHint,
+    hint: visibleHint && visibleHint !== description ? visibleHint : undefined,
     detailsText,
   };
 }

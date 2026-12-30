@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Gate A benchmark: 3-way rotating-parameter comparison across:
-//   1) composable-ts : @forgeax/engine-modeling composable Solid API on modeling_kernel_core.wasm
-//   2) legacy-model  : @forgeax/engine-modeling stateful model()/sel on modeling_kernel.wasm
+//   1) composable-ts : @forgeax/engine-modeling composable Solid API on unified modeling_kernel.wasm
+//   2) legacy-model  : @forgeax/engine-modeling stateful model()/sel on unified modeling_kernel.wasm
 //   3) ts-geometry   : @forgeax/engine-geometry pure-TS builders (CSG/bevel/shell marked unsupported)
 //
 // Usage:
@@ -20,13 +20,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '../../..');
-const CORE_WASM_PATH = resolve(REPO_ROOT, 'packages/modeling-kernel/pkg/modeling_kernel_core.wasm');
+const CORE_WASM_PATH = resolve(REPO_ROOT, 'packages/modeling-kernel/pkg/modeling_kernel.wasm');
 const FULL_WASM_PATH = resolve(REPO_ROOT, 'packages/modeling-kernel/pkg/modeling_kernel.wasm');
-const WASM_SOLID_NODE = resolve(REPO_ROOT, 'packages/modeling-kernel/wasm-solid-node.mjs');
+const WASM_SOLID_NODE = resolve(REPO_ROOT, 'packages/modeling-kernel/wasm-node.mjs');
 const WASM_FULL_NODE = resolve(REPO_ROOT, 'packages/modeling-kernel/wasm-node.mjs');
 const MODELING_DIST = resolve(REPO_ROOT, 'packages/modeling/dist/index.mjs');
+const MODELING_EDIT_DIST = resolve(REPO_ROOT, 'packages/modeling/dist/edit/index.mjs');
 const GEOMETRY_DIST = resolve(REPO_ROOT, 'packages/geometry/dist/index.mjs');
 const WASM_STATE_KEY = Symbol.for('@forgeax/modeling-kernel.wasmState');
+const BENCH_SHARP_ANGLE_DEG = 35;
 
 const SOLID_DIR = Object.freeze({
   TOP: 1 << 0,
@@ -224,12 +226,7 @@ function installSingletonProxy(meter, slot = 'cachedExports') {
   if (!hostState) {
     throw new Error('modeling-kernel WASM singleton state is not initialized');
   }
-  const activeSlot =
-    hostState[slot] !== undefined
-      ? slot
-      : slot === 'solidCachedExports'
-        ? 'cachedExports'
-        : slot;
+  const activeSlot = 'cachedExports';
   if (!hostState[activeSlot]) {
     throw new Error(`modeling-kernel WASM singleton slot '${activeSlot}' is not initialized`);
   }
@@ -388,18 +385,32 @@ function exportBuiltMesh(wasm, stager, meter, h, normalMode = NORMAL_WEIGHTED, s
 function computePositionsAabb(positions, vertCount) {
   const min = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
   const max = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
-  for (let i = 0; i < vertCount; i++) {
-    const x = positions[i * 3];
-    const y = positions[i * 3 + 1];
-    const z = positions[i * 3 + 2];
-    min[0] = Math.min(min[0], x);
-    min[1] = Math.min(min[1], y);
-    min[2] = Math.min(min[2], z);
-    max[0] = Math.max(max[0], x);
-    max[1] = Math.max(max[1], y);
-    max[2] = Math.max(max[2], z);
+  let nonFiniteCoords = 0;
+  for (let i = 0; i < vertCount * 3; i++) {
+    const v = positions[i];
+    if (!Number.isFinite(v)) {
+      nonFiniteCoords += 1;
+      continue;
+    }
+    const axis = i % 3;
+    if (v < min[axis]) min[axis] = v;
+    if (v > max[axis]) max[axis] = v;
   }
-  return { min, max };
+  const aabbFinite =
+    vertCount > 0 &&
+    nonFiniteCoords === 0 &&
+    min.every(Number.isFinite) &&
+    max.every(Number.isFinite);
+  return { min, max, aabbFinite, nonFiniteCoords };
+}
+
+function validateTriangleIndices(indices, vertCount) {
+  let oobIndices = 0;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i];
+    if (!Number.isInteger(idx) || idx < 0 || idx >= vertCount) oobIndices += 1;
+  }
+  return oobIndices;
 }
 
 function weldPositionIndices(positions, vertCount) {
@@ -436,6 +447,11 @@ function accumulateTriangleStats(positions, indices, weld, triCount) {
     const i0 = indices[t * 3];
     const i1 = indices[t * 3 + 1];
     const i2 = indices[t * 3 + 2];
+    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= weld.length || i1 >= weld.length || i2 >= weld.length) {
+      degenerateTriangles += 1;
+      zeroAreaTriangles += 1;
+      continue;
+    }
     const w0 = weld[i0];
     const w1 = weld[i1];
     const w2 = weld[i2];
@@ -494,9 +510,16 @@ function summarizeEdgeTopology(edgeDirCounts) {
 }
 
 function measureIndexedTriangles(positions, indices) {
-  const vertCount = Math.floor(positions.length / 3);
-  const triCount = Math.floor(indices.length / 3);
-  const { min, max } = computePositionsAabb(positions, vertCount);
+  if (!positions || positions.length % 3 !== 0) {
+    throw new Error(`invalid position buffer length: ${positions?.length ?? 'missing'}`);
+  }
+  if (!indices || indices.length % 3 !== 0) {
+    throw new Error(`invalid index buffer length: ${indices?.length ?? 'missing'}`);
+  }
+  const vertCount = positions.length / 3;
+  const triCount = indices.length / 3;
+  const { min, max, aabbFinite, nonFiniteCoords } = computePositionsAabb(positions, vertCount);
+  const oobIndices = validateTriangleIndices(indices, vertCount);
   const { weld, weldedVertices } = weldPositionIndices(positions, vertCount);
   const triStats = accumulateTriangleStats(positions, indices, weld, triCount);
   const edgeStats = summarizeEdgeTopology(triStats.edgeDirCounts);
@@ -504,44 +527,94 @@ function measureIndexedTriangles(positions, indices) {
     vertices: vertCount,
     weldedVertices,
     triangles: triCount,
-    aabbMin: min.map((v) => round(v, 5)),
-    aabbMax: max.map((v) => round(v, 5)),
-    signedVolume: round(triStats.signedVolume, 6),
+    aabbMin: min.map((v) => (Number.isFinite(v) ? round(v, 5) : v)),
+    aabbMax: max.map((v) => (Number.isFinite(v) ? round(v, 5) : v)),
+    aabbFinite,
+    nonFiniteCoords,
+    oobIndices,
+    signedVolume: Number.isFinite(triStats.signedVolume)
+      ? round(triStats.signedVolume, 6)
+      : triStats.signedVolume,
     zeroAreaTriangles: triStats.zeroAreaTriangles,
     degenerateTriangles: triStats.degenerateTriangles,
     ...edgeStats,
   };
 }
 
-function vertexFormatBytes(fmt) {
-  if (fmt === 'float32x2' || fmt === 'uint16x4' || fmt === 'unorm16x4') return 8;
-  if (fmt === 'float32x3') return 12;
-  if (fmt === 'float32x4') return 16;
-  return 4;
+function extractPositionsFromMeshAsset(mesh, geometryMod) {
+  if (!mesh) throw new Error('missing MeshAsset');
+  if (typeof geometryMod?.copyMeshAttribute !== 'function') {
+    throw new Error('@forgeax/engine-geometry copyMeshAttribute is required to decode MeshAsset positions');
+  }
+  const positions = geometryMod.copyMeshAttribute(mesh, 'position');
+  if (!(positions instanceof Float32Array) || positions.length === 0 || positions.length % 3 !== 0) {
+    throw new Error(
+      `MeshAsset position channel missing or invalid (storage=${String(mesh.attributeStorage)}, length=${positions?.length ?? 'missing'})`,
+    );
+  }
+  return positions;
 }
 
-function extractPositionsFromMeshAsset(mesh) {
-  if (mesh.attributes?.position) return mesh.attributes.position;
-  const verts = mesh.vertices;
-  if (!verts || verts.length === 0) return new Float32Array(0);
-  const layout = mesh.vertexLayout ?? mesh.layout ?? [];
-  let strideBytes = mesh.vertexStrideBytes ?? 0;
-  if (strideBytes <= 0 && Array.isArray(layout) && layout.length > 0) {
-    strideBytes = layout.reduce((acc, entry) => acc + vertexFormatBytes(entry.format), 0);
+function assertBoxParityStats(label, stats) {
+  const checks = [
+    [stats.vertices === 24, `vertices=${stats.vertices} (expected 24)`],
+    [stats.weldedVertices === 8, `weldedVertices=${stats.weldedVertices} (expected 8)`],
+    [stats.triangles === 12, `triangles=${stats.triangles} (expected 12)`],
+    [Math.abs(stats.signedVolume - 1) <= 1e-5, `signedVolume=${stats.signedVolume} (expected 1)`],
+    [stats.degenerateTriangles === 0, `degenerateTriangles=${stats.degenerateTriangles}`],
+    [stats.zeroAreaTriangles === 0, `zeroAreaTriangles=${stats.zeroAreaTriangles}`],
+    [stats.watertight === true, `watertight=${String(stats.watertight)}`],
+    [stats.aabbFinite === true, 'AABB must be finite'],
+    [stats.nonFiniteCoords === 0, `nonFiniteCoords=${stats.nonFiniteCoords}`],
+    [stats.oobIndices === 0, `oobIndices=${stats.oobIndices}`],
+  ];
+  const bad = checks.filter(([ok]) => !ok).map(([, msg]) => msg);
+  if (bad.length > 0) throw new Error(`${label} parity check failed: ${bad.join(', ')}`);
+}
+
+function arraysEqual(a, b) {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function verifyBoxStatsParity(geometryMod) {
+  if (
+    !geometryMod ||
+    typeof geometryMod.createBoxGeometry !== 'function' ||
+    typeof geometryMod.interleavedMesh !== 'function' ||
+    typeof geometryMod.meshAttributeChannels !== 'function'
+  ) {
+    return { status: 'fail', reason: 'geometry dist missing required box/interleaved/channel helpers' };
   }
-  if (strideBytes <= 0) {
-    // Canonical interleaved fallback for position(12)+normal(12)+uv(8)=32 bytes.
-    strideBytes = 32;
+  try {
+    const sepRes = geometryMod.createBoxGeometry(1, 1, 1);
+    if (!sepRes.ok) throw sepRes.error;
+    const sep = sepRes.value;
+    const inter = geometryMod.interleavedMesh(sep);
+    if (inter.attributeStorage !== 'interleaved') {
+      throw new Error(`expected interleaved attributeStorage, got ${String(inter.attributeStorage)}`);
+    }
+    if ((inter.attributes.position?.length ?? -1) !== 0) {
+      throw new Error('interleaved box placeholder position must be zero-length');
+    }
+    const sepStats = measureIndexedTriangles(extractPositionsFromMeshAsset(sep, geometryMod), sep.indices);
+    const interStats = measureIndexedTriangles(extractPositionsFromMeshAsset(inter, geometryMod), inter.indices);
+    assertBoxParityStats('separate-box', sepStats);
+    assertBoxParityStats('interleaved-box', interStats);
+    if (
+      !arraysEqual(sepStats.aabbMin, interStats.aabbMin) ||
+      !arraysEqual(sepStats.aabbMax, interStats.aabbMax)
+    ) {
+      throw new Error('separate and interleaved box AABBs differ');
+    }
+    const chPos = geometryMod.meshAttributeChannels(inter).position;
+    if (!chPos || !arraysEqual(Array.from(chPos), Array.from(sep.attributes.position))) {
+      throw new Error('meshAttributeChannels(interleaved).position disagrees with separate box');
+    }
+    const strideBytes = inter.vertices.byteLength / interStats.vertices;
+    return { status: 'pass', strideBytes, separate: sepStats, interleaved: interStats };
+  } catch (e) {
+    return { status: 'fail', error: e instanceof Error ? e.message : String(e) };
   }
-  const strideFloats = strideBytes / 4;
-  const count = Math.floor(verts.length / strideFloats);
-  const out = new Float32Array(count * 3);
-  for (let i = 0; i < count; i++) {
-    out[i * 3] = verts[i * strideFloats];
-    out[i * 3 + 1] = verts[i * strideFloats + 1];
-    out[i * 3 + 2] = verts[i * strideFloats + 2];
-  }
-  return out;
 }
 
 function meshByteSize(mesh) {
@@ -746,7 +819,7 @@ function runComposableScene(modelingMod, sceneName, iter) {
     } else {
       throw new Error(`unknown scene: ${sceneName}`);
     }
-    const res = solid.toMeshAsset({ key: sceneName, normals: 'weighted', sharpAngleDeg: 35 });
+    const res = solid.toMeshAsset({ key: sceneName, normals: 'smooth', sharpAngleDeg: BENCH_SHARP_ANGLE_DEG });
     if (!res.ok) throw res.error;
     return res.value;
   });
@@ -774,8 +847,8 @@ function runComposableProtoBevelArrayPoints(modelingMod, iter) {
       .unwrapUvs({ mode: 'auto', resolution: 512, paddingPx: 2 });
     const res = solid.toMeshAsset({
       key: 'prop-batch-64-proto-array-points',
-      normals: 'weighted',
-      sharpAngleDeg: 35,
+      normals: 'smooth',
+      sharpAngleDeg: BENCH_SHARP_ANGLE_DEG,
     });
     if (!res.ok) throw res.error;
     return res.value;
@@ -802,7 +875,11 @@ function runComposableBatchedProp64(modelingMod, iter) {
       .cylinder([0.08, 0.1], h, { segments: 16, at: offsets })
       .bevel('top', { width: 0.015, segments: 2 })
       .unwrapUvs({ mode: 'auto', resolution: 512, paddingPx: 2 });
-    const res = solid.toMeshAsset({ key: 'prop-batch-64-at', normals: 'weighted', sharpAngleDeg: 35 });
+    const res = solid.toMeshAsset({
+      key: 'prop-batch-64-at',
+      normals: 'smooth',
+      sharpAngleDeg: BENCH_SHARP_ANGLE_DEG,
+    });
     if (!res.ok) throw res.error;
     return res.value;
   });
@@ -868,7 +945,7 @@ function runLegacyScene(modelingMod, sceneName, iter) {
         depth: 0.24,
       });
       visor.transform(sel.all(), [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.08]);
-      dome.boolean('difference', visor);
+      dome.boolean('difference', visor, { tolerance: 1e-5 });
       const pods = track(model());
       pods.cylinder({
         radiusTop: podRadius,
@@ -932,7 +1009,7 @@ function runLegacyScene(modelingMod, sceneName, iter) {
     } else {
       throw new Error(`unknown scene: ${sceneName}`);
     }
-    const out = target.toMesh({ normals: { mode: 'weighted', angle: 35 } });
+    const out = target.toMesh({ normals: { mode: 'autoSmooth', angle: BENCH_SHARP_ANGLE_DEG } });
     if (!out.ok) throw out.error;
     return out.value.mesh;
   } finally {
@@ -1221,7 +1298,7 @@ function runCoreRegressions(wasm, stager, meter, readErrorFn, liveCountFn) {
     ),
     curvedLoftPanelLine: {
       status: 'not-in-core-abi',
-      reason: 'runtime-core solid ABI does not yet export a curved-loft groove/cutPanelLine operator',
+      reason: 'solid ABI does not yet export a curved-loft groove/cutPanelLine operator',
     },
     meshAssetUvInterleavedParity: runScopedRegression(wasm, liveCountFn, () =>
       checkMeshAssetUvInterleavedParity(wasm, stager, meter, readErrorFn),
@@ -1305,14 +1382,14 @@ function runComposablePass({ report, modelingLoaded, wasmSolidMod, coreBytes, sc
     fillSkippedScenes(report.scenes, sceneDefs, 'composable-ts', modelingLoaded.error ?? 'modelingScope not exported');
     return;
   }
-  const rawCore = wasmSolidMod.initModelingKernelSolidWasmSync(coreBytes);
+  const rawCore = wasmSolidMod.initModelingKernelWasmSync(coreBytes);
   const meter = createFfiMeter(rawCore);
-  const restore = installSingletonProxy(meter, 'solidCachedExports');
+  const restore = installSingletonProxy(meter, 'cachedExports');
   const liveCore = () => liveHandlesOf(rawCore);
   try {
     for (const scene of sceneDefs) {
       report.scenes[scene.name]['composable-ts'] = runMeasuredOrFail({
-        label: '@forgeax/engine-modeling composable Solid (core WASM)',
+        label: '@forgeax/engine-modeling composable Solid (unified WASM)',
         warmup: opts.warmup,
         runs: scene.runs,
         fn: (iter) => runComposableScene(modelingMod, scene.name, iter),
@@ -1346,14 +1423,19 @@ function runComposablePass({ report, modelingLoaded, wasmSolidMod, coreBytes, sc
   }
 }
 
-function runLegacyPass({ report, modelingLoaded, wasmFullMod, fullBytes, sceneDefs, opts, meshStatsOf }) {
+function runLegacyPass({ report, legacyLoaded, wasmFullMod, fullBytes, sceneDefs, opts, meshStatsOf }) {
   if (opts.skipLegacy) {
     fillSkippedScenes(report.scenes, sceneDefs, 'legacy-model', '--skip-legacy set');
     return;
   }
-  const modelingMod = modelingLoaded.mod;
-  if (!modelingMod || typeof modelingMod.model !== 'function') {
-    fillSkippedScenes(report.scenes, sceneDefs, 'legacy-model', modelingLoaded.error ?? 'model() not exported');
+  const legacyMod = legacyLoaded.mod;
+  if (!legacyMod || typeof legacyMod.model !== 'function') {
+    fillSkippedScenes(
+      report.scenes,
+      sceneDefs,
+      'legacy-model',
+      legacyLoaded.error ?? 'model() not exported from /edit dist',
+    );
     return;
   }
   const rawFull = wasmFullMod.initModelingKernelWasmSync(fullBytes);
@@ -1363,10 +1445,10 @@ function runLegacyPass({ report, modelingLoaded, wasmFullMod, fullBytes, sceneDe
   try {
     for (const scene of sceneDefs) {
       report.scenes[scene.name]['legacy-model'] = runMeasuredOrFail({
-        label: '@forgeax/engine-modeling legacy model()/sel (full WASM)',
+        label: '@forgeax/engine-modeling/edit legacy model()/sel (full WASM)',
         warmup: opts.warmup,
         runs: scene.runs,
-        fn: (iter) => runLegacyScene(modelingMod, scene.name, iter),
+        fn: (iter) => runLegacyScene(legacyMod, scene.name, iter),
         meter,
         liveCountFn: liveFull,
         statsOf: meshStatsOf,
@@ -1429,7 +1511,7 @@ function runGeometryPass({ report, geometryLoaded, sceneDefs, opts, meshStatsOf 
 
 function runRegressionsPass({ report, wasmSolidMod, coreBytes, opts }) {
   if (opts.skipRegressions) return;
-  const rawCore = wasmSolidMod.initModelingKernelSolidWasmSync(coreBytes);
+  const rawCore = wasmSolidMod.initModelingKernelWasmSync(coreBytes);
   const meter = createFfiMeter(rawCore);
   const stager = createStager(meter.proxy, meter);
   const liveCore = () => liveHandlesOf(rawCore);
@@ -1447,23 +1529,22 @@ function runRegressionsPass({ report, wasmSolidMod, coreBytes, opts }) {
   }
 }
 
-function runCoexistenceCheck({ modelingMod, wasmSolidMod, wasmFullMod, coreBytes, fullBytes }) {
-  if (
-    !modelingMod ||
-    typeof modelingMod.modelingScope !== 'function' ||
-    typeof modelingMod.model !== 'function'
-  ) {
-    return { status: 'skipped', reason: 'modeling dist not available' };
+function runCoexistenceCheck({ modelingMod, legacyMod, wasmSolidMod, wasmFullMod, coreBytes, fullBytes }) {
+  if (!modelingMod || typeof modelingMod.modelingScope !== 'function') {
+    return { status: 'skipped', reason: 'modeling root dist not available' };
   }
-  const rawCore = wasmSolidMod.initModelingKernelSolidWasmSync(coreBytes);
+  if (!legacyMod || typeof legacyMod.model !== 'function') {
+    return { status: 'skipped', reason: 'modeling /edit dist not available' };
+  }
+  const rawCore = wasmSolidMod.initModelingKernelWasmSync(coreBytes);
   const rawFull = wasmFullMod.initModelingKernelWasmSync(fullBytes);
   try {
-    const coreActive = Boolean(wasmSolidMod.getModelingKernelSolidWasm());
+    const coreActive = Boolean(wasmSolidMod.getModelingKernelWasm());
     const fullActive = Boolean(wasmFullMod.getModelingKernelWasm());
     const solidRes = modelingMod.modelingScope((m) =>
       m.box(1).bevel('top', { width: 0.05, segments: 1 }).unwrapUvs().toMeshAsset({ key: 'coex-core' }),
     );
-    const legacy = modelingMod.model();
+    const legacy = legacyMod.model();
     legacy.box({ size: [1, 1, 1] });
     legacy.uv.project({ mode: 'box', scale: 1 });
     const legacyRes = legacy.toMesh();
@@ -1478,6 +1559,77 @@ function runCoexistenceCheck({ modelingMod, wasmSolidMod, wasmFullMod, coreBytes
   } finally {
     wasmSolidMod.unloadModelingKernelWasm();
   }
+}
+
+function validateMeasuredOutput(label, output, failures) {
+  if (!output) {
+    failures.push(`${label}: missing mesh output stats`);
+    return;
+  }
+  if (!output.aabbFinite || !output.aabbMin?.every(Number.isFinite) || !output.aabbMax?.every(Number.isFinite)) {
+    failures.push(`${label}: non-finite AABB`);
+  }
+  if ((output.oobIndices ?? 0) > 0) failures.push(`${label}: ${output.oobIndices} out-of-bounds indices`);
+  if ((output.nonFiniteCoords ?? 0) > 0) failures.push(`${label}: ${output.nonFiniteCoords} non-finite coords`);
+  if ((output.vertices ?? 0) <= 0 || (output.triangles ?? 0) <= 0) {
+    failures.push(`${label}: empty mesh (${output.vertices} verts, ${output.triangles} tris)`);
+  }
+}
+
+function collectSceneFailures(scenes, opts, failures) {
+  for (const [sceneName, paths] of Object.entries(scenes)) {
+    for (const [pathName, entry] of Object.entries(paths)) {
+      const label = `scene ${sceneName}/${pathName}`;
+      if (entry.status === 'fail') {
+        failures.push(`${label}: fail (${entry.error ?? entry.reason ?? 'unknown'})`);
+      } else if (entry.status === 'skipped' && !(opts.skipLegacy && pathName === 'legacy-model')) {
+        failures.push(`${label}: skipped (${entry.reason ?? 'unknown'})`);
+      } else if (entry.status === 'ok') {
+        validateMeasuredOutput(label, entry.output, failures);
+      }
+    }
+  }
+}
+
+function collectRegressionFailures(regressions, opts, failures) {
+  const entries = Object.entries(regressions);
+  if (!opts.skipRegressions && entries.length === 0) {
+    failures.push('regressions: expected core regression checks to run');
+    return;
+  }
+  for (const [name, reg] of entries) {
+    const label = `regression ${name}`;
+    if (reg.status === 'fail' || reg.status === 'skipped') {
+      failures.push(`${label}: ${reg.status} (${reg.error ?? reg.reason ?? 'unknown'})`);
+    }
+    if (reg.liveAfter !== undefined && reg.liveAfter !== 0) {
+      failures.push(`${label}: live handle leak (${reg.liveAfter})`);
+    }
+    if (reg.aabbFinite === false) failures.push(`${label}: non-finite AABB`);
+    if ((reg.oobIndices ?? 0) > 0) failures.push(`${label}: ${reg.oobIndices} out-of-bounds indices`);
+  }
+}
+
+function collectBenchmarkFailures(report, opts) {
+  const failures = [];
+  if (report.finalLiveHandles.core !== 0) {
+    failures.push(`finalLiveHandles.core=${report.finalLiveHandles.core}`);
+  }
+  if (report.finalLiveHandles.full !== 0) {
+    failures.push(`finalLiveHandles.full=${report.finalLiveHandles.full}`);
+  }
+  if (report.parityCheck?.status !== 'pass') {
+    failures.push(`parityCheck: ${report.parityCheck?.status ?? 'missing'} (${report.parityCheck?.error ?? report.parityCheck?.reason ?? 'unknown'})`);
+  }
+  if (
+    report.coexistence?.status === 'fail' ||
+    (report.coexistence?.status === 'skipped' && !opts.skipLegacy)
+  ) {
+    failures.push(`coexistence: ${report.coexistence.status} (${report.coexistence.error ?? report.coexistence.reason ?? 'unknown'})`);
+  }
+  collectSceneFailures(report.scenes, opts, failures);
+  collectRegressionFailures(report.regressions, opts, failures);
+  return failures;
 }
 
 function formatSummaryEntry(entry) {
@@ -1510,6 +1662,8 @@ function buildBenchmarkSummary(report, opts) {
         Object.fromEntries(Object.entries(paths).map(([p, e]) => [p, formatSummaryEntry(e)])),
       ]),
     ),
+    normalConfig: report.normalConfig,
+    parityCheck: report.parityCheck?.status ?? 'missing',
     regressions: Object.fromEntries(Object.entries(report.regressions).map(([k, v]) => [k, v.status])),
     coexistence: report.coexistence,
   };
@@ -1520,6 +1674,7 @@ async function main() {
   const coreBytes = readFileSync(CORE_WASM_PATH);
   const fullBytes = readFileSync(FULL_WASM_PATH);
   const modelingLoaded = await tryImportDist(MODELING_DIST);
+  const legacyLoaded = await tryImportDist(MODELING_EDIT_DIST);
   const geometryLoaded = await tryImportDist(GEOMETRY_DIST);
   const wasmSolidMod = await import(pathToFileURL(WASM_SOLID_NODE).href);
   const wasmFullMod = await import(pathToFileURL(WASM_FULL_NODE).href);
@@ -1538,23 +1693,37 @@ async function main() {
       loadAverage: round(loadavg()[0] ?? 0, 2),
       gcExposed: typeof globalThis.gc === 'function',
     },
+    normalConfig: {
+      composable: { normals: 'smooth', sharpAngleDeg: BENCH_SHARP_ANGLE_DEG },
+      legacy: { mode: 'autoSmooth', angle: BENCH_SHARP_ANGLE_DEG },
+      note: 'Legacy weighted mode omits angle; smooth/autoSmooth aligns sharp angle cutoff until single-exporter parity lands.',
+    },
     coldLoad: {
       coreWasmBytes: coreBytes.byteLength,
       coreWasmMs: measureColdWasm(coreBytes, 'core'),
       fullWasmBytes: fullBytes.byteLength,
       fullWasmMs: measureColdWasm(fullBytes, 'full'),
     },
+    parityCheck: verifyBoxStatsParity(geometryLoaded.mod),
     scenes: { 'bracket-bevel-bolts': {}, 'helmet-parametric': {}, 'prop-batch-64': {} },
     regressions: {},
     finalLiveHandles: { core: 0, full: 0 },
   };
-  const meshStatsOf = (mesh) => measureIndexedTriangles(extractPositionsFromMeshAsset(mesh), mesh.indices);
+  const meshStatsOf = (mesh) =>
+    measureIndexedTriangles(extractPositionsFromMeshAsset(mesh, geometryLoaded.mod), mesh.indices);
 
   runComposablePass({ report, modelingLoaded, wasmSolidMod, coreBytes, sceneDefs, opts, meshStatsOf });
-  runLegacyPass({ report, modelingLoaded, wasmFullMod, fullBytes, sceneDefs, opts, meshStatsOf });
+  runLegacyPass({ report, legacyLoaded, wasmFullMod, fullBytes, sceneDefs, opts, meshStatsOf });
   runGeometryPass({ report, geometryLoaded, sceneDefs, opts, meshStatsOf });
   runRegressionsPass({ report, wasmSolidMod, coreBytes, opts });
-  report.coexistence = runCoexistenceCheck({ modelingMod: modelingLoaded.mod, wasmSolidMod, wasmFullMod, coreBytes, fullBytes });
+  report.coexistence = runCoexistenceCheck({
+    modelingMod: modelingLoaded.mod,
+    legacyMod: legacyLoaded.mod,
+    wasmSolidMod,
+    wasmFullMod,
+    coreBytes,
+    fullBytes,
+  });
 
   mkdirSync(dirname(opts.out), { recursive: true });
   writeFileSync(opts.out, `${JSON.stringify(report, null, 2)}\n`);
@@ -1563,7 +1732,9 @@ async function main() {
     writeFileSync(opts.html, renderHtmlReport(report));
   }
   process.stdout.write(`${JSON.stringify(buildBenchmarkSummary(report, opts), null, 2)}\n`);
-  if (report.finalLiveHandles.core !== 0 || report.finalLiveHandles.full !== 0 || report.coexistence?.status === 'fail') {
+  const failures = collectBenchmarkFailures(report, opts);
+  if (failures.length > 0) {
+    process.stderr.write(`benchmark gate failed (${failures.length}):\n${failures.map((f) => `- ${f}`).join('\n')}\n`);
     process.exit(1);
   }
 }

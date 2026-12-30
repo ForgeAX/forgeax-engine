@@ -1,10 +1,11 @@
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
-import { dirname, extname, resolve } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { dirname, extname, posix, resolve } from 'node:path';
+import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib';
 import { type Plugin, build as viteBuild } from 'vite';
 import { launchChromiumBrowser } from '../chromium-sandbox.js';
+import { readDeliveryDocument } from '../delivery-documents.js';
 import { collectDistManifest, mediaType, writeDistManifest } from '../dist.js';
 import { isFilesystemPathWithin, sortedFilePaths } from '../filesystem-path.js';
 import { createViteConfig } from '../host.js';
@@ -43,6 +44,8 @@ import type {
   ModularityMriReport,
   MriCategory,
   MriFileEntry,
+  MriModuleContribution,
+  MriRepeatedUrlEntry,
   MriRuntimeReport,
   MriWasmFileReport,
 } from './types.js';
@@ -165,8 +168,51 @@ const FILE_CATEGORY_BY_EXT: ReadonlyMap<string, MriCategory> = new Map<string, M
   ['.zst', 'asset'],
 ]);
 
-function classifyFileCategory(path: string): MriCategory {
-  return FILE_CATEGORY_BY_EXT.get(extname(path).toLowerCase()) ?? 'other';
+const COMPRESSION_SUFFIX_PATTERN = /\.(?:br|gz)$/i;
+const SHADER_MANIFEST_PATTERN = /(?:^|\/)shaders\/manifest\.json$/i;
+
+/** Classify an emitted artifact path by inner extension (stripping `.br`/`.gz`) and shader manifest convention. */
+export function classifyFileCategory(path: string): MriCategory {
+  const normalized = path.replace(/\\/g, '/').replace(COMPRESSION_SUFFIX_PATTERN, '');
+  if (SHADER_MANIFEST_PATTERN.test(normalized)) return 'shader';
+  return FILE_CATEGORY_BY_EXT.get(extname(normalized).toLowerCase()) ?? 'other';
+}
+
+function decodeWasmBytesForSections(relPath: string, bytes: Uint8Array): Uint8Array {
+  const lower = relPath.toLowerCase();
+  try {
+    if (lower.endsWith('.br')) return brotliDecompressSync(bytes);
+    if (lower.endsWith('.gz')) return gunzipSync(bytes);
+  } catch {
+    return bytes;
+  }
+  return bytes;
+}
+
+/** Collect top repeated URLs (count >= 2) sorted by wasted/repeated raw bytes descending. */
+export function summarizeRepeatedUrls(
+  stats: ReadonlyMap<
+    string,
+    { readonly count: number; readonly unitBytes: number; readonly totalRawBytes: number }
+  >,
+  limit = 12,
+): readonly MriRepeatedUrlEntry[] {
+  const entries: MriRepeatedUrlEntry[] = [];
+  for (const [url, row] of stats) {
+    if (row.count < 2) continue;
+    entries.push({
+      url,
+      count: row.count,
+      unitBytes: row.unitBytes,
+      totalRawBytes: row.totalRawBytes,
+      repeatedRawBytes: Math.max(0, row.totalRawBytes - row.unitBytes),
+    });
+  }
+  entries.sort(
+    (a, b) =>
+      b.repeatedRawBytes - a.repeatedRawBytes || b.count - a.count || a.url.localeCompare(b.url),
+  );
+  return entries.slice(0, limit);
 }
 
 async function discoverKnownEnginePackages(projectRoot: string): Promise<readonly string[]> {
@@ -213,7 +259,10 @@ async function prepareAnalysisOutput(
 ): Promise<void> {
   if (target === 'wechat') {
     const { writeWechatProject, verifyWechatPackageBudget } = await import('../build/wechat.js');
-    await writeWechatProject(facts, { root: facts.root, target, base, outDir }, outDir);
+    await writeWechatProject(facts, { root: facts.root, target, base, outDir }, outDir, {
+      brotliQuality: 4,
+      skipBinCompression: true,
+    });
     await writeDistManifest(facts, base, outDir, target);
     await verifyWechatPackageBudget(outDir);
     return;
@@ -226,11 +275,183 @@ async function prepareAnalysisOutput(
   });
 }
 
+interface PackIndexRowMeta {
+  readonly name?: string;
+  readonly kind?: string;
+  readonly sourcePath?: string;
+}
+
+function readPackIndexMetaByGuid(raw: unknown): ReadonlyMap<string, PackIndexRowMeta> {
+  const byGuid = new Map<string, PackIndexRowMeta>();
+  if (!Array.isArray(raw)) return byGuid;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (typeof row.guid !== 'string') continue;
+    byGuid.set(row.guid, {
+      ...(typeof row.name === 'string' && row.name.length > 0 ? { name: row.name } : {}),
+      ...(typeof row.kind === 'string' && row.kind.length > 0 ? { kind: row.kind } : {}),
+      ...(typeof row.sourcePath === 'string' && row.sourcePath.length > 0
+        ? { sourcePath: row.sourcePath }
+        : {}),
+    });
+  }
+  return byGuid;
+}
+
+function resolveBundleArtifactPath(
+  packRelPath: string,
+  descriptorPath: string,
+): string | undefined {
+  const normalizedPack = packRelPath.replace(/\\/g, '/');
+  const normalizedDesc = descriptorPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const joined = descriptorPath.startsWith('/')
+    ? posix.normalize(normalizedDesc)
+    : posix.normalize(posix.join(posix.dirname(normalizedPack), normalizedDesc));
+  if (!joined.startsWith('assets/bundles/') || !joined.endsWith('.bin')) return undefined;
+  return joined;
+}
+
+function labelPackAsset(
+  asset: Record<string, unknown>,
+  meta: PackIndexRowMeta | undefined,
+  artifactKey: string,
+): string {
+  const guid = typeof asset.guid === 'string' ? asset.guid : undefined;
+  const display =
+    (typeof asset.name === 'string' && asset.name.length > 0 ? asset.name : undefined) ??
+    meta?.name ??
+    (typeof asset.sourcePath === 'string' && asset.sourcePath.length > 0
+      ? asset.sourcePath
+      : undefined) ??
+    meta?.sourcePath ??
+    (guid ? guid.slice(0, 8) : 'asset');
+  const kind =
+    (typeof asset.kind === 'string' && asset.kind.length > 0 ? asset.kind : undefined) ??
+    meta?.kind ??
+    'asset';
+  return `${display} [${kind}:${artifactKey}]`;
+}
+
+function extractPackAssets(doc: unknown): readonly Record<string, unknown>[] {
+  if (!doc || typeof doc !== 'object') return [];
+  const root = doc as { assets?: unknown; pack?: { assets?: unknown } };
+  const list = Array.isArray(root.assets)
+    ? root.assets
+    : Array.isArray(root.pack?.assets)
+      ? root.pack.assets
+      : [];
+  return list.filter((item): item is Record<string, unknown> =>
+    Boolean(item && typeof item === 'object'),
+  );
+}
+
+function readBundleWindow(
+  packRelPath: string,
+  descValue: unknown,
+): { readonly bundlePath: string; readonly offset: number; readonly rawBytes: number } | undefined {
+  if (!descValue || typeof descValue !== 'object') return undefined;
+  const desc = descValue as {
+    path?: unknown;
+    byteLength?: unknown;
+    byteRange?: { offset?: unknown; length?: unknown };
+  };
+  if (typeof desc.path !== 'string') return undefined;
+  const bundlePath = resolveBundleArtifactPath(packRelPath, desc.path);
+  if (!bundlePath) return undefined;
+  const range = desc.byteRange;
+  const rawBytes =
+    typeof range?.length === 'number'
+      ? range.length
+      : typeof desc.byteLength === 'number'
+        ? desc.byteLength
+        : 0;
+  if (rawBytes <= 0) return undefined;
+  return {
+    bundlePath,
+    offset: typeof range?.offset === 'number' ? range.offset : -1,
+    rawBytes,
+  };
+}
+
+function recordBundleAssetEntries(
+  packRelPath: string,
+  doc: unknown,
+  metaByGuid: ReadonlyMap<string, PackIndexRowMeta>,
+  seenWindows: Set<string>,
+  byBundle: Map<string, MriModuleContribution[]>,
+): void {
+  for (const asset of extractPackAssets(doc)) {
+    const artifacts = asset.artifacts;
+    if (!artifacts || typeof artifacts !== 'object') continue;
+    const meta = typeof asset.guid === 'string' ? metaByGuid.get(asset.guid) : undefined;
+    for (const [artifactKey, descValue] of Object.entries(artifacts as Record<string, unknown>)) {
+      const win = readBundleWindow(packRelPath, descValue);
+      if (!win) continue;
+      const windowKey = `${win.bundlePath}\0${win.offset}\0${win.rawBytes}`;
+      if (seenWindows.has(windowKey)) continue;
+      seenWindows.add(windowKey);
+      const list = byBundle.get(win.bundlePath) ?? [];
+      list.push({ id: labelPackAsset(asset, meta, artifactKey), rawBytes: win.rawBytes });
+      byBundle.set(win.bundlePath, list);
+    }
+  }
+}
+
+/**
+ * Resolve top-5 logical packaged asset entries per `assets/bundles/<sha>.bin`
+ * from `pack-index.json` and `*.runtime-pack.json` manifests inside `outDir`.
+ */
+export async function collectBundleTopAssets(
+  outDir: string,
+  relPaths: readonly string[],
+): Promise<ReadonlyMap<string, readonly MriModuleContribution[]>> {
+  const hasPackIndex = relPaths.includes('pack-index.json');
+  const packFiles = relPaths.filter((path) => path.endsWith('.runtime-pack.json'));
+  if (!hasPackIndex && packFiles.length === 0) return new Map();
+
+  let metaByGuid: ReadonlyMap<string, PackIndexRowMeta> = new Map();
+  if (hasPackIndex) {
+    try {
+      const parsed = JSON.parse(
+        await readDeliveryDocument(resolve(outDir, 'pack-index.json')),
+      ) as unknown;
+      metaByGuid = readPackIndexMetaByGuid(parsed);
+    } catch {
+      metaByGuid = new Map();
+    }
+  }
+
+  const seenWindows = new Set<string>();
+  const byBundle = new Map<string, MriModuleContribution[]>();
+  for (const packRel of packFiles) {
+    try {
+      const doc = JSON.parse(await readDeliveryDocument(resolve(outDir, packRel))) as unknown;
+      recordBundleAssetEntries(packRel, doc, metaByGuid, seenWindows, byBundle);
+    } catch {
+      // Ignore unreadable individual pack manifests and continue mapping valid bundles.
+    }
+  }
+
+  const topByBundle = new Map<string, readonly MriModuleContribution[]>();
+  for (const [bundlePath, entries] of byBundle) {
+    topByBundle.set(
+      bundlePath,
+      entries
+        .slice()
+        .sort((a, b) => b.rawBytes - a.rawBytes || a.id.localeCompare(b.id))
+        .slice(0, 5),
+    );
+  }
+  return topByBundle;
+}
+
 async function collectDiskArtifacts(outDir: string): Promise<{
   readonly files: readonly MriFileEntry[];
   readonly wasm: readonly MriWasmFileReport[];
 }> {
   const paths = await sortedFilePaths(outDir);
+  const bundleTopAssets = await collectBundleTopAssets(outDir, paths);
   const files: MriFileEntry[] = [];
   const wasm: MriWasmFileReport[] = [];
 
@@ -239,14 +460,17 @@ async function collectDiskArtifacts(outDir: string): Promise<{
     const rawBytes = bytes.byteLength;
     const gzipBytes = gzipSync(bytes, { level: 9 }).byteLength;
     const category = classifyFileCategory(relPath);
+    const normalizedRel = relPath.replace(/\\/g, '/');
+    const topAssets = bundleTopAssets.get(normalizedRel);
     files.push({
       path: relPath,
       category,
       rawBytes,
       gzipBytes,
+      ...(topAssets && topAssets.length > 0 ? { topModules: topAssets } : {}),
     });
     if (category === 'wasm') {
-      const sections = parseWasmSections(bytes);
+      const sections = parseWasmSections(decodeWasmBytesForSections(relPath, bytes));
       wasm.push({
         path: relPath,
         rawBytes,
@@ -266,12 +490,37 @@ function normalizeUrlBase(base: string): string {
   return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
 }
 
+function isMissingBrowserExecutableError(cause: unknown): boolean {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return /Executable doesn't exist|Browser was not found|Failed to launch.*chromium/i.test(message);
+}
+
+async function launchProbeBrowser(): Promise<Awaited<ReturnType<typeof launchChromiumBrowser>>> {
+  const args = [
+    '--enable-unsafe-webgpu',
+    '--ignore-gpu-blocklist',
+    '--disable-features=MacAppCodeSignClone',
+  ];
+  const explicitExecutable = process.env.FORGEAX_BROWSER_EXECUTABLE;
+  if (explicitExecutable) {
+    return launchChromiumBrowser({ headless: true, executablePath: explicitExecutable, args });
+  }
+  try {
+    return await launchChromiumBrowser({ headless: true, args });
+  } catch (cause) {
+    if (!isMissingBrowserExecutableError(cause)) throw cause;
+    const channel = process.env.FORGEAX_CHROME_CHANNEL ?? 'chrome';
+    return launchChromiumBrowser({ headless: true, channel, args });
+  }
+}
+
 async function probeBrowserRuntime(outDir: string, base: string): Promise<MriRuntimeReport> {
   const resolvedOut = resolve(outDir);
   const normalizedBase = normalizeUrlBase(base);
   let bootWireRawBytes = 0;
   let bootWireGzipBytes = 0;
   let requestCount = 0;
+  const urlStats = new Map<string, { count: number; unitBytes: number; totalRawBytes: number }>();
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
 
@@ -282,7 +531,8 @@ async function probeBrowserRuntime(outDir: string, base: string): Promise<MriRun
       pathname = `/${pathname.slice(normalizedBase.length)}`;
     }
     if (pathname === '/' || pathname.endsWith('/')) pathname = `${pathname}index.html`;
-    const candidate = resolve(resolvedOut, pathname.replace(/^\/+/, ''));
+    const relKey = pathname.replace(/^\/+/, '');
+    const candidate = resolve(resolvedOut, relKey);
     if (!isFilesystemPathWithin(resolvedOut, candidate)) {
       res.writeHead(403);
       res.end();
@@ -299,6 +549,17 @@ async function probeBrowserRuntime(outDir: string, base: string): Promise<MriRun
       bootWireRawBytes += bytes.byteLength;
       bootWireGzipBytes += gzipSync(bytes, { level: 9 }).byteLength;
       requestCount += 1;
+      const existing = urlStats.get(relKey);
+      if (existing) {
+        existing.count += 1;
+        existing.totalRawBytes += bytes.byteLength;
+      } else {
+        urlStats.set(relKey, {
+          count: 1,
+          unitBytes: bytes.byteLength,
+          totalRawBytes: bytes.byteLength,
+        });
+      }
       res.writeHead(200, {
         'Content-Type': mediaType(candidate),
         'Content-Length': bytes.byteLength,
@@ -330,7 +591,7 @@ async function probeBrowserRuntime(outDir: string, base: string): Promise<MriRun
 
   let browser: Awaited<ReturnType<typeof launchChromiumBrowser>> | undefined;
   try {
-    browser = await launchChromiumBrowser({ headless: true });
+    browser = await launchProbeBrowser();
     const context = await browser.newContext();
     const page = await context.newPage();
     page.on('console', (message) => {
@@ -365,12 +626,14 @@ async function probeBrowserRuntime(outDir: string, base: string): Promise<MriRun
       })
       .catch(() => undefined);
     await context.close();
+    const repeatedUrls = summarizeRepeatedUrls(urlStats);
     return {
       bootWireRawBytes,
       bootWireGzipBytes,
       requestCount,
       consoleErrors,
       pageErrors,
+      ...(repeatedUrls.length > 0 ? { repeatedUrls } : {}),
       ...(pluginTree === undefined ? {} : { pluginTree }),
     };
   } finally {

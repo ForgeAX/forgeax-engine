@@ -200,8 +200,6 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     files: Object.freeze([
       'modeling_kernel.wasm',
       'modeling_kernel.wasm.gz',
-      'modeling_kernel_core.wasm',
-      'modeling_kernel_core.wasm.gz',
       'modeling_kernel_poly.wasm',
       'modeling_kernel_poly.wasm.gz',
       'generated/modeling-kernel-abi.d.ts',
@@ -606,6 +604,7 @@ export async function writePackageArchive(root, path, options = {}) {
  * from consumer game packages to keep project-local skills focused and lightweight.
  */
 export const CONSUMER_EXCLUDED_SKILLS = new Set([
+  'forgeax-engine-code-review',
   'forgeax-engine-debug',
   'forgeax-engine-evolve',
   'forgeax-engine-performance',
@@ -620,7 +619,7 @@ export function filterConsumerCapabilities(capabilities) {
   return capabilities.filter(
     ({ name, form }) =>
       form !== 'test-experimental' &&
-      !/^(?:SDK |URP\/HDRP parity|Verified Candidate|Concurrent focused npm publish|Maintenance CLI)/.test(
+      !/^(?:SDK |Forward\/deferred parity|Verified Candidate|Concurrent focused npm publish|Maintenance CLI)/.test(
         name,
       ),
   );

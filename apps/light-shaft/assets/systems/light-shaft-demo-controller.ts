@@ -1,7 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import type { World } from '@forgeax/engine/ecs';
 import {
-  ANTIALIAS_FXAA, ANTIALIAS_MSAA, ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TSR,
+  ANTIALIAS_FXAA, ANTIALIAS_MSAA, ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TEMPORAL_UPSCALER,
   Atmosphere, Camera, CAMERA_EXPOSURE_MODE_AUTO, CAMERA_EXPOSURE_MODE_MANUAL,
   DEFAULT_STANDARD_PROFILE, DirectionalLight, Fog,
   VolumetricFog, VolumetricFogSamplingValue, type Renderer,
@@ -31,7 +31,7 @@ const ANTIALIAS_CODE: Record<AntialiasMode, number> = {
   fxaa: ANTIALIAS_FXAA,
   msaa: ANTIALIAS_MSAA,
   taa: ANTIALIAS_TAA,
-  tsr: ANTIALIAS_TSR,
+  'temporal-upscaler': ANTIALIAS_TEMPORAL_UPSCALER,
 };
 
 import { resolveRenderQualityBudgets } from '@forgeax/engine/render-kernel';
@@ -284,8 +284,8 @@ export function createDemoController(
         applyAntialias('taa');
         updateProfile(renderPath, {}, 1);
         break;
-      case 'tsr-75':
-        applyAntialias('tsr');
+      case 'upscaler-75':
+        applyAntialias('temporal-upscaler');
         updateProfile(renderPath, {}, 0.75);
         break;
       case 'fxaa-75':

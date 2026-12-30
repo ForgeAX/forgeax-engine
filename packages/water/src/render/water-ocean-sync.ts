@@ -1,7 +1,4 @@
-// SI-metric ECS synchronization for OceanFFT subsystem:
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Public/FFTOceanPatchSubsystem.h:15-36
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/FFTOceanPatchSubsystem.cpp:25-138
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp:82-90, 745-753
+// SI-metric ECS synchronization for on-demand GPU spectral ocean FFT synthesis.
 
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
@@ -28,7 +25,7 @@ import {
 
 export { WATER_OCEAN_FFT_RESOURCE, type WaterOceanFftWorldConfig, type WaterOceanFftWorldState };
 
-/** Default  Grid2D_OceanPatch world config in SI units (m, m/s, m/s^2). */
+/** Default spectral ocean normal-patch world configuration in SI units (m, m/s, m/s^2). */
 export const OCEAN_PATCH_WORLD_CONFIG: WaterOceanFftWorldConfig = Object.freeze({
   fftResolution: OCEAN_PATCH_DEFAULTS.fftResolution,
   domainLengthM: OCEAN_PATCH_DEFAULTS.domainLengthM,
@@ -220,9 +217,9 @@ function resolveWaterAdvancedRecipeDemand(
 }
 
 /**
- * Lazy on-demand GPU OceanFFT synchronizer for OceanFFT subsystem::GetOceanNormalRT
- * (FFTOceanPatchSubsystem.cpp:89-138): allocates zero GPU resources until an active OceanPatch consumer
- * exists, guards against duplicate same-frame advancement, and degrades cleanly on non-compute RHI tiers.
+ * Lazy on-demand GPU spectral ocean FFT synchronizer: allocates zero GPU resources until an active
+ * ocean patch consumer exists, prevents duplicate same-frame advancement, and degrades cleanly on
+ * non-compute RHI tiers.
  */
 export class EcsWaterOceanSync {
   private readonly featureName: string;

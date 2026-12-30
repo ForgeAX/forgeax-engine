@@ -244,6 +244,18 @@
         "pullChain": { "$ref": "#/$defs/pullChain" }
       }
     },
+    "repeatedUrlEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "count", "unitBytes", "totalRawBytes", "repeatedRawBytes"],
+      "properties": {
+        "url": { "type": "string", "minLength": 1 },
+        "count": { "type": "integer", "minimum": 2 },
+        "unitBytes": { "type": "integer", "minimum": 0 },
+        "totalRawBytes": { "type": "integer", "minimum": 0 },
+        "repeatedRawBytes": { "type": "integer", "minimum": 0 }
+      }
+    },
     "runtimeReport": {
       "type": "object",
       "additionalProperties": false,
@@ -265,6 +277,10 @@
         "pageErrors": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "repeatedUrls": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/repeatedUrlEntry" }
         },
         "pluginTree": {},
         "renderPasses": {

@@ -18,10 +18,10 @@ const WATER_TAP2_DIVISOR: f32 = 1.236094;
 const WATER_TAP1_OFFSET: vec2<f32> = vec2<f32>(0.4181, 0.3548);
 const WATER_TAP2_OFFSET: vec2<f32> = vec2<f32>(0.864861, 0.148384);
 const WATER_FAR_FRESNEL_BASE_REFLECT: f32 = 0.04;
-// SampleFluidSimulation (@ 0x1f25d FluidsimFlowDensity = 0.25, @ 0x1f3a2 SimFlowmapSpeed = 1.5 -> 0.75 half-cycles/s)
+// Shallow-water simulation flowmap density (s/m) and advection cycle frequency (half-cycles/s).
 const WATER_FLUID_SIM_FLOW_DENSITY: f32 = 0.25;
 const WATER_FLUID_SIM_FLOWMAP_HALF_CYCLE_HZ: f32 = 0.75;
-// BeachFoam (@ 0x2748d): Foam Scattering Mip = 8.0
+// Blurred foam scattering mip level.
 const WATER_FOAM_SCATTERING_MIP_LEVEL: f32 = 8.0;
 
 struct WaterScreenDerivatives {
@@ -44,8 +44,7 @@ struct WaterFoamResult {
   normalYUp: vec3<f32>,
 };
 
-// MaterialTemplate:2464-2471 — MaterialExpressionSkyAtmosphereDistantLightScatteredLuminance (GetViewDistanceSkyLightColor).
-// Returns vec3(0.0) in pitch-black night scenes so BeachFoam never glows unlit in the dark.
+// Spherical-mean distant sky scattered luminance; returns vec3(0.0) in dark night scenes so foam never glows unlit.
 fn evaluateDistantSkyScatteredLuminance() -> vec3<f32> {
 #if SLW_KERNEL_4BGL_LOWERING == true
   return slwDistantSkyScatteredLuminance();
@@ -54,14 +53,14 @@ fn evaluateDistantSkyScatteredLuminance() -> vec3<f32> {
 #endif
 }
 
-// UMaterialExpressionFresnel::Compile (MaterialExpressions.cpp:11936-11953)
-fn evaluateUeFresnel(nDotV: f32, exponent: f32, baseReflectFraction: f32) -> f32 {
+// Schlick-style grazing Fresnel falloff: (1 - N.V)^exponent * (1 - base) + base.
+fn evaluateSchlickFresnelPower(nDotV: f32, exponent: f32, baseReflectFraction: f32) -> f32 {
   let oneMinusCos = max(abs(1.0 - max(0.0, nDotV)), 1e-4);
   return pow(oneMinusCos, max(exponent, 1e-4)) * (1.0 - baseReflectFraction) + baseReflectFraction;
 }
 
-// BlendAngleCorrectedNormals adapted 1:1 from Z-up (x, y, z) to ForgeaX RH Y-up (x, y_up, z):
-// swizzle Y-up -> Z-up (n.x, n.z, n.y), blend RNM, swizzle back to Y-up.
+// Reoriented Normal Mapping (RNM) detail-normal blend in ForgeaX RH Y-up coordinates:
+// reorients detailNormalYUp onto baseNormalYUp around the +Y up axis.
 fn blendAngleCorrectedNormalsYUp(baseNormalYUp: vec3<f32>, detailNormalYUp: vec3<f32>) -> vec3<f32> {
   let bZUp = vec3<f32>(baseNormalYUp.x, baseNormalYUp.z, baseNormalYUp.y + 1.0);
   let dZUp = vec3<f32>(-detailNormalYUp.x, -detailNormalYUp.z, detailNormalYUp.y);
@@ -74,7 +73,7 @@ fn blendAngleCorrectedNormalsYUp(baseNormalYUp: vec3<f32>, detailNormalYUp: vec3
   return vec3<f32>(nZUp.x, nZUp.z, nZUp.y);
 }
 
-// CheapContrast Export[0..10] + HeightLerp Export[0..18]
+// Linear contrast expansion around 0.5 and height-modulated mask transition.
 fn evaluateCheapContrast(value: f32, contrast: f32) -> f32 {
   return clamp(mix(0.0 - contrast, 1.0 + contrast, value), 0.0, 1.0);
 }
@@ -84,14 +83,13 @@ fn evaluateHeightLerp(transitionPhase: f32, heightTexture: f32, contrast: f32) -
   return WaterHeightLerpOutput(evaluateCheapContrast(rawAlpha, contrast), rawAlpha);
 }
 
-// ShadingCommon:122-131 — DielectricSpecularToF0 (0.08 * Specular) & DielectricF0ToIor
+// Maps dielectric specular [0, 1] -> F0 = 0.08 * specular -> physical IOR via F0 = ((n-1)/(n+1))^2.
 fn dielectricSpecularToPhysicalIor(specular: f32) -> f32 {
   let fZero = clamp(0.08 * max(specular, 0.0), 0.0, 0.99);
   return 2.0 / (1.0 - sqrt(fZero)) - 1.0;
 }
 
-// WaterTextureWaves Exp[3, 5, 16, 19, 27..29] (V7-P1-05):
-// Strictly 3 active taps averaged by Divisor = 0.333333 (1/3); Tap 3 (Exp[30]) is disconnected dead code in .
+// Three-tap multi-scale panning detail-normal sample averaged by 1/3 to suppress tile repetition.
 fn sampleWaterTextureWaves3Tap(
   worldXZ: vec2<f32>,
   scaleM: f32,
@@ -128,7 +126,7 @@ fn sampleWaterTextureWaves3Tap(
   return (tapA + tapB + tapC) * WATER_INV_THREE;
 }
 
-// WaterTextureSurface: single 3-tap normal evaluation switching near/distant scale at waterDistantNormalOffsetM,
+// Multi-distance 3-tap detail normal blending between near and distant wave scales at waterDistantNormalOffsetM,
 // relying on hardware anisotropic mipmap filtering without sub-pixel derivative roughness inflation.
 fn evaluateWaterTextureSurfaceNormalYUp(
   worldXZ: vec2<f32>,
@@ -143,7 +141,7 @@ fn evaluateWaterTextureSurfaceNormalYUp(
   let farBlendAlpha = clamp((pixelDepthM - distantOffsetM) / distantLengthM, 0.0, 1.0);
 
   let planeNDotV = clamp(viewDirWS.y, 0.0, 1.0);
-  let farFresnel = evaluateUeFresnel(
+  let farFresnel = evaluateSchlickFresnelPower(
     planeNDotV,
     material.farNormalFresnelPower,
     WATER_FAR_FRESNEL_BASE_REFLECT,
@@ -161,7 +159,7 @@ fn evaluateWaterTextureSurfaceNormalYUp(
       worldXZ,
       material.nearWaterScaleM,
       timeSeconds,
-      1.0,
+      material.distantWaterSpeed,
       derivs,
     );
     let nearCenteredRG = nearTexSample.rg - vec2<f32>(0.5);
@@ -186,10 +184,9 @@ fn evaluateWaterTextureSurfaceNormalYUp(
   return normalize(mix(nearNormalYUp, farNormalYUp, farBlendAlpha));
 }
 
-// WaterRiverFlowmaps Exp[3, 9, 11, 18, 21, 29, 30, 36] (V7-P1-06):
-// Dual exponential depth density:
-// - .x = 1 - exp(-Density * (WaterDepth + DepthBias)) modulates advection flow velocity;
-// - .y = 1 - exp(-Density * WaterDepth) (WITHOUT DepthBias!) modulates flow detection fade at shallow riverbanks.
+// Dual-phase river flowmap normal evaluation with depth-modulated advection and unbiased bank detection:
+// - 1 - exp(-density * (waterDepth + depthBias)) modulates advection flow velocity;
+// - 1 - exp(-density * waterDepth) modulates flow detection fade at shallow riverbanks.
 fn evaluateWaterRiverFlowmapNormalYUp(
   worldXZ: vec2<f32>,
   waterDepthM: f32,
@@ -304,9 +301,8 @@ fn evaluateFrontFoamVolumeSampleR(worldPosM: vec3<f32>, invFrontScale: f32) -> f
   return clamp(0.75 + 0.22 * pow(combined, 0.72), 0.75, 0.97);
 }
 
-// BeachFoam Exp[61, 74, 98, 99, 118] + GerstnerWaveFunctions:117-130:
 // Per-fragment breaking threshold & leeward wake accumulation on unclamped signed horizontal
-// Jacobian convergence (C_signed, W_signed) -> pow(phase, FoamPower) * FoamBoost.
+// Jacobian convergence (C_signed, W_signed) -> pow(phase, foamPower) * foamBoost.
 fn computeGerstnerCrestFoamPhaseAndDriver(
   input: SingleLayerWaterSurfaceInput,
   activeBodyIndex: u32,
@@ -362,12 +358,12 @@ fn computeGerstnerCrestFoamPhaseAndDriver(
   return vec2<f32>(waveCrestPhase, clamp(waveFoamDriver, 0.0, 64.0));
 }
 
-// BeachFoam Exp[0..129] & SampleFluidSimulation Exp[56..86, 176..187]:
-// - Two-sided foam evaluation with TwoSidedSign normal orientation (Exp[11, 58, 69, 123]);
-// - Lagged WPO FoamAttachment 3D coordinate lerp (Exp[42]: mix(positionWS, originalPositionWS, FoamAttachment));
-// - Exact HeightLerp opacity/scattering & contact depth fade (Exp[28, 29, 41, 43, 46, 48, 50, 52, 53, 83]);
-// - Dual-phase flowmap-advected SampleFluidSimulation foam consuming SimulationFlowmapSpeed = 0.75 (Exp[82, 86, 185, 187]);
-// - SkyAtmosphereDistantLightScatteredLuminance modulation (Exp[60, 64, 113, 125]) so night scenes have 0 neon glow.
+// Evaluates shoreline, breaking-crest, and dynamic shallow-water simulation foam:
+// - Two-sided foam normal orientation;
+// - Foam-attachment blend between displaced and rest surface coordinates;
+// - Height-lerp opacity/scattering masks with contact depth fade;
+// - Dual-phase flowmap-advected shallow-water simulation foam;
+// - Distant sky scattered-luminance modulation so night scenes never emit unlit glow.
 fn evaluateWaterSurfaceFoam(
   input: SingleLayerWaterSurfaceInput,
   activeBodyIndex: u32,
@@ -382,16 +378,14 @@ fn evaluateWaterSurfaceFoam(
   let twoSidedSign = select(-1.0, 1.0, input.frontFacing);
   let rawThicknessM = input.sceneDepthWithoutWaterM - input.pixelDepthM;
 
-  //  Water_Material Exp[66, 67] (@ 0x14ce1..0x15043, StaticSwitchParameter 'Enable Ocean Foam',
-  // DefaultValue = false; overridden true only on Water_Material_Ocean @ 0x15b48, inherited false on
-  // Water_Material_CustomMesh @ 0x01c6c, Water_Material_Lake @ 0x15e9a, Water_Material_River):
-  // bypasses Exp[43] (BeachFoam) completely when <= 0.5 while preserving downstream Exp[27] (SampleFluidSimulation).
+  // Ocean shoreline/crest foam is gated by material.enableOceanFoam (1.0 on ocean, 0.0 on lake/river/custom/far-mesh)
+  // while preserving dynamic shallow-water simulation foam below.
   var foamOpacityMask = 0.0;
   var foamScatterMask = 0.0;
   var foamDetailXZ = vec2<f32>(0.0, 0.0);
 
   if (material.enableOceanFoam > 0.5) {
-    // BeachFoam Exp[28, 78]: Saturate(WaterBodyData.WaterDepth / DepthForDFFoam)
+    // Shallow-depth gate for obstacle/shoreline foam.
     let nonNegDepthM = max(mappedWaterDepthM, 0.0);
     let depthDfGate = clamp(nonNegDepthM / max(material.depthForDfFoamM, 1e-3), 0.0, 1.0);
     let foamDistSpanM = max(material.foamDistanceM, 1e-3);
@@ -411,7 +405,7 @@ fn evaluateWaterSurfaceFoam(
       obstacleGate;
     let shoreFoamDriver = max(shoreTerm, obstacleProximity);
 
-    // BeachFoam Exp[50, 61, 74]: max(WaveFoamDriver, ShoreDFFoamDriver)
+    // Combine wave-crest and shoreline foam drivers.
     let crest = computeGerstnerCrestFoamPhaseAndDriver(
       input,
       activeBodyIndex,
@@ -423,10 +417,10 @@ fn evaluateWaterSurfaceFoam(
     let oceanCrestDriver = crest.y;
     let baseDriver = clamp(max(oceanCrestDriver, shoreFoamDriver), 0.0, 64.0);
 
-    // BeachFoam Exp[29, 52, 83, 106, 115]: Saturate((SceneDepthWithoutWater - PixelDepth) / FoamDpethMin)
+    // Contact depth fade at thin water/geometry intersections.
     let contactDepthFade = clamp(rawThicknessM / max(material.foamDepthMinM, 1e-3), 0.0, 1.0);
 
-    // BeachFoam Exp[18, 30, 32, 42, 92, 127, 129]: Lerp(WorldPos_WPO, WorldPos_NoWPO, FoamAttachment)
+    // Blend between displaced and undisplaced world position according to foamAttachment.
     let attachAlpha = clamp(material.foamAttachment, 0.0, 1.0);
     let attachedFoamPosWS = mix(input.positionWS, input.originalPositionWS, attachAlpha);
     let attachedFoamXZ = attachedFoamPosWS.xz;
@@ -451,7 +445,7 @@ fn evaluateWaterSurfaceFoam(
       WATER_FOAM_SCATTERING_MIP_LEVEL,
     );
 
-    // BeachFoam Exp[0, 3, 8, 9, 34, 41, 43, 46, 48, 65, 80, 116]
+    // Blend macro tiled foam with 3D volumetric wave-front foam on breaking crests.
     let blendFactor = clamp(
       (waveCrestPhase - material.foamTextureBlendMin) / max(material.foamTextureBlendWidth, 1e-4),
       0.0,
@@ -477,8 +471,7 @@ fn evaluateWaterSurfaceFoam(
     foamDetailXZ = (macroSample.gb * 2.0 - vec2<f32>(1.0)) * material.foamNormalIntensity;
   }
 
-  // SampleFluidSimulation Exp[56, 57, 82, 86, 176, 185, 187]:
-  // Dual-phase flowmap-advected dynamic shallow-water foam driven by SimulationFlowmapSpeed (0.75).
+  // Dual-phase flowmap-advected dynamic shallow-water foam driven by simulationFlowmapSpeed.
   if (fluidFoam > 1e-5) {
     let invSimScale = 1.0 / max(material.simFoamScaleM, 1e-3);
     let baseSimUv = input.positionWS.xz * invSimScale;
@@ -525,8 +518,7 @@ fn evaluateWaterSurfaceFoam(
     );
   }
 
-  // BeachFoam Exp[2, 11, 44, 58, 59, 69, 123]:
-  // Normalize(vec3(InNormal.xz, FoamWaveNormalZ) * TwoSidedSign) + UnpackedFoamNormalXZ * FoamNormalIntensity.
+  // Combine oriented surface wave normal with unpacked foam micro-normal.
   let foamNormalYUp = normalize(
     vec3<f32>(
       (inNormalYUp.x + foamDetailXZ.x) * twoSidedSign,
@@ -535,8 +527,7 @@ fn evaluateWaterSurfaceFoam(
     ),
   );
 
-  // BeachFoam Exp[51, 60, 64, 86, 113, 125]:
-  // EmissiveColor = (FoamEmissive * Saturate(FoamOpacityMask * FoamOpacity)) * SkyAtmosphereDistantLightScatteredLuminance
+  // Sky-modulated foam emissive so sunlit foam catches sky bounce while dark night scenes stay unlit.
   let clampedFoamOpacity = clamp(foamOpacityMask * material.foamOpacity, 0.0, 1.0);
   let skyScatteredLuminance = evaluateDistantSkyScatteredLuminance();
   let foamEmissive = material.foamEmissive * clampedFoamOpacity * skyScatteredLuminance;
@@ -567,7 +558,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     input.eventRangeCount > 0u,
   );
 
-  // Water_FarMesh (@ 0x2488..0x2b28): FarMesh forces FixedZ & FixedWaterDepth without WaterInfo sampling.
+  // Horizon far-mesh ring evaluates fixed elevation and fixed depth without WaterInfo sampling.
 #ifdef SLW_KERNEL_4BGL_LOWERING
   let isFarMesh = (input.eventRangeCount & 2u) != 0u;
 #else
@@ -594,7 +585,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     viewLenSq > 1e-12,
   );
 
-  // 1. Base geometric normal (carries single-pass wave depth attenuation & transition WaveVelocityMask from VS)
+  // 1. Base geometric normal (carries single-pass wave depth attenuation & transition flow masking from VS)
   let geomLenSq = dot(input.geometricNormalWS, input.geometricNormalWS);
   var surfaceNormalYUp = select(
     vec3<f32>(0.0, 1.0, 0.0),
@@ -609,7 +600,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     1.0,
   );
 
-  // 2. WaterTextureSurface 3-tap detail normal (rg - 0.5 softened slope)
+  // 2. Multi-distance 3-tap detail normal (rg - 0.5 softened slope)
   let detailNormalYUp = evaluateWaterTextureSurfaceNormalYUp(
     input.positionWS.xz,
     input.pixelDepthM,
@@ -627,7 +618,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   }
   surfaceNormalYUp = blendAngleCorrectedNormalsYUp(surfaceNormalYUp, detailNormalYUp);
 
-  // 3. WaterRiverFlowmaps dual-phase advected normal with unbiased shallow detection fade (V7-P1-06)
+  // 3. Dual-phase advected river flowmap normal with unbiased shallow bank fade
   let riverFlow = evaluateWaterRiverFlowmapNormalYUp(
     input.positionWS.xz,
     mappedWaterDepthM,
@@ -639,7 +630,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     surfaceNormalYUp = normalize(mix(surfaceNormalYUp, riverFlow.xyz, riverFlow.w));
   }
 
-  // 4. Optional WaterAdvanced SampleFluidSimulation & flow-advected OceanFFT (NormalDetailRT)
+  // 4. Optional shallow-water simulation height/normal/foam & flow-advected spectral OceanFFT normal patch
   var fluidDepthM = 0.0;
   var fluidFoam = 0.0;
 #if WATER_FLUID_SIMULATION == true
@@ -686,7 +677,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   surfaceNormalYUp = blendAngleCorrectedNormalsYUp(surfaceNormalYUp, oceanNormalYUp);
 #endif
 
-  // 5. BeachFoam (two-sided TwoSidedSign normal + sky-modulated emissive + SampleFluidSimulation flowmap foam)
+  // 5. Shoreline, breaking-crest, and dynamic shallow-water foam (two-sided normal + sky-modulated emissive)
   let foam = evaluateWaterSurfaceFoam(
     input,
     activeBodyIndex,
@@ -712,8 +703,8 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   }
   let nDotV = clamp(dot(orientedNormalWS, viewDirWS), 0.0, 1.0);
 
-  // 6. WaterAttributes (@ 0x2e49..0x43ce): BaseReflectFraction = 0.0, Exponent = 5.0
-  let waterFresnel = evaluateUeFresnel(nDotV, material.waterFresnelExponent, 0.0);
+  // 6. Grazing Fresnel roughness & specular modulation (baseReflectFraction = 0.0, default exponent = 5.0)
+  let waterFresnel = evaluateSchlickFresnelPower(nDotV, material.waterFresnelExponent, 0.0);
   let roughness = clamp(
     mix(material.waterRoughness, material.waterFresnelRoughness, waterFresnel) +
       material.foamRoughness * foam.opacityMask,
@@ -736,7 +727,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   let baseScattering = material.scatteringColor * max(material.scatteringScalePerM, 0.0) +
     material.foamScatteringColor * (max(material.foamScatteringScalePerM, 0.0) * foam.scatteringMask);
 
-  // 8. Water_Underside (evaluated before WaterOpacityMaskFromDepth, preserving neutral baseColor on both sides)
+  // 8. Underwater surface underside total internal reflection (evaluated before shoreline depth fade)
   var undersideOpacity = inOpacity;
   var undersideSpecular = inSpecular;
   var undersideScattering = baseScattering;
@@ -760,13 +751,12 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 
     undersideOpacity = mix(inOpacity, 1.0, backTir);
     undersideSpecular = mix(inSpecular, 1.0, backTir);
-    undersideScattering = vec3<f32>(0.0);
-    undersideAbsorption = vec3<f32>(0.0);
+    undersideScattering = baseScattering * backTir;
+    undersideAbsorption = baseAbsorption * backTir;
     undersideRefraction = mix(bottomRefraction, material.lipRefraction, lipAlpha);
   }
 
-  // 9. WaterOpacityMaskFromDepth (final output stage after Water_Underside and BeachFoam):
-  // 1 cm transition ramp (* 100.0 from SI meters) synchronously fading shallow-shore Opacity, Specular, AND Refraction.
+  // 9. Shallow-shoreline depth opacity mask (1 cm transition ramp synchronously fading opacity, specular, and refraction)
   let depthRamp = max(
     clamp((mappedWaterDepthM - material.waterOpacityMaskOffsetM) * 100.0, 0.0, 1.0),
     clamp(fluidDepthM * 100.0, 0.0, 1.0),

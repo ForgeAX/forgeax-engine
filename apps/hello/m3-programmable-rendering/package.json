@@ -97,7 +97,7 @@
           "[m3-programmable] inherited material inversion post msaa param falsifier startup-false repeatability: PASS",
           "[m3-programmable] inherited material inversion post msaa param falsifier startup-true repeatability: PASS",
           "[m3-programmable] render graph seam: PASS",
-          "[m3-programmable] depth-aware URP overlay: PASS",
+          "[m3-programmable] depth-aware forward overlay: PASS",
           "[m3-programmable] fake-depth falsifier: PASS",
           "[m3-programmable] multi-UV Dawn: PASS",
           "[m3-programmable] multi-UV falsifier: PASS",

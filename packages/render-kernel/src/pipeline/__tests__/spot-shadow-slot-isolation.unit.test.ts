@@ -1,7 +1,7 @@
 import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   kernelMat4LookAt,
   kernelMat4Multiply,
@@ -11,7 +11,7 @@ import {
   SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET,
   SPOT_SHADOW_LIGHTS_FLOAT_OFFSET,
   SPOT_SHADOW_VP_FLOAT_OFFSET,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../../command-stream.js';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../contract.js';

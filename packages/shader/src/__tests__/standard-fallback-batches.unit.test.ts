@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import type { MeshId } from '../kernel-srp/kernel-primitives.js';
+import type { MeshId } from '../kernel-frame/kernel-primitives.js';
 import {
   groupBatchableFallbackDraws,
   usesOpaqueInstancePage,
-} from '../kernel-srp/standard-fallback-batches.js';
+} from '../kernel-frame/standard-fallback-batches.js';
 import {
   clearFallbackSkinSliceCache,
   createFallbackSkinSliceCache,
   resolveFallbackSkinUniformSlice,
-} from '../kernel-srp/standard-fallback-depth-passes.js';
-import type { KernelUniformFallbackDraw as Draw } from '../kernel-srp/types.js';
+} from '../kernel-frame/standard-fallback-depth-passes.js';
+import type { KernelUniformFallbackDraw as Draw } from '../kernel-frame/types.js';
 
 function draw(overrides: Partial<Draw> = {}): Draw {
   return {

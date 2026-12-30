@@ -271,8 +271,7 @@ export interface BuildAppArgs {
   /** feat-20260629 M4 / w20: remote eval server handle from createAppFromCanvas. */
   readonly remoteHandle?: { readonly port: number; close(): Promise<void> } | undefined;
   /**
-   * feat-20260709-editor-world-partition-editorworld-super-composite / M2 / D-3:
-   * per-frame draw-source pull forwarded verbatim into the frame-loop. Absent =>
+   * Optional per-frame draw-source pull forwarded verbatim into the frame-loop. Absent =>
    * the allocation-free primary-World path. Both createApp forms (canvas + assemble) forward
    * it from their respective options object.
    */

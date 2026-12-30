@@ -522,7 +522,6 @@ describe.skipIf(SKIP_DAWN)(
         expect(Buffer.compare(Buffer.from(repeated.pixels), Buffer.from(imgB.pixels))).toBe(0);
 
         // Light-space texel error response: loosening shadowTargetPixelsPerEdge reduces shadow triangles
-        world.set(sunEntity, DirectionalLight, { shadowRevision: 2 }).unwrap();
         await drawMode(
           { enabled: true, targetPixelsPerEdge: 1.5, shadowTargetPixelsPerEdge: 40.0 },
           5 / 60,

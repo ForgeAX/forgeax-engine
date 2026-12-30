@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 @group(0) @binding(2) var scene_depth_msaa: texture_depth_multisampled_2d;
 
 @fragment fn fs_msaa(

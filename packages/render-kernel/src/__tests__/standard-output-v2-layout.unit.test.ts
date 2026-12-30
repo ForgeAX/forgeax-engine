@@ -4,22 +4,6 @@ import {
   STANDARD_OUTPUT_V2_PARAMS_LAYOUT,
   TONEMAP_SHADER_MODE,
 } from '@forgeax/engine-shader';
-import type {
-  KernelStandardCameraInput,
-  KernelStandardGraphTopology,
-  KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  addStandardBloomV2Passes,
-  BLOOM_QUALITY_HIGH,
-  BLOOM_QUALITY_LOW,
-  BLOOM_QUALITY_MEDIUM,
-  computeBloomStageWeights,
-  createBloomBlurUboBank,
-  packStandardOutputV2FrameUniforms,
-  resolveBloomQualityLevel,
-  updateBloomBlurParams,
-} from '@forgeax/engine-shader/kernel-srp';
 import {
   BLOOM_PREFILTER_UBO_FLOATS,
   bloomDownsamplePassName,
@@ -30,11 +14,27 @@ import {
   packBloomPrefilterUniform,
   resolveBloomPrefilterInput,
   WGSL_KERNEL_BLOOM_PREFILTER,
-} from '@forgeax/engine-shader/srp-bloom';
+} from '@forgeax/engine-shader/feature-bloom';
 import {
   addPostSceneColorHalfPass,
   POST_SCENE_COLOR_HALF_WGSL,
-} from '@forgeax/engine-shader/srp-camera-post-effects';
+} from '@forgeax/engine-shader/feature-camera-post-effects';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardGraphTopology,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-frame';
+import {
+  addStandardBloomV2Passes,
+  BLOOM_QUALITY_HIGH,
+  BLOOM_QUALITY_LOW,
+  BLOOM_QUALITY_MEDIUM,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
+  packStandardOutputV2FrameUniforms,
+  resolveBloomQualityLevel,
+  updateBloomBlurParams,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { createPipelineTargets, KernelRenderGraphBuilder } from '../graph/builder.js';
 import type { TextureOrTempId } from '../handles.js';
@@ -316,7 +316,7 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
 });
 
 describe('§2.2 post-scene-color-half priority chain & retired lens-post passes', () => {
-  it('enforces TSR fused half -> SSR half -> single shared post-scene-color-half priority', () => {
+  it('enforces TemporalUpscaler fused half -> SSR half -> single shared post-scene-color-half priority', () => {
     // 0. No consumer -> none
     const none = resolvePostSceneColorHalfSource({
       outputWidth: 1280,
@@ -324,55 +324,55 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
       autoExposureEnabled: false,
       bloomEnabled: false,
       lensFlareEnabled: false,
-      tsrActive: true,
-      tsrUsingCompute: true,
+      temporalUpscalerActive: true,
+      temporalUpscalerUsingCompute: true,
       taaActive: false,
       motionBlurActive: false,
       cameraPostEffectsActive: false,
       ssrHalfAvailable: true,
     });
     expect(none.source).toBe('none');
-    expect(none.emitTsrHalfOutput).toBe(false);
+    expect(none.emitTemporalUpscalerHalfOutput).toBe(false);
     expect(none.emitPostSceneColorHalfPass).toBe(false);
 
-    // 1. Priority 1: TSR fused half when compute + no pre-half post mutation
-    const tsrHalf = resolvePostSceneColorHalfSource({
+    // 1. Priority 1: TemporalUpscaler fused half when compute + no pre-half post mutation
+    const temporalUpscalerHalf = resolvePostSceneColorHalfSource({
       outputWidth: 1280,
       outputHeight: 720,
       autoExposureEnabled: true,
       bloomEnabled: true,
       lensFlareEnabled: false,
-      tsrActive: true,
-      tsrUsingCompute: true,
+      temporalUpscalerActive: true,
+      temporalUpscalerUsingCompute: true,
       taaActive: false,
       motionBlurActive: false,
       cameraPostEffectsActive: false,
       ssrHalfAvailable: true,
     });
-    expect(tsrHalf.source).toBe('tsr-half-color');
-    expect(tsrHalf.emitTsrHalfOutput).toBe(true);
-    expect(tsrHalf.emitPostSceneColorHalfPass).toBe(false);
+    expect(temporalUpscalerHalf.source).toBe('temporal-upscaler-half-color');
+    expect(temporalUpscalerHalf.emitTemporalUpscalerHalfOutput).toBe(true);
+    expect(temporalUpscalerHalf.emitPostSceneColorHalfPass).toBe(false);
 
-    // 1b. Motion Blur or Camera Post Effects disables TSR fused half -> single post-scene-color-half pass!
-    const tsrWithMb = resolvePostSceneColorHalfSource({
+    // 1b. Motion Blur or Camera Post Effects disables TemporalUpscaler fused half -> single post-scene-color-half pass!
+    const temporalUpscalerWithMb = resolvePostSceneColorHalfSource({
       outputWidth: 1280,
       outputHeight: 720,
       autoExposureEnabled: true,
       bloomEnabled: true,
       lensFlareEnabled: false,
-      tsrActive: true,
-      tsrUsingCompute: true,
+      temporalUpscalerActive: true,
+      temporalUpscalerUsingCompute: true,
       taaActive: false,
       motionBlurActive: true,
       cameraPostEffectsActive: false,
       ssrHalfAvailable: true,
     });
-    expect(tsrWithMb.emitTsrHalfOutput).toBe(false);
-    expect(tsrWithMb.reuseSsrHalf).toBe(false);
-    expect(tsrWithMb.source).toBe('post-scene-color-half');
-    expect(tsrWithMb.emitPostSceneColorHalfPass).toBe(true);
+    expect(temporalUpscalerWithMb.emitTemporalUpscalerHalfOutput).toBe(false);
+    expect(temporalUpscalerWithMb.reuseSsrHalf).toBe(false);
+    expect(temporalUpscalerWithMb.source).toBe('post-scene-color-half');
+    expect(temporalUpscalerWithMb.emitPostSceneColorHalfPass).toBe(true);
 
-    // 2. Priority 2: SSR half reused ONLY when !tsr && !taa && !MB && even matched dims
+    // 2. Priority 2: SSR half reused ONLY when !temporalUpscaler && !taa && !MB && even matched dims
     const ssrReuse = resolvePostSceneColorHalfSource({
       outputWidth: 1280,
       outputHeight: 720,
@@ -381,8 +381,8 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
       autoExposureEnabled: true,
       bloomEnabled: true,
       lensFlareEnabled: false,
-      tsrActive: false,
-      tsrUsingCompute: false,
+      temporalUpscalerActive: false,
+      temporalUpscalerUsingCompute: false,
       taaActive: false,
       motionBlurActive: false,
       cameraPostEffectsActive: false,
@@ -401,8 +401,8 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
       autoExposureEnabled: true,
       bloomEnabled: true,
       lensFlareEnabled: false,
-      tsrActive: false,
-      tsrUsingCompute: false,
+      temporalUpscalerActive: false,
+      temporalUpscalerUsingCompute: false,
       taaActive: false,
       motionBlurActive: false,
       cameraPostEffectsActive: false,
@@ -528,7 +528,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
     expect(fullInput.isHalfRes).toBe(false);
 
     const ubo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
-    // Half-res input (`post-scene-color-half`) reads 1:1 directly (UE 5.9 BloomSetupCommon),
+    // Half-res input (`post-scene-color-half`) reads 1:1 directly (BloomSetupCommon),
     // avoiding a second 9x9 Karis average that crushes thin HDR emissives before thresholding.
     packBloomPrefilterUniform(ubo, {
       threshold: 1.2,
@@ -796,7 +796,7 @@ describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texe
     ]);
   });
 
-  it('scales positive bloomThreshold and bloomSmoothWidth by preExposure / camera.exposure (UE 5.9 PostProcessBloom.usf:54)', () => {
+  it('scales positive bloomThreshold and bloomSmoothWidth by preExposure / camera.exposure', () => {
     const prefilterUbo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
     const blurBank = createBloomBlurUboBank();
     const scratch = createStandardOutputV2ParamsBuffer;

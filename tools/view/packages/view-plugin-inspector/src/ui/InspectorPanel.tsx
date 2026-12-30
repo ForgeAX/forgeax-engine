@@ -61,7 +61,10 @@ export function InspectorPanel({ client, assetReferences, browseAsset, addConver
         const result = await client.call<EntityInspection>('entity.inspect', { projectId, entityId: primary.entityId, targetId: target.targetId, targetGeneration: target.generation }, { signal });
         if (signal.aborted) return;
         const source = inspectorEntityFromInspection(result, reader.getSnapshot()?.assets ?? [], {
-          rotation: t('inspector.rotation'), unavailable: t('inspector.unavailable'),
+          rotation: t('inspector.rotation'),
+          unavailable: t('inspector.unavailable'),
+          perspective: t('inspector.projection.perspective'),
+          orthographic: t('inspector.projection.orthographic'),
         });
         setInspection(current => current?.key === selectionKey
           && jsonUnchanged({ ...current.source?.raw, sampledAt: undefined }, { ...source?.raw, sampledAt: undefined })
@@ -85,8 +88,7 @@ export function InspectorPanel({ client, assetReferences, browseAsset, addConver
   }, [client, connected, selectionKey, reader, workspace, t, visible]);
   const source = connected && inspection?.key === selectionKey ? inspection.source : null;
   const thumbnails = useInspectorThumbnails({ client, reader, workspace, source, active: connected && visible });
-  const cloudReadOnly = source?.components.some(component => component.name === 'VolumetricCloudLayer') === true;
-  const authoring = useInspectorAuthoring({ client, inspection: cloudReadOnly ? undefined : source?.raw, project: workspace?.project, target, projectId, sessionId: workspace?.projectTarget?.sessionId, targetId: target?.targetId, addConversationReference });
+  const authoring = useInspectorAuthoring({ client, inspection: source?.raw, project: workspace?.project, target, projectId, sessionId: workspace?.projectTarget?.sessionId, targetId: target?.targetId, addConversationReference });
   const hasRuntimeReference = (entity: InspectorEntity | null, guid: string): boolean => {
     if (isRuntimeAssetGuid(guid)) return true;
     if (!entity) return false;
@@ -115,14 +117,14 @@ export function InspectorPanel({ client, assetReferences, browseAsset, addConver
       })
       .finally(() => observation.dispose());
   };
-  return <div className="fx-inspector fx-ui" data-testid="panel-inspector" data-view-readonly={source?.raw.source && !cloudReadOnly ? undefined : "true"} data-entity-id={primary?.entityId} data-inspector-loading={primary && !source && loading ? 'true' : undefined}>
+  return <div className="fx-inspector fx-ui" data-testid="panel-inspector" data-view-readonly={source?.raw.source ? undefined : "true"} data-entity-id={primary?.entityId} data-inspector-loading={primary && !source && loading ? 'true' : undefined}>
     {!primary || (!source && !loading) ? <EmptyState className="dp-empty" data-testid="insp-empty"
       title={primary ? t('inspector.inspectionUnavailable') : t('inspector.emptyTitle')}
       description={!connected ? t('inspector.connectionUnavailable') : failure ?? t('inspector.emptyDescription')} icon={<MousePointer2 />} />
       : !source ? <div className="fx-inspector__loading-pane" data-testid="insp-loading"><Spinner label={t('inspector.loading')} /></div>
         : <>
-          {!cloudReadOnly && authoring.toolbar}
-          <InspectorThumbnailContext.Provider value={thumbnails}><EntityInspectorBody renderAuthorField={cloudReadOnly ? undefined : authoring.renderField} key={selectionKey} source={source} selectionCount={workspace?.sceneSelection?.entityIds?.length ?? 1}
+          {authoring.toolbar}
+          <InspectorThumbnailContext.Provider value={thumbnails}><EntityInspectorBody renderAuthorField={authoring.renderField} key={selectionKey} source={source} selectionCount={workspace?.sceneSelection?.entityIds?.length ?? 1}
             focus={inspectorEntityHasTransform(source) ? () => submit('entity.focus', { entityId: primary.entityId }) : undefined}
             openAsset={guid => {
               if (!matches(reader.getSnapshot())) return;

@@ -49,7 +49,7 @@ describe('IBL irradiance payload contract', () => {
     expect(irradianceSource).toContain('fn irradianceFiniteScalar');
     expect(irradianceSource).toContain('abs(value) <= 65504.0');
     expect(irradianceSource).toMatch(
-      /irradianceFiniteVec3\(sampleVec\)[\s\S]*irradianceFiniteVec3\(sampleColor\)[\s\S]*irradianceFiniteScalar\(sampleWeight\)/,
+      /irradianceFiniteVec3\(worldDir\)[\s\S]*irradianceFiniteVec3\(radiance\)[\s\S]*irradianceFiniteScalar\(solidAngleCosWeight\)/,
     );
   });
 
@@ -61,7 +61,7 @@ describe('IBL irradiance payload contract', () => {
     expect(irradianceSource).not.toMatch(/texture_cube/);
     expect(irradianceSource).toMatch(/const IRRADIANCE_SOURCE_MIP:\s*f32\s*=\s*4\.0/);
     expect(irradianceSource).toMatch(
-      /samplePmremLevel\(\s*envPmrem,\s*envSamplerS,\s*sampleVec,\s*IRRADIANCE_SOURCE_MIP/,
+      /samplePmremLevel\(\s*envPmrem,\s*envSamplerS,\s*worldDir,\s*IRRADIANCE_SOURCE_MIP/,
     );
   });
 });

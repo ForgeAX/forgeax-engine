@@ -4,7 +4,7 @@
 #import forgeax_material::light_function_v1::{LightFunctionInput}
 #import forgeax_material::slot::light_function::{evaluate_light_function}
 
-// Per-light screen-space evaluation uniform (176 bytes, UE 5.9 LightFunctionPixelShader.usf).
+// Per-light screen-space evaluation uniform (176 bytes).
 // @group(1) is reserved for the zero-copy MaterialAsset parameter BindGroup.
 struct LightFunctionScreenUniforms {
   // Inverse jittered view-projection matrix matching t_scene_depth.

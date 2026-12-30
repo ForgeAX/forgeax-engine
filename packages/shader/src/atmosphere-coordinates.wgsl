@@ -30,20 +30,20 @@ fn atmosphere_observer(m: AtmosphereMedium, worldPosition: vec3<f32>) -> vec3<f3
   return select(vec3<f32>(0.0,m.originRadius.w+0.005,0.0),p/max(radius,0.0001)*max(radius,m.originRadius.w+0.005),radius>0.0001);
 }
 
-// UE ComputeViewData uses ViewForward for both SkyView LUT generation and lookup.
+// ComputeViewData uses ViewForward for both SkyView LUT generation and lookup.
 // Perspective clip W is forward depth. Projection jitter changes only the X/Y
 // rows, so the W row keeps the camera axis even for off-center and oblique views.
 // In orthographic reverse Z, inverse projection maps decreasing depth to forward.
 fn atmosphere_sky_forward(worldViewProj: mat4x4f, inverseViewProj: mat4x4f,
   orthographic: bool, worldAxis: bool) -> vec3f {
-  // SkyAtmosphereRendering.cpp fixes the capture basis to UE +X (also +X in
+  // fixes the capture basis to +X (also +X in
   // our X,Z,Y mapping). Fast perspective skies share this axis, not the capture origin.
   if worldAxis { return vec3f(1.0, 0.0, 0.0); }
   if orthographic { return normalize(-inverseViewProj[2].xyz); }
   return normalize(vec3f(worldViewProj[0].w, worldViewProj[1].w, worldViewProj[2].w));
 }
 
-// SkyAtmosphereCommonData.cpp, ComputeViewData. Forward, Up and UE Left
+//ComputeViewData. Forward, Up and Left
 // are expressed in the right-handed, Y-up renderer coordinate system.
 fn atmosphere_sky_basis(p: vec3f, forward: vec3f) -> mat3x3f {
   let up = normalize(p);
@@ -62,7 +62,7 @@ fn atmosphere_horizon_angle(m: AtmosphereMedium, p: vec3f) -> f32 {
   let horizon = sqrt(max(0.0, r*r - m.originRadius.w*m.originRadius.w));
   return ATMOSPHERE_PI - acos(clamp(horizon / r, -1.0, 1.0));
 }
-// UE desktop SkyView gives latitude samples on each side of the horizon.
+// desktop SkyView gives latitude samples on each side of the horizon.
 fn atmosphere_sky_direction(m: AtmosphereMedium, p: vec3f, forward: vec3f,
   texelUv: vec2f, size: vec2f) -> vec3f {
   let uv = saturate((texelUv - 0.5 / size) * size / (size - 1.0));

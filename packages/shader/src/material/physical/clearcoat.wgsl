@@ -1,6 +1,6 @@
 #define_import_path forgeax_pbr::clearcoat
 
-// Clearcoat is the terminal physical layer (UE 5.8.1 ClearCoatBxDF).
+// Clearcoat is the terminal physical layer (ClearCoatBxDF).
 // Direct lights evaluate GGX + Vis_Kelemen with F0=0.04 and attenuate lower
 // layers per light by 1 - clearcoat * F(VoH). IBL and emissive attenuate lower
 // layers by the roughness-integrated DFG directional albedo 0.04 * dfg.x + dfg.y.

@@ -98,6 +98,68 @@ export function encodeTapeParts(
 
 const ASYNC_GZIP_MIN_BYTES = 4096;
 const ASYNC_ENCODE_CONCURRENCY = 8;
+const ASYNC_DECODE_CONCURRENCY = 8;
+
+async function ungzipAsync(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.byteLength < ASYNC_GZIP_MIN_BYTES || typeof DecompressionStream !== 'function') {
+    return new Uint8Array(ungzip(bytes));
+  }
+  try {
+    const stream = new DecompressionStream('gzip');
+    const writer = stream.writable.getWriter();
+    const view =
+      bytes.buffer instanceof ArrayBuffer
+        ? (bytes as Uint8Array<ArrayBuffer>)
+        : new Uint8Array(bytes);
+    const writePromise = writer.write(view).then(() => writer.close());
+    const reader = stream.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value !== undefined && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    await writePromise;
+    return concatParts(chunks, total);
+  } catch {
+    return new Uint8Array(ungzip(bytes));
+  }
+}
+
+async function verifyBlobDigestAsync(bytes: Uint8Array): Promise<string> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return digestBytesAsync(bytes as Uint8Array<ArrayBuffer>);
+  }
+  return digestBytes(bytes);
+}
+
+async function decodeSingleBlobAsync(
+  payload: Uint8Array,
+  blob: TapeBlobEntry,
+): Promise<Result<Tape['blobs'][number], TapeInvalid>> {
+  const stored = payload.subarray(blob.offset, blob.offset + blob.length);
+  const digestPromise = verifyBlobDigestAsync(stored);
+  const decompressPromise =
+    blob.compression === 'gzip'
+      ? ungzipAsync(stored).then(
+          (raw) => ({ ok: true as const, raw }),
+          () => ({ ok: false as const }),
+        )
+      : Promise.resolve({ ok: true as const, raw: stored });
+  const [digest, decompressed] = await Promise.all([digestPromise, decompressPromise]);
+  if (digest !== blob.digest) return invalidTape(`blob digest mismatch for ${blob.hash}`);
+  if (!decompressed.ok) {
+    return debugFailure('tape-invalid', {
+      stage: 'decode',
+      cause: `blob decompression failed for ${blob.hash}`,
+    });
+  }
+  return ok({ hash: blob.hash, bytes: decompressed.raw, compression: blob.compression });
+}
 
 async function gzipAsync(bytes: Uint8Array): Promise<Uint8Array> {
   if (bytes.byteLength < ASYNC_GZIP_MIN_BYTES || typeof CompressionStream !== 'function') {
@@ -361,6 +423,42 @@ export function decodeTape(bytes: Uint8Array): Result<Tape, TapeInvalid> {
     }
     blobs.push({ hash: blob.hash, bytes: raw, compression: blob.compression });
   }
+  return ok({ header: index.header, bootstrap: index.bootstrap, events: index.events, blobs });
+}
+
+/**
+ * Async tape decoder that verifies SHA-256 digests via WebCrypto and inflates
+ * gzip payloads via native `DecompressionStream('gzip')` with bounded
+ * concurrency so large tapes avoid blocking the browser main thread in pure-JS
+ * inflate/hashing loops.
+ */
+export async function decodeTapeAsync(bytes: Uint8Array): Promise<Result<Tape, TapeInvalid>> {
+  const decoded = decodeTapeContainerIndex(bytes, bytes.byteLength);
+  if (!decoded.ok) return decoded;
+  const index = decoded.value;
+  const payload = bytes.subarray(index.payloadStart);
+  const count = index.blobs.length;
+  const blobs = new Array<Tape['blobs'][number]>(count);
+  let nextIndex = 0;
+  let failure: Result<never, TapeInvalid> | undefined;
+  const workerCount = Math.min(ASYNC_DECODE_CONCURRENCY, Math.max(1, count));
+  const runWorker = async () => {
+    for (;;) {
+      if (failure !== undefined) return;
+      const i = nextIndex++;
+      if (i >= count) return;
+      const entry = index.blobs[i];
+      if (entry === undefined) return;
+      const decodedBlob = await decodeSingleBlobAsync(payload, entry);
+      if (!decodedBlob.ok) {
+        failure ??= decodedBlob;
+        return;
+      }
+      blobs[i] = decodedBlob.value;
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (failure !== undefined) return failure;
   return ok({ header: index.header, bootstrap: index.bootstrap, events: index.events, blobs });
 }
 

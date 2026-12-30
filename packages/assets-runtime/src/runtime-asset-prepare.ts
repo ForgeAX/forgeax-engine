@@ -71,8 +71,15 @@ const RUNTIME_PHYSICAL_SWITCH_GROUPS: readonly (readonly [
   ],
 ];
 
-function withRuntimeAuthoredPhysicalSwitches(resolved: MaterialAsset): MaterialAsset {
-  if (resolved.domain !== 'surface' || resolved.parameters === undefined) {
+function withRuntimeAuthoredPhysicalSwitches(
+  resolved: MaterialAsset,
+  rawInput: MaterialAsset,
+): MaterialAsset {
+  if (
+    rawInput.parent !== undefined ||
+    resolved.domain !== 'surface' ||
+    resolved.parameters === undefined
+  ) {
     return resolved;
   }
   const declared = new Set(resolved.parameters.map((p) => p.name));
@@ -114,11 +121,12 @@ export function prepareRuntimeAsset(
   );
   if (!resolved.ok) return resolved;
   const {
+    parent: _parent,
     staticSwitches: _selectedDefaults,
     cooked: _publication,
     ...selectedContent
   } = selectMaterialStaticContract(
-    withRuntimeAuthoredPhysicalSwitches(resolved.value.asset),
+    withRuntimeAuthoredPhysicalSwitches(resolved.value.asset, value),
   ) as MaterialAsset & {
     readonly cooked?: unknown;
   };

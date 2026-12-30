@@ -1,4 +1,4 @@
-import type { MaterialAsset, MaterialValue } from './asset.js';
+import type { MaterialAsset, MaterialRootAsset, MaterialValue } from './asset.js';
 
 /** Standard PBR material static switches supported directly by built-in Standard surfaces. */
 export const STANDARD_MATERIAL_STATIC_SWITCH_NAMES = [
@@ -34,7 +34,7 @@ export const STANDARD_MATERIAL_STATIC_SWITCH_NAMES = [
   'mobileBrdf',
 ] as const;
 
-/** Opt-in UE 5.8 WaterAdvanced runtime extensions (WaterAdvanced.uplugin:18-38, EnabledByDefault: false). */
+/** Opt-in water simulation runtime static switches (disabled by default). */
 export const WATER_MATERIAL_STATIC_SWITCH_NAMES = [
   'waterBakedSimulation',
   'waterFluidSimulation',
@@ -250,6 +250,14 @@ export function isMaterialStaticSwitches(value: unknown): value is MaterialStati
 
 /** Cook the active contract without mutating author assets or inherited values. */
 export function selectMaterialStaticContract(
+  asset: MaterialRootAsset,
+  standardSource?: boolean,
+): MaterialRootAsset;
+export function selectMaterialStaticContract(
+  asset: MaterialAsset,
+  standardSource?: boolean,
+): MaterialAsset;
+export function selectMaterialStaticContract(
   asset: MaterialAsset,
   standardSource = asset.passes?.some((pass) => isStandardRootModule(pass.program.module)) ?? false,
 ): MaterialAsset {
@@ -313,5 +321,5 @@ export function selectMaterialStaticContract(
   for (const [name, value] of Object.entries(asset.values ?? {})) {
     if (active.has(name)) values[name] = value;
   }
-  return { ...asset, staticSwitches: switches, parameters, values };
+  return { ...asset, staticSwitches: switches, parameters, values } as MaterialAsset;
 }

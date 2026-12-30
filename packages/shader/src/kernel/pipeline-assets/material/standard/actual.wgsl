@@ -1,1 +1,1 @@
-Missing required vertex attribute @location(__FX_TPL_0__) for __FX_TPL_1__
+Missing required vertex attribute @location(KERNEL_VERTEX_LOCATION) for KERNEL_VERTEX_ENTRY_POINT

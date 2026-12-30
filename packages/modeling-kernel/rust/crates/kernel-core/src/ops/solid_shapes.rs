@@ -1,11 +1,15 @@
 //! Lean solid generators (`capsule`, `extrude2d` with holes & steps) over `EditMesh`.
 
 use crate::error::KernelError;
-use crate::mesh::geom::Vec3;
+use crate::mesh::geom::{dot, face_normal, faces_volume_about, Vec3};
+use crate::mesh::rewrite::merge_flags;
 use crate::mesh::triangulate::triangulate_loop;
-use crate::mesh::{EditMesh, EDGE_SHARP};
-use crate::ops::primitives::{add_attributed_faces, revolve_surface_full, Attribution};
+use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
+use crate::ops::primitives::{
+    add_attributed_faces, check_primitive_size, planar_cap_uv, revolve_surface_full, Attribution,
+};
 use crate::ops::shapes::append_extrude_polygon;
+use crate::ops::sweep_prep::{crossing_edges_2d, segments_cross_2d};
 
 /// Append a Y-up watertight capsule centered at `center`.
 /// Total height is `length + 2 * radius` (`length == 0` produces a sphere).
@@ -36,8 +40,22 @@ pub fn append_capsule(
             "capsule center must be finite",
         ));
     }
-    let caps = cap_segments.max(2);
-    let rad_segs = radial_segments.max(6);
+    if cap_segments < 2 {
+        return Err(KernelError::invalid_value(
+            "heightSegments",
+            "capsule hemisphere segments must be >= 2",
+        ));
+    }
+    if radial_segments < 3 {
+        return Err(KernelError::invalid_value(
+            "segments",
+            "capsule radial segments must be >= 3",
+        ));
+    }
+    let caps = cap_segments;
+    let rad_segs = radial_segments;
+    let row_count = (u128::from(caps) * 2) + if cyl_length > 0.0 { 1 } else { 0 };
+    check_primitive_size(mesh, row_count * u128::from(rad_segs) + 2)?;
     let half = 0.5 * cyl_length;
     let half_pi = std::f64::consts::FRAC_PI_2;
     let mut profile: Vec<[f64; 2]> = Vec::with_capacity((caps * 2 + 2) as usize);
@@ -265,6 +283,14 @@ pub fn append_extrude2d(
         ));
     }
     if loop_lens.len() == 1 && steps == 1 {
+        let area = signed_area_2d(points);
+        if !area.is_finite() || area.abs() <= 1e-12 {
+            return Err(KernelError::degenerate(
+                "points",
+                "contour loop must have non-zero area",
+            ));
+        }
+        check_primitive_size(mesh, (points.len() as u128).saturating_mul(2))?;
         return append_extrude_polygon(mesh, points, depth, attr);
     }
 
@@ -307,6 +333,10 @@ pub fn append_extrude2d(
         KernelError::degenerate("points", "failed to triangulate extruded 2D contour")
     })?;
 
+    // Validate mesh vertex budget before allocating ring vertex layers.
+    let est_verts = (points.len() as u128).saturating_mul((steps as u128).saturating_add(1));
+    check_primitive_size(mesh, est_verts)?;
+
     // Create ring vertex layers across z0..z1.
     let z0 = if depth > 0.0 { 0.0 } else { depth };
     let z1 = if depth > 0.0 { depth } else { 0.0 };
@@ -339,9 +369,10 @@ pub fn append_extrude2d(
     created.extend(add_attributed_faces(mesh, &bot_tris, attr, "bottom")?);
     created.extend(add_attributed_faces(mesh, &top_tris, attr, "top")?);
 
-    // Side walls along each normalized ring.
-    let mut side_loops = Vec::with_capacity(points.len() * steps);
-    for ring in &rings {
+    // Side walls along each normalized ring (`side` for outer, `hole` for interior loops).
+    let mut side_loops = Vec::with_capacity(rings[0].len() * steps);
+    let mut hole_loops = Vec::new();
+    for (ri, ring) in rings.iter().enumerate() {
         let rn = ring.len();
         for s in 0..steps {
             let l0 = &layers[s];
@@ -350,11 +381,19 @@ pub fn append_extrude2d(
                 let j = (i + 1) % rn;
                 let a = ring[i];
                 let b = ring[j];
-                side_loops.push(vec![l0[a], l0[b], l1[b], l1[a]]);
+                let quad = vec![l0[a], l0[b], l1[b], l1[a]];
+                if ri == 0 {
+                    side_loops.push(quad);
+                } else {
+                    hole_loops.push(quad);
+                }
             }
         }
     }
     created.extend(add_attributed_faces(mesh, &side_loops, attr, "side")?);
+    if !hole_loops.is_empty() {
+        created.extend(add_attributed_faces(mesh, &hole_loops, attr, "hole")?);
+    }
 
     // Mark cap rims sharp.
     for ring in &rings {
@@ -371,4 +410,501 @@ pub fn append_extrude2d(
         }
     }
     Ok(created)
+}
+
+/// Specification for extrusion with independent `bevel_size` (XY inset/outset) and
+/// `bevel_thickness` (vertical Z extent), multi-material slots, metric UVs, and crease flags.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtrudeBevelSpec<'a> {
+    pub points: &'a [[f64; 2]],
+    pub loop_lens: &'a [usize],
+    pub depth: f64,
+    pub steps: usize,
+    /// Horizontal bevel width in XY (`>= 0`).
+    pub bevel_size: f64,
+    /// Vertical bevel extent along Z (`>= 0`).
+    pub bevel_thickness: f64,
+    /// When `true`, expand outer contour and shrink holes (`outset`); when `false`, inset caps.
+    pub outset: bool,
+    /// Segments per bevel profile (`>= 1` when either bevel dimension is `> 0`).
+    pub bevel_segments: u32,
+    /// Optional crease angle in radians for sharp edge flagging.
+    pub crease_angle_rad: Option<f64>,
+    /// Metric UV multiplier `[u_scale, v_scale]`.
+    pub uv_scale: [f64; 2],
+    /// Optional per-role material slot overrides (default to `attr.material`).
+    pub side_material: Option<i32>,
+    pub hole_material: Option<i32>,
+    pub top_material: Option<i32>,
+    pub bottom_material: Option<i32>,
+    pub bevel_material: Option<i32>,
+}
+
+/// Face counts per role emitted by [`append_extrude_profile_beveled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtrudeBevelReport {
+    pub faces: Vec<i32>,
+    pub side: usize,
+    pub hole: usize,
+    pub top: usize,
+    pub bottom: usize,
+    pub bevel: usize,
+}
+
+fn offset_ring_2d(ring: &[[f64; 2]], delta: f64) -> Result<Vec<[f64; 2]>, KernelError> {
+    if delta == 0.0 {
+        return Ok(ring.to_vec());
+    }
+    let n = ring.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let p_prev = ring[(i + n - 1) % n];
+        let p = ring[i];
+        let p_next = ring[(i + 1) % n];
+        let e0 = [p[0] - p_prev[0], p[1] - p_prev[1]];
+        let e1 = [p_next[0] - p[0], p_next[1] - p[1]];
+        let l0 = e0[0].hypot(e0[1]);
+        let l1 = e1[0].hypot(e1[1]);
+        if l0 <= 1e-12 || l1 <= 1e-12 {
+            return Err(KernelError::degenerate(
+                "points",
+                "contour contains a zero-length edge",
+            ));
+        }
+        // Right-hand outward normal: points outside CCW outer ring and into CW hole.
+        let n0 = [e0[1] / l0, -e0[0] / l0];
+        let n1 = [e1[1] / l1, -e1[0] / l1];
+        let denom = 1.0 + n0[0] * n1[0] + n0[1] * n1[1];
+        if denom <= 1e-6 {
+            return Err(KernelError::degenerate(
+                "bevelSize",
+                "contour contains a backtracking corner that cannot be offset",
+            ));
+        }
+        let scale = delta / denom;
+        let q = [p[0] + (n0[0] + n1[0]) * scale, p[1] + (n0[1] + n1[1]) * scale];
+        if !q[0].is_finite() || !q[1].is_finite() {
+            return Err(KernelError::degenerate(
+                "bevelSize",
+                "bevel offset produced non-finite coordinates",
+            ));
+        }
+        out.push(q);
+    }
+    let orig_sign = signed_area_2d(ring).signum();
+    let new_area = signed_area_2d(&out);
+    if new_area.abs() <= 1e-12 || new_area.signum() != orig_sign {
+        return Err(KernelError::invalid_value(
+            "bevelSize",
+            "bevel offset inverted or collapsed a contour loop",
+        ));
+    }
+    if crossing_edges_2d(&out).is_some() {
+        return Err(KernelError::invalid_value(
+            "bevelSize",
+            "bevel offset caused a contour loop to self-intersect",
+        ));
+    }
+    Ok(out)
+}
+
+fn rings_cross_2d(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    for i in 0..a.len() {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % a.len()];
+        for j in 0..b.len() {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % b.len()];
+            if segments_cross_2d(a0, a1, b0, b1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extrude a 2D polygon with optional holes, independent `bevel_size` / `bevel_thickness`,
+/// inset/outset direction, multi-material slots, metric UVs, and crease-angle sharpening.
+pub fn append_extrude_profile_beveled(
+    mesh: &mut EditMesh,
+    spec: &ExtrudeBevelSpec<'_>,
+    attr: Attribution,
+) -> Result<ExtrudeBevelReport, KernelError> {
+    if !spec.depth.is_finite() || spec.depth == 0.0 {
+        return Err(KernelError::invalid_value(
+            "depth",
+            "extrude depth must be finite and non-zero",
+        ));
+    }
+    if spec.steps < 1 {
+        return Err(KernelError::invalid_value("steps", "steps must be >= 1"));
+    }
+    if !spec.bevel_size.is_finite()
+        || spec.bevel_size < 0.0
+        || !spec.bevel_thickness.is_finite()
+        || spec.bevel_thickness < 0.0
+    {
+        return Err(KernelError::invalid_value(
+            "bevel",
+            "bevelSize and bevelThickness must be finite and >= 0",
+        ));
+    }
+    if spec.uv_scale.iter().any(|s| !s.is_finite() || *s <= 0.0) {
+        return Err(KernelError::invalid_value(
+            "uvScale",
+            "uvScale entries must be finite and > 0",
+        ));
+    }
+    if let Some(ang) = spec.crease_angle_rad {
+        if !ang.is_finite() || !(0.0..=std::f64::consts::PI).contains(&ang) {
+            return Err(KernelError::invalid_value(
+                "creaseAngleRad",
+                "creaseAngleRad must be finite within [0, pi]",
+            ));
+        }
+    }
+    let has_bevel = spec.bevel_size > 0.0 || spec.bevel_thickness > 0.0;
+    if has_bevel && spec.bevel_segments < 1 {
+        return Err(KernelError::invalid_value(
+            "bevelSegments",
+            "bevelSegments must be >= 1 when bevel is active",
+        ));
+    }
+    if spec.loop_lens.is_empty() || spec.loop_lens.iter().sum::<usize>() != spec.points.len() {
+        return Err(KernelError::invalid_value(
+            "loops",
+            "loop lengths must be non-empty and sum to points.len()",
+        ));
+    }
+    if spec.loop_lens.iter().any(|&l| l < 3)
+        || spec.points.iter().flatten().any(|c| !c.is_finite())
+    {
+        return Err(KernelError::invalid_value(
+            "points",
+            "every contour loop needs >= 3 finite 2D points",
+        ));
+    }
+
+    // Normalize base rings: outer CCW, holes CW.
+    let mut base_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(spec.loop_lens.len());
+    let mut cursor = 0usize;
+    for (li, &len) in spec.loop_lens.iter().enumerate() {
+        let mut ring = spec.points[cursor..cursor + len].to_vec();
+        let area = signed_area_2d(&ring);
+        if !area.is_finite() || area.abs() <= 1e-12 {
+            return Err(KernelError::degenerate(
+                "points",
+                "contour loop must have non-zero area",
+            ));
+        }
+        if crossing_edges_2d(&ring).is_some() {
+            return Err(KernelError::invalid_value(
+                "points",
+                "contour loop must not self-intersect",
+            ));
+        }
+        if (li == 0 && area < 0.0) || (li > 0 && area > 0.0) {
+            ring.reverse();
+        }
+        base_rings.push(ring);
+        cursor += len;
+    }
+
+    let z0 = spec.depth.min(0.0);
+    let z1 = spec.depth.max(0.0);
+    let sign = if spec.outset { 1.0 } else { -1.0 };
+    // Build station specs: (z, offset_delta, is_bevel_band_ending_here).
+    struct Station {
+        z: f64,
+        delta: f64,
+        v_coord: f64,
+    }
+    let mut raw_stations: Vec<(f64, f64)> = Vec::new();
+    let mut bevel_band = Vec::new();
+    if has_bevel {
+        let bs = spec.bevel_segments as usize;
+        for k in 0..bs {
+            let theta = (k as f64) * std::f64::consts::FRAC_PI_2 / (bs as f64);
+            let z = z0 - spec.bevel_thickness * theta.cos();
+            let delta = sign * spec.bevel_size * (1.0 - theta.sin());
+            raw_stations.push((z, delta));
+            bevel_band.push(true);
+        }
+    }
+    for s in 0..=spec.steps {
+        let z = z0 + (z1 - z0) * (s as f64) / (spec.steps as f64);
+        raw_stations.push((z, 0.0));
+        if s < spec.steps {
+            bevel_band.push(false);
+        }
+    }
+    if has_bevel {
+        let bs = spec.bevel_segments as usize;
+        for k in 1..=bs {
+            let theta = (k as f64) * std::f64::consts::FRAC_PI_2 / (bs as f64);
+            let z = z1 + spec.bevel_thickness * theta.sin();
+            let delta = sign * spec.bevel_size * (1.0 - theta.cos());
+            raw_stations.push((z, delta));
+            bevel_band.push(true);
+        }
+    }
+    let mut stations: Vec<Station> = Vec::with_capacity(raw_stations.len());
+    let mut run_v = 0.0f64;
+    for (idx, &(z, delta)) in raw_stations.iter().enumerate() {
+        if idx > 0 {
+            let (pz, pd) = raw_stations[idx - 1];
+            run_v += (z - pz).hypot(delta - pd);
+        }
+        stations.push(Station { z, delta, v_coord: run_v });
+    }
+
+    // Validate vertex budget before allocating.
+    let est_verts = (spec.points.len() as u128).saturating_mul(stations.len() as u128);
+    check_primitive_size(mesh, est_verts)?;
+
+    // Build offset rings per station and validate no ring crossing at beveled stations.
+    let mut station_rings: Vec<Vec<Vec<[f64; 2]>>> = Vec::with_capacity(stations.len());
+    for st in &stations {
+        let mut rings_at_st = Vec::with_capacity(base_rings.len());
+        for br in &base_rings {
+            rings_at_st.push(offset_ring_2d(br, st.delta)?);
+        }
+        for i in 0..rings_at_st.len() {
+            for j in (i + 1)..rings_at_st.len() {
+                if rings_cross_2d(&rings_at_st[i], &rings_at_st[j]) {
+                    return Err(KernelError::invalid_value(
+                        "bevelSize",
+                        "bevel offset caused contour loops to cross or touch",
+                    ));
+                }
+            }
+        }
+        station_rings.push(rings_at_st);
+    }
+
+    // Helper to triangulate a cap from one station's rings (outer + optional holes).
+    let triangulate_cap = |rings_2d: &[Vec<[f64; 2]>]| -> Result<(Vec<[f64; 2]>, Vec<usize>, Vec<usize>), KernelError> {
+        let mut flat = Vec::new();
+        let mut local_rings: Vec<Vec<usize>> = Vec::with_capacity(rings_2d.len());
+        for r in rings_2d {
+            let start = flat.len();
+            flat.extend_from_slice(r);
+            local_rings.push((start..start + r.len()).collect());
+        }
+        let mut merged = local_rings[0].clone();
+        if local_rings.len() > 1 {
+            let mut holes: Vec<Vec<usize>> = local_rings[1..].to_vec();
+            holes.sort_by(|a, b| {
+                let max_a = a.iter().map(|&i| flat[i][0]).fold(f64::NEG_INFINITY, f64::max);
+                let max_b = b.iter().map(|&i| flat[i][0]).fold(f64::NEG_INFINITY, f64::max);
+                max_b.total_cmp(&max_a)
+            });
+            for hole in &holes {
+                merged = merge_hole_into_outer(&merged, hole, &flat)?;
+            }
+        }
+        let pts3: Vec<Vec3> = merged.iter().map(|&i| [flat[i][0], flat[i][1], 0.0]).collect();
+        let tris = triangulate_loop(&pts3).ok_or_else(|| {
+            KernelError::degenerate("points", "failed to triangulate extruded cap")
+        })?;
+        Ok((flat, merged, tris))
+    };
+    let (bot_flat, bot_merged, bot_tris_idx) = triangulate_cap(&station_rings[0])?;
+    let (top_flat, top_merged, top_tris_idx) =
+        triangulate_cap(station_rings.last().unwrap())?;
+
+    // Emit vertices.
+    let mut layer_ids: Vec<Vec<Vec<i32>>> = Vec::with_capacity(stations.len());
+    for (st, rings_at_st) in stations.iter().zip(station_rings.iter()) {
+        let mut r_ids = Vec::with_capacity(rings_at_st.len());
+        for ring in rings_at_st {
+            let mut ids = Vec::with_capacity(ring.len());
+            for &[x, y] in ring {
+                ids.push(mesh.add_vertex(x, y, st.z)?);
+            }
+            r_ids.push(ids);
+        }
+        layer_ids.push(r_ids);
+    }
+
+    let [su, sv] = spec.uv_scale;
+    let attr_with_mat = |m: Option<i32>| Attribution {
+        material: m.unwrap_or(attr.material),
+        ..attr
+    };
+    let mut all_faces = Vec::new();
+    let mut side_count = 0usize;
+    let mut hole_count = 0usize;
+    let mut bevel_count = 0usize;
+
+    let mut perim_u: Vec<Vec<f64>> = Vec::with_capacity(base_rings.len());
+    for br in &base_rings {
+        let mut u = Vec::with_capacity(br.len() + 1);
+        let mut acc = 0.0f64;
+        u.push(0.0);
+        for i in 0..br.len() {
+            let a = br[i];
+            let b = br[(i + 1) % br.len()];
+            acc += (b[0] - a[0]).hypot(b[1] - a[1]);
+            u.push(acc);
+        }
+        perim_u.push(u);
+    }
+
+    for (s, &is_bevel) in bevel_band.iter().enumerate() {
+        let v0 = (stations[s].v_coord * sv) as f32;
+        let v1 = (stations[s + 1].v_coord * sv) as f32;
+        for ri in 0..base_rings.len() {
+            let l0 = &layer_ids[s][ri];
+            let l1 = &layer_ids[s + 1][ri];
+            let rn = l0.len();
+            let mut loops = Vec::with_capacity(rn);
+            let mut uvs = Vec::with_capacity(rn);
+            for i in 0..rn {
+                let j = (i + 1) % rn;
+                loops.push(vec![l0[i], l0[j], l1[j], l1[i]]);
+                let u0 = (perim_u[ri][i] * su) as f32;
+                let u1 = (perim_u[ri][i + 1] * su) as f32;
+                uvs.push([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+            }
+            let (role, mat) = if is_bevel {
+                ("bevel", attr_with_mat(spec.bevel_material))
+            } else if ri == 0 {
+                ("side", attr_with_mat(spec.side_material))
+            } else {
+                ("hole", attr_with_mat(spec.hole_material))
+            };
+            let created = add_attributed_faces(mesh, &loops, mat, role)?;
+            for (f, q_uv) in created.iter().zip(uvs.iter()) {
+                for (h, uv) in mesh.face_halves(*f).into_iter().zip(q_uv.iter()) {
+                    mesh.set_corner(CornerChannelKind::Uv0, h, uv);
+                }
+            }
+            if is_bevel {
+                bevel_count += created.len();
+            } else if ri == 0 {
+                side_count += created.len();
+            } else {
+                hole_count += created.len();
+            }
+            all_faces.extend(created);
+        }
+    }
+
+    let flat_ids = |layer: &[Vec<i32>]| -> Vec<i32> {
+        let mut out = Vec::new();
+        for r in layer {
+            out.extend_from_slice(r);
+        }
+        out
+    };
+    let bot_ids = flat_ids(&layer_ids[0]);
+    let top_ids = flat_ids(layer_ids.last().unwrap());
+
+    let mut bot_loops = Vec::with_capacity(bot_tris_idx.len() / 3);
+    let mut bot_uvs = Vec::with_capacity(bot_tris_idx.len() / 3);
+    for ch in bot_tris_idx.chunks_exact(3) {
+        let ia = bot_merged[ch[0]];
+        let ib = bot_merged[ch[1]];
+        let ic = bot_merged[ch[2]];
+        if ia == ib || ib == ic || ic == ia {
+            continue;
+        }
+        bot_loops.push(vec![bot_ids[ic], bot_ids[ib], bot_ids[ia]]);
+        let uv = planar_cap_uv(&[bot_flat[ic], bot_flat[ib], bot_flat[ia]]);
+        bot_uvs.push(uv.into_iter().map(|[u, v]| [u * su as f32, v * sv as f32]).collect::<Vec<_>>());
+    }
+    let bot_faces =
+        add_attributed_faces(mesh, &bot_loops, attr_with_mat(spec.bottom_material), "bottom")?;
+    for (f, uvs) in bot_faces.iter().zip(bot_uvs.iter()) {
+        for (h, uv) in mesh.face_halves(*f).into_iter().zip(uvs.iter()) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, uv);
+        }
+    }
+    let bottom_count = bot_faces.len();
+    all_faces.extend(bot_faces);
+
+    let mut top_loops = Vec::with_capacity(top_tris_idx.len() / 3);
+    let mut top_uvs = Vec::with_capacity(top_tris_idx.len() / 3);
+    for ch in top_tris_idx.chunks_exact(3) {
+        let ia = top_merged[ch[0]];
+        let ib = top_merged[ch[1]];
+        let ic = top_merged[ch[2]];
+        if ia == ib || ib == ic || ic == ia {
+            continue;
+        }
+        top_loops.push(vec![top_ids[ia], top_ids[ib], top_ids[ic]]);
+        let uv = planar_cap_uv(&[top_flat[ia], top_flat[ib], top_flat[ic]]);
+        top_uvs.push(uv.into_iter().map(|[u, v]| [u * su as f32, v * sv as f32]).collect::<Vec<_>>());
+    }
+    let top_faces =
+        add_attributed_faces(mesh, &top_loops, attr_with_mat(spec.top_material), "top")?;
+    for (f, uvs) in top_faces.iter().zip(top_uvs.iter()) {
+        for (h, uv) in mesh.face_halves(*f).into_iter().zip(uvs.iter()) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, uv);
+        }
+    }
+    let top_count = top_faces.len();
+    all_faces.extend(top_faces);
+
+    // Mark UV seams along vertex 0 of every ring.
+    for ri in 0..base_rings.len() {
+        for s in 0..bevel_band.len() {
+            let h = mesh.find_half(layer_ids[s][ri][0], layer_ids[s + 1][ri][0]);
+            if h != NONE {
+                let e = (h >> 1) as usize;
+                mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SEAM);
+            }
+        }
+    }
+
+    // Mark sharp edges from crease angle (or cap rims when unspecified).
+    if let Some(crease) = spec.crease_angle_rad {
+        let cos_thresh = crease.cos();
+        for &f in &all_faces {
+            let nf = face_normal(mesh, f);
+            for h in mesh.face_halves(f) {
+                let tf = mesh.h_face[(h ^ 1) as usize];
+                if tf != NONE && tf > f {
+                    if dot(nf, face_normal(mesh, tf)) < cos_thresh {
+                        let e = (h >> 1) as usize;
+                        mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SHARP);
+                    }
+                }
+            }
+        }
+    } else {
+        for layer in [&layer_ids[0], layer_ids.last().unwrap()] {
+            for ring in layer {
+                let rn = ring.len();
+                for i in 0..rn {
+                    let h = mesh.find_half(ring[i], ring[(i + 1) % rn]);
+                    if h != NONE {
+                        mesh.e_flags[(h >> 1) as usize] |= EDGE_SHARP;
+                    }
+                }
+            }
+        }
+    }
+
+    if !all_faces.is_empty() {
+        let anchor = mesh.f_half[all_faces[0] as usize];
+        let pivot = mesh.position(mesh.h_vert[anchor as usize]);
+        let volume = faces_volume_about(mesh, all_faces.iter().copied(), pivot);
+        if !(volume > 0.0) {
+            return Err(KernelError::degenerate(
+                "volume",
+                "the closed extruded surface faces outward (positive volume)",
+            ));
+        }
+    }
+
+    Ok(ExtrudeBevelReport {
+        faces: all_faces,
+        side: side_count,
+        hole: hole_count,
+        top: top_count,
+        bottom: bottom_count,
+        bevel: bevel_count,
+    })
 }

@@ -1,10 +1,12 @@
-import { atmosphereLightLuminance } from '@forgeax/engine-shader/kernel-srp';
+import { atmosphereLightLuminance } from '@forgeax/engine-shader/kernel-frame';
 import { kelvinToLinearRgb } from '@forgeax/engine-types';
 import type {
   AtmosphereSkyKernelFeatureHandle,
   AtmosphereSkyKernelFeatureOptions,
   AutoExposureKernelFeatureHandle,
   AutoExposureKernelFeatureOptions,
+  DynamicGiKernelFeatureHandle,
+  DynamicGiKernelFeatureOptions,
   FroxelVolumetricFogFeatureHandle,
   FroxelVolumetricFogFeatureOptions,
   FroxelVolumetricLightFunctionBindings,
@@ -19,8 +21,6 @@ import type {
   LightShaftBloomKernelFeatureOptions,
   LightShaftOcclusionKernelFeatureHandle,
   LightShaftOcclusionKernelFeatureOptions,
-  LumenHwrtKernelFeatureHandle,
-  LumenHwrtKernelFeatureOptions,
   Result,
   SmaaKernelFeatureHandle,
   SmaaKernelFeatureOptions,
@@ -28,16 +28,16 @@ import type {
   SsrKernelFeatureOptions,
   TaaKernelFeatureHandle,
   TaaKernelFeatureOptions,
+  TemporalUpscalerKernelFeatureHandle,
+  TemporalUpscalerKernelFeatureOptions,
   TextureId,
-  TsrKernelFeatureHandle,
-  TsrKernelFeatureOptions,
 } from '../core-index.js';
 import {
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
-  cameraTsrPreset,
+  cameraTemporalUpscalerPreset,
   type LightShaftsInvalidParameterError,
   resolveCameraAntialias,
   SSAO_DEFAULT_BIAS,
@@ -46,7 +46,7 @@ import {
   SSAO_DEFAULT_RADIUS,
   VolumetricFogSamplingValue,
 } from './contracts/index.js';
-import type { EcsLumenAutowireConfig } from './contracts/standard-profile.js';
+import type { EcsDynamicGiAutowireConfig } from './contracts/standard-profile.js';
 import { type LightShaftFrameContext, LightShaftSync, type ShaftHost } from './light-shaft-sync.js';
 import {
   buildAtmosphereSkyParams,
@@ -71,9 +71,9 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   enableSsr(o?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError>;
   enableSmaa?(o?: SmaaKernelFeatureOptions): Result<SmaaKernelFeatureHandle, KernelError>;
   enableTaa(o?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError>;
-  enableTsr?(
-    o?: Omit<TsrKernelFeatureOptions, 'historyPool'>,
-  ): Result<TsrKernelFeatureHandle, KernelError>;
+  enableTemporalUpscaler?(
+    o?: Omit<TemporalUpscalerKernelFeatureOptions, 'historyPool'>,
+  ): Result<TemporalUpscalerKernelFeatureHandle, KernelError>;
   enableVolumetricFog(
     o?: FroxelVolumetricFogFeatureOptions,
   ): Result<FroxelVolumetricFogFeatureHandle, KernelError>;
@@ -83,9 +83,9 @@ export interface KernelAutowireHostAdapter<TWorld = unknown> {
   enableLightShaftBloom?(
     o?: LightShaftBloomKernelFeatureOptions,
   ): Result<LightShaftBloomKernelFeatureHandle, KernelError>;
-  enableLumenHwrt?(
-    o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>,
-  ): Result<LumenHwrtKernelFeatureHandle, KernelError>;
+  enableDynamicGi?(
+    o?: Omit<DynamicGiKernelFeatureOptions, 'historyPool'>,
+  ): Result<DynamicGiKernelFeatureHandle, KernelError>;
   setPreOpaqueAoConfig?(cfg: KernelAmbientOcclusionInput | undefined): void;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
   invalidateFeatureGraph?(): void;
@@ -124,7 +124,7 @@ export interface KernelAutowireComponents {
   readonly Transform: unknown;
   readonly GlobalTransform: unknown;
   readonly antialiasTaa: number;
-  readonly antialiasTsr: number;
+  readonly antialiasTemporalUpscaler: number;
   readonly antialiasSmaa?: number | undefined;
   readonly exposureAuto: number;
   readonly aoInherit: number;
@@ -154,8 +154,8 @@ interface WorldLike {
 }
 
 const TAA_DEFAULT_BLEND = 0.85;
-const TSR_DEFAULT_BLEND = 0.9;
-const TSR_VARIANCE_GAMMA = 1.35;
+const TEMPORAL_UPSCALER_DEFAULT_BLEND = 0.9;
+const TEMPORAL_UPSCALER_VARIANCE_GAMMA = 1.35;
 
 interface SunSnapshot {
   readonly entityKey: number;
@@ -955,14 +955,23 @@ function buildAtmosphereSignature(
     readonly multipleScattering: number;
     readonly transmittanceMinLightElevationDegrees?: number;
     readonly aerialPerspectiveDistanceScale: number;
-    readonly backgroundOnly?: boolean;
-    readonly sunAngularRadius?: number;
+    readonly aerialPerspectiveStartDepth?: number;
+    readonly aerialPerspectiveQuality?: 'rgb' | 'fast';
+    readonly fastAerialDepth?: 4 | 8 | 16;
+    readonly skyViewSampleCountMin?: number;
+    readonly skyViewSampleCountMax?: number;
+    readonly transmittanceSmallFormat?: boolean;
+    readonly sampleCountMaxPerSlice?: number;
+    readonly skyAtmosphereAffectsHeightFog?: boolean;
+    readonly heightFogContribution?: number;
+    readonly skyLuminanceFactor?: readonly [number, number, number];
     readonly groundColor?: readonly [number, number, number];
   },
 ): string {
   const rs = a.rayleighScattering;
   const ab = a.absorption;
   const gc = a.groundColor;
+  const slf = a.skyLuminanceFactor;
   return JSON.stringify([
     sun ? 1 : 0,
     numOr(sun?.entityKey, 0),
@@ -996,8 +1005,18 @@ function buildAtmosphereSignature(
     a.multipleScattering,
     numOr(a.transmittanceMinLightElevationDegrees, -90),
     a.aerialPerspectiveDistanceScale,
-    a.backgroundOnly ? 1 : 0,
-    numOr(a.sunAngularRadius, 0.004675),
+    numOr(a.aerialPerspectiveStartDepth, 100),
+    a.aerialPerspectiveQuality ?? 'rgb',
+    numOr(a.fastAerialDepth, 16),
+    numOr(a.skyViewSampleCountMin, 4),
+    numOr(a.skyViewSampleCountMax, 32),
+    a.transmittanceSmallFormat ? 1 : 0,
+    numOr(a.sampleCountMaxPerSlice, 2),
+    a.skyAtmosphereAffectsHeightFog === false ? 0 : 1,
+    numOr(a.heightFogContribution, 1),
+    numOr(slf?.[0], 1),
+    numOr(slf?.[1], 1),
+    numOr(slf?.[2], 1),
     numOr(gc?.[0], 0),
     numOr(gc?.[1], 0),
     numOr(gc?.[2], 0),
@@ -1024,7 +1043,6 @@ function readNarrowVec3(
 
 function readAtmosphereSnapshotNarrow(read: AutowireWorldRead, entity: unknown, comp: unknown) {
   return {
-    backgroundOnly: read.getFieldValue(entity, comp, 'backgroundOnly') === 1,
     planetRadius: read.getFieldValue(entity, comp, 'planetRadius'),
     atmosphereHeight: read.getFieldValue(entity, comp, 'atmosphereHeight'),
     rayleighScattering: readNarrowVec3(
@@ -1040,6 +1058,7 @@ function readAtmosphereSnapshotNarrow(read: AutowireWorldRead, entity: unknown, 
     mieScattering: read.getFieldValue(entity, comp, 'mieScattering'),
     mieAbsorption: read.getFieldValue(entity, comp, 'mieAbsorption'),
     mieScaleHeight: read.getFieldValue(entity, comp, 'mieScaleHeight'),
+    mieAnisotropy: read.getFieldValue(entity, comp, 'mieAnisotropy'),
     absorption: readNarrowVec3(read, entity, comp, 'absorption', 0.65e-6, 1.881e-6, 0.085e-6),
     absorptionPeakHeight: read.getFieldValue(entity, comp, 'absorptionPeakHeight'),
     absorptionHalfWidth: read.getFieldValue(entity, comp, 'absorptionHalfWidth'),
@@ -1050,13 +1069,25 @@ function readAtmosphereSnapshotNarrow(read: AutowireWorldRead, entity: unknown, 
       comp,
       'transmittanceMinLightElevationDegrees',
     ),
-    sunAngularRadius: read.getFieldValue(entity, comp, 'sunAngularRadius'),
+    skyLuminanceFactor: readNarrowVec3(read, entity, comp, 'skyLuminanceFactor', 1, 1, 1),
+    heightFogContribution: read.getFieldValue(entity, comp, 'heightFogContribution'),
+    skyViewSampleCountMin: read.getFieldValue(entity, comp, 'skyViewSampleCountMin'),
+    skyViewSampleCountMax: read.getFieldValue(entity, comp, 'skyViewSampleCountMax'),
+    rayMarchSampleCountMin: read.getFieldValue(entity, comp, 'rayMarchSampleCountMin'),
+    rayMarchSampleCountMax: read.getFieldValue(entity, comp, 'rayMarchSampleCountMax'),
+    rayMarchDistanceToMaxSamplesMeters: read.getFieldValue(
+      entity,
+      comp,
+      'rayMarchDistanceToMaxSamplesMeters',
+    ),
+    transmittanceSmallFormat: read.getFieldValue(entity, comp, 'transmittanceSmallFormat') === 1,
+    aerialPerspectiveDepth: read.getFieldValue(entity, comp, 'aerialPerspectiveDepth'),
+    aerialPerspectiveStart: read.getFieldValue(entity, comp, 'aerialPerspectiveStart'),
     aerialPerspectiveDistanceScale: read.getFieldValue(
       entity,
       comp,
       'aerialPerspectiveDistanceScale',
     ),
-    mieAnisotropy: read.getFieldValue(entity, comp, 'mieAnisotropy'),
   };
 }
 
@@ -1200,29 +1231,29 @@ function finalizeCameraSelection(
   chosenPost: boolean,
   chosenAa: number,
   chosenExp: number,
-  chosenTsrQuality: number | undefined,
+  chosenTemporalUpscalerQuality: number | undefined,
   nonTargetKey: number | null,
   nonTargetPost: boolean,
   nonTargetAa: number,
   nonTargetExp: number,
-  nonTargetTsrQuality: number | undefined,
+  nonTargetTemporalUpscalerQuality: number | undefined,
   offscreenKey: number | null,
   offscreenPost: boolean,
   offscreenAa: number,
   offscreenExp: number,
-  offscreenTsrQuality: number | undefined,
+  offscreenTemporalUpscalerQuality: number | undefined,
   defaultAntialias?: number,
 ): {
   readonly aa: number;
   readonly expMode: number;
-  readonly tsrQuality?: number | undefined;
+  readonly temporalUpscalerQuality?: number | undefined;
   readonly resolvedCamKey: number | null;
 } {
   if (chosenKey !== null) {
     return {
       aa: chosenPost ? resolveCameraAntialias(chosenAa, defaultAntialias) : ANTIALIAS_NONE,
       expMode: chosenExp,
-      tsrQuality: chosenTsrQuality,
+      temporalUpscalerQuality: chosenTemporalUpscalerQuality,
       resolvedCamKey: chosenKey,
     };
   }
@@ -1230,7 +1261,7 @@ function finalizeCameraSelection(
     return {
       aa: nonTargetPost ? resolveCameraAntialias(nonTargetAa, defaultAntialias) : ANTIALIAS_NONE,
       expMode: nonTargetExp,
-      tsrQuality: nonTargetTsrQuality,
+      temporalUpscalerQuality: nonTargetTemporalUpscalerQuality,
       resolvedCamKey: nonTargetKey,
     };
   }
@@ -1238,7 +1269,7 @@ function finalizeCameraSelection(
     return {
       aa: offscreenPost ? resolveCameraAntialias(offscreenAa, defaultAntialias) : ANTIALIAS_NONE,
       expMode: offscreenExp,
-      tsrQuality: offscreenTsrQuality,
+      temporalUpscalerQuality: offscreenTemporalUpscalerQuality,
       resolvedCamKey: offscreenKey,
     };
   }
@@ -1246,19 +1277,19 @@ function finalizeCameraSelection(
 }
 
 export class KernelAutowireSync<TWorld = unknown> {
-  private lumenCfg: EcsLumenAutowireConfig | undefined;
+  private dynamicGiCfg: EcsDynamicGiAutowireConfig | undefined;
   private readonly comps: KernelAutowireComponents;
   private readonly scratch = new Float32Array(16);
   private h: {
-    lumen?: LumenHwrtKernelFeatureHandle | undefined;
+    dynamicGi?: DynamicGiKernelFeatureHandle | undefined;
     atmo?: AtmosphereSkyKernelFeatureHandle | undefined;
     fog?: FroxelVolumetricFogFeatureHandle | undefined;
     fogEnabled?: boolean | undefined;
     ssr?: SsrKernelFeatureHandle | undefined;
     smaa?: SmaaKernelFeatureHandle | undefined;
     smaaEnabled?: boolean | undefined;
-    tsr?: TsrKernelFeatureHandle | undefined;
-    tsrEnabled?: boolean | undefined;
+    temporalUpscaler?: TemporalUpscalerKernelFeatureHandle | undefined;
+    temporalUpscalerEnabled?: boolean | undefined;
     taa?: TaaKernelFeatureHandle | undefined;
     taaEnabled?: boolean | undefined;
     taaBlend?: number | undefined;
@@ -1282,9 +1313,9 @@ export class KernelAutowireSync<TWorld = unknown> {
   private aerialSamples = 2;
   private atmosphereLightsFog = true;
   private readonly defaultAerialQuality: 'rgb' | 'fast';
-  private lumenDiag: {
-    requestedMode: 'lumen-hwrt' | 'off';
-    effectiveMode: 'lumen-hwrt' | 'off';
+  private dynamicGiDiag: {
+    requestedMode: 'dynamic-gi' | 'off';
+    effectiveMode: 'dynamic-gi' | 'off';
     fallbackReason: string | null;
     active: boolean;
     error?: string | undefined;
@@ -1297,11 +1328,11 @@ export class KernelAutowireSync<TWorld = unknown> {
 
   constructor(
     comps: KernelAutowireComponents,
-    cfg?: EcsLumenAutowireConfig,
+    cfg?: EcsDynamicGiAutowireConfig,
     defaultAerialQuality: 'rgb' | 'fast' = 'rgb',
   ) {
     this.comps = comps;
-    this.lumenCfg = cfg;
+    this.dynamicGiCfg = cfg;
     this.defaultAerialQuality = defaultAerialQuality;
     this.aerialQuality = defaultAerialQuality;
   }
@@ -1323,11 +1354,11 @@ export class KernelAutowireSync<TWorld = unknown> {
   getAtmosphereAerialQuality(): 'rgb' | 'fast' {
     return this.aerialQuality;
   }
-  setLumenConfig = (cfg: EcsLumenAutowireConfig | undefined) => {
-    this.lumenCfg = cfg;
+  setDynamicGiConfig = (cfg: EcsDynamicGiAutowireConfig | undefined) => {
+    this.dynamicGiCfg = cfg;
   };
   getAmbientOcclusionInput = () => this.aoInput;
-  getLumenDiagnostics = () => this.lumenDiag;
+  getDynamicGiDiagnostics = () => this.dynamicGiDiag;
   getAtmosphereAerialInput = () => this.aerialInput;
   getVolumetricFogHandle = () => this.h.fog;
   getSubsystemsAutowireFlags = () => ({
@@ -1339,7 +1370,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     return this.skyIblSig;
   }
   resetTemporalHistory(): void {
-    this.h.tsr?.resetHistory();
+    this.h.temporalUpscaler?.resetHistory();
     this.h.taa?.resetHistory?.();
     this.h.fog?.resetHistory?.();
   }
@@ -1381,14 +1412,14 @@ export class KernelAutowireSync<TWorld = unknown> {
     }
   }
 
-  private syncLumenAutowire(host: KernelAutowireHostAdapter<TWorld>): void {
-    if (this.lumenCfg === undefined || !host.enableLumenHwrt) return;
+  private syncDynamicGiAutowire(host: KernelAutowireHostAdapter<TWorld>): void {
+    if (this.dynamicGiCfg === undefined || !host.enableDynamicGi) return;
     if (
-      this.lumenCfg === false ||
-      (typeof this.lumenCfg === 'object' && this.lumenCfg.enabled === false)
+      this.dynamicGiCfg === false ||
+      (typeof this.dynamicGiCfg === 'object' && this.dynamicGiCfg.enabled === false)
     ) {
-      if (this.h.lumen) host.setFeatureEnabled(this.h.lumen.feature.name, false);
-      this.lumenDiag = {
+      if (this.h.dynamicGi) host.setFeatureEnabled(this.h.dynamicGi.feature.name, false);
+      this.dynamicGiDiag = {
         requestedMode: 'off',
         effectiveMode: 'off',
         fallbackReason: 'disabled-by-config',
@@ -1396,10 +1427,12 @@ export class KernelAutowireSync<TWorld = unknown> {
       };
       return;
     }
-    if (!this.h.lumen) {
-      const r = host.enableLumenHwrt(typeof this.lumenCfg === 'object' ? this.lumenCfg : {});
+    if (!this.h.dynamicGi) {
+      const r = host.enableDynamicGi(
+        typeof this.dynamicGiCfg === 'object' ? this.dynamicGiCfg : {},
+      );
       if (r.ok) {
-        this.h.lumen = r.value;
+        this.h.dynamicGi = r.value;
       } else {
         const msg = r.error.message ?? String(r.error);
         const reason =
@@ -1407,8 +1440,8 @@ export class KernelAutowireSync<TWorld = unknown> {
           (msg.includes('native-tlas-unavailable')
             ? 'native-tlas-unavailable'
             : 'feature-init-failed');
-        this.lumenDiag = {
-          requestedMode: 'lumen-hwrt',
+        this.dynamicGiDiag = {
+          requestedMode: 'dynamic-gi',
           effectiveMode: 'off',
           fallbackReason: reason,
           active: false,
@@ -1416,11 +1449,11 @@ export class KernelAutowireSync<TWorld = unknown> {
         };
       }
     }
-    if (this.h.lumen) {
-      host.setFeatureEnabled(this.h.lumen.feature.name, true);
-      this.lumenDiag = {
-        requestedMode: 'lumen-hwrt',
-        effectiveMode: 'lumen-hwrt',
+    if (this.h.dynamicGi) {
+      host.setFeatureEnabled(this.h.dynamicGi.feature.name, true);
+      this.dynamicGiDiag = {
+        requestedMode: 'dynamic-gi',
+        effectiveMode: 'dynamic-gi',
         fallbackReason: null,
         active: true,
       };
@@ -1449,7 +1482,7 @@ export class KernelAutowireSync<TWorld = unknown> {
           read !== undefined
             ? readAtmosphereSnapshotNarrow(read, row.entity, atmoC)
             : row.get(atmoC);
-        wantAerial = !a.backgroundOnly;
+        wantAerial = true;
         const built = buildAtmosphereSkyParams(a as never, sun);
         const atmoOpts = built.atmoOpts as {
           -readonly [K in keyof typeof built.atmoOpts]: (typeof built.atmoOpts)[K];
@@ -1620,7 +1653,7 @@ export class KernelAutowireSync<TWorld = unknown> {
         if (!liveSet.has(oldKey)) {
           const vk = `camera:${oldKey}`;
           if (host.releaseRetiredCameraHistory) host.releaseRetiredCameraHistory(vk);
-          else this.h.tsr?.releaseHistory(vk);
+          else this.h.temporalUpscaler?.releaseHistory(vk);
         }
       }
     }
@@ -1638,7 +1671,7 @@ export class KernelAutowireSync<TWorld = unknown> {
   ): {
     readonly aa: number;
     readonly expMode: number;
-    readonly tsrQuality?: number | undefined;
+    readonly temporalUpscalerQuality?: number | undefined;
     readonly resolvedCamKey: number | null;
   } {
     if (isComp) return { aa: 0, expMode: 0, resolvedCamKey: null };
@@ -1660,17 +1693,17 @@ export class KernelAutowireSync<TWorld = unknown> {
     let chosenPost = true;
     let chosenAa = 0;
     let chosenExp = 0;
-    let chosenTsrQuality: number | undefined;
+    let chosenTemporalUpscalerQuality: number | undefined;
     let nonTargetKey: number | null = null;
     let nonTargetPost = true;
     let nonTargetAa = 0;
     let nonTargetExp = 0;
-    let nonTargetTsrQuality: number | undefined;
+    let nonTargetTemporalUpscalerQuality: number | undefined;
     let offscreenKey: number | null = null;
     let offscreenPost = true;
     let offscreenAa = 0;
     let offscreenExp = 0;
-    let offscreenTsrQuality: number | undefined;
+    let offscreenTemporalUpscalerQuality: number | undefined;
 
     camQ.value.forEach((r) => {
       const entityKey = Number(r.entity);
@@ -1698,31 +1731,32 @@ export class KernelAutowireSync<TWorld = unknown> {
       const post = readCameraRowPost(r, camComp, read, raw);
       const aa = readCameraNumericField(r, camComp, read, raw, 'antialias');
       const expMode = readCameraNumericField(r, camComp, read, raw, 'exposureMode');
-      const tsrQuality =
+      const temporalUpscalerQuality =
         read !== undefined
-          ? read.getFieldValue(r.entity, camComp, 'tsrQuality')
-          : (raw as { readonly tsrQuality?: number } | undefined)?.tsrQuality;
+          ? read.getFieldValue(r.entity, camComp, 'temporalUpscalerQuality')
+          : (raw as { readonly temporalUpscalerQuality?: number } | undefined)
+              ?.temporalUpscalerQuality;
       const target = readCameraNumericField(r, camComp, read, raw, 'target');
       if (isExact) {
         chosenKey = entityKey;
         chosenPost = post;
         chosenAa = aa;
         chosenExp = expMode;
-        chosenTsrQuality = tsrQuality;
+        chosenTemporalUpscalerQuality = temporalUpscalerQuality;
       } else if (camSel === undefined && target !== 0) {
         if (offscreenKey === null) {
           offscreenKey = entityKey;
           offscreenPost = post;
           offscreenAa = aa;
           offscreenExp = expMode;
-          offscreenTsrQuality = tsrQuality;
+          offscreenTemporalUpscalerQuality = temporalUpscalerQuality;
         }
       } else if (nonTargetKey === null) {
         nonTargetKey = entityKey;
         nonTargetPost = post;
         nonTargetAa = aa;
         nonTargetExp = expMode;
-        nonTargetTsrQuality = tsrQuality;
+        nonTargetTemporalUpscalerQuality = temporalUpscalerQuality;
       }
     });
 
@@ -1742,63 +1776,76 @@ export class KernelAutowireSync<TWorld = unknown> {
       chosenPost,
       chosenAa,
       chosenExp,
-      chosenTsrQuality,
+      chosenTemporalUpscalerQuality,
       nonTargetKey,
       nonTargetPost,
       nonTargetAa,
       nonTargetExp,
-      nonTargetTsrQuality,
+      nonTargetTemporalUpscalerQuality,
       offscreenKey,
       offscreenPost,
       offscreenAa,
       offscreenExp,
-      offscreenTsrQuality,
+      offscreenTemporalUpscalerQuality,
       defaultAntialias,
     );
   }
 
-  private applyTsrAutowire(
+  private applyTemporalUpscalerAutowire(
     host: KernelAutowireHostAdapter<TWorld>,
     aa: number,
     isComp: boolean,
     camSel: unknown,
     resolvedCamKey: number | null,
   ): boolean {
-    const enTsr = host.enableTsr;
-    const reqTsr = aa === this.comps.antialiasTsr && typeof enTsr === 'function';
-    if (reqTsr && !this.h.tsr && enTsr) {
-      const r = enTsr.call(host, { varianceGamma: TSR_VARIANCE_GAMMA });
+    const enTemporalUpscaler = host.enableTemporalUpscaler;
+    const reqTemporalUpscaler =
+      aa === this.comps.antialiasTemporalUpscaler && typeof enTemporalUpscaler === 'function';
+    if (reqTemporalUpscaler && !this.h.temporalUpscaler && enTemporalUpscaler) {
+      const r = enTemporalUpscaler.call(host, { varianceGamma: TEMPORAL_UPSCALER_VARIANCE_GAMMA });
       if (r.ok) {
-        this.h.tsr = r.value;
-        this.h.tsrEnabled = true;
-        host.setFeatureEnabled('kernel.tsr', true);
+        this.h.temporalUpscaler = r.value;
+        this.h.temporalUpscalerEnabled = true;
+        host.setFeatureEnabled('kernel.temporalUpscaler', true);
       }
-    } else if (this.h.tsr && Boolean(this.h.tsrEnabled) !== reqTsr) {
-      if (reqTsr && camSel === undefined && resolvedCamKey === null) this.h.tsr.resetHistory();
-      host.setFeatureEnabled('kernel.tsr', reqTsr);
-      this.h.tsrEnabled = reqTsr;
+    } else if (
+      this.h.temporalUpscaler &&
+      Boolean(this.h.temporalUpscalerEnabled) !== reqTemporalUpscaler
+    ) {
+      if (reqTemporalUpscaler && camSel === undefined && resolvedCamKey === null)
+        this.h.temporalUpscaler.resetHistory();
+      host.setFeatureEnabled('kernel.temporalUpscaler', reqTemporalUpscaler);
+      this.h.temporalUpscalerEnabled = reqTemporalUpscaler;
     }
-    const actualTsr = reqTsr && Boolean(this.h.tsr);
-    if (!actualTsr && this.h.tsr && !isComp) {
+    const actualTemporalUpscaler = reqTemporalUpscaler && Boolean(this.h.temporalUpscaler);
+    if (!actualTemporalUpscaler && this.h.temporalUpscaler && !isComp) {
       const entityKey = camSel !== undefined ? Number(camSel) : resolvedCamKey;
-      this.h.tsr.releaseHistory(entityKey !== null ? `camera:${entityKey}` : 'default');
+      this.h.temporalUpscaler.releaseHistory(
+        entityKey !== null ? `camera:${entityKey}` : 'default',
+      );
     }
-    return actualTsr;
+    return actualTemporalUpscaler;
   }
 
   private applyTaaAutowire(
     host: KernelAutowireHostAdapter<TWorld>,
     aa: number,
-    actualTsr: boolean,
+    actualTemporalUpscaler: boolean,
     camSel: unknown,
   ): void {
-    const isTsrFallback = aa === this.comps.antialiasTsr && !actualTsr;
-    const wantTaa = aa === this.comps.antialiasTaa || isTsrFallback;
-    const targetBlend = aa === this.comps.antialiasTsr ? TSR_DEFAULT_BLEND : TAA_DEFAULT_BLEND;
+    const isTemporalUpscalerFallback =
+      aa === this.comps.antialiasTemporalUpscaler && !actualTemporalUpscaler;
+    const wantTaa = aa === this.comps.antialiasTaa || isTemporalUpscalerFallback;
+    const targetBlend =
+      aa === this.comps.antialiasTemporalUpscaler
+        ? TEMPORAL_UPSCALER_DEFAULT_BLEND
+        : TAA_DEFAULT_BLEND;
     if (wantTaa && !this.h.taa) {
       const r = host.enableTaa({
         blendFactor: targetBlend,
-        ...(isTsrFallback ? { varianceClipGamma: TSR_VARIANCE_GAMMA } : {}),
+        ...(isTemporalUpscalerFallback
+          ? { varianceClipGamma: TEMPORAL_UPSCALER_VARIANCE_GAMMA }
+          : {}),
       });
       if (r.ok) {
         this.h.taa = r.value;
@@ -1845,19 +1892,29 @@ export class KernelAutowireSync<TWorld = unknown> {
     defaultAntialias?: number,
     read?: AutowireWorldRead,
   ): void {
-    const { aa, expMode, tsrQuality, resolvedCamKey } = this.readCameraSelectionAndPrune(
-      rawWorld,
-      world,
+    const { aa, expMode, temporalUpscalerQuality, resolvedCamKey } =
+      this.readCameraSelectionAndPrune(
+        rawWorld,
+        world,
+        host,
+        isComp,
+        camSel,
+        defaultAntialias,
+        read,
+      );
+    this.msaaSampleCount = aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA ? 4 : 1;
+    const actualTemporalUpscaler = this.applyTemporalUpscalerAutowire(
       host,
+      aa,
       isComp,
       camSel,
-      defaultAntialias,
-      read,
+      resolvedCamKey,
     );
-    this.msaaSampleCount = aa === ANTIALIAS_MSAA || aa === ANTIALIAS_MSAA_FXAA ? 4 : 1;
-    const actualTsr = this.applyTsrAutowire(host, aa, isComp, camSel, resolvedCamKey);
-    if (actualTsr) this.h.tsr?.setCameraQuality(cameraTsrPreset(tsrQuality));
-    this.applyTaaAutowire(host, aa, actualTsr, camSel);
+    if (actualTemporalUpscaler)
+      this.h.temporalUpscaler?.setCameraQuality(
+        cameraTemporalUpscalerPreset(temporalUpscalerQuality),
+      );
+    this.applyTaaAutowire(host, aa, actualTemporalUpscaler, camSel);
     this.applySmaaAutowire(host, aa);
     const enAe = host.enableAutoExposure;
     const wantAe = expMode === this.comps.exposureAuto && typeof enAe === 'function';
@@ -1890,7 +1947,7 @@ export class KernelAutowireSync<TWorld = unknown> {
     try {
       const world = rawWorld as unknown as WorldLike;
       const read = this.comps.getWorldRead?.(rawWorld);
-      this.syncLumenAutowire(host);
+      this.syncDynamicGiAutowire(host);
       const isComp = camSel === 'composite-only';
       const sun = isComp ? undefined : readSun(world, this.comps, read);
       if (!isComp) {

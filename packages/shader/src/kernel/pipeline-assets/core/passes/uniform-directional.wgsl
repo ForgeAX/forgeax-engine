@@ -19,9 +19,13 @@
         if (u_scene.shadow_params.x > 0.5 && recv_shadow) {
           atten = atten * mix(1.0, fb_dir_shadow, saturate(u_scene.shadow_params.y));
         }
-__FX_TPL_0__
+#ifdef KERNEL_UNIFORM_CONTACT
+        atten = atten * fb_contact_vis;
+#endif
       }
       var radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten;
-__FX_SOLAR__
-      direct = direct + __FX_TPL_2__ * radiance;
+#ifdef KERNEL_UNIFORM_SOLAR
+KERNEL_UNIFORM_SOLAR_MOD_STMT
+#endif
+      direct = direct + KERNEL_UNIFORM_BRDF_EXPR * radiance;
     }

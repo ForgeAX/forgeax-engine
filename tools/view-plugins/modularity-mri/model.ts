@@ -461,8 +461,11 @@ export function normalizeMriError(
   const code = aborted ? 'analyze-aborted' : rawCode;
   const hint = aborted
     ? 'Analysis was cancelled before completion. Previous report is preserved.'
-    : (firstString([failure?.hint, rec.hint, rec.message]) ??
-      'Modularity analysis failed.');
+    : resolveErrorHint(
+        code,
+        firstString([failure?.hint, rec.hint, rec.message]),
+        firstString([failureDetail?.reason, payload?.reason, detail?.reason, rec.reason]),
+      );
   const rawCommand = firstString([
     payload?.command,
     failureDetail?.command,
@@ -475,16 +478,156 @@ export function normalizeMriError(
   return { code, hint, busy, aborted, command };
 }
 
-export function formatCachedTime(iso: string | undefined): string {
+const GENERIC_ANALYZE_HINT = 'Inspect the underlying diagnostic and repair the owning input.';
+
+function resolveErrorHint(
+  code: string,
+  baseHint: string | undefined,
+  reason: string | undefined,
+): string {
+  const distinctReason = reason && reason !== code ? reason : undefined;
+  if (distinctReason && (!baseHint || baseHint === GENERIC_ANALYZE_HINT)) return distinctReason;
+  if (distinctReason && baseHint && !baseHint.includes(distinctReason)) {
+    return `${baseHint} (${distinctReason})`;
+  }
+  return baseHint ?? 'Modularity analysis failed.';
+}
+
+export function formatCachedTime(iso: string | undefined, locale?: string): string {
   if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString(undefined, {
+  const intlLocale = locale === 'zh' ? 'zh-CN' : locale === 'en' ? 'en-US' : undefined;
+  return date.toLocaleString(intlLocale, {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+const ZH_DOMAIN_LABELS: Readonly<Record<string, string>> = {
+  kernel: '内核',
+  render: '渲染',
+  simulation: '仿真',
+  assets: '资产',
+  platform: '平台',
+  diagnostics: '诊断',
+};
+
+const ZH_GROUP_LABELS: Readonly<Record<string, string>> = {
+  lighting: '光照',
+  'anti-aliasing': '抗锯齿',
+  shadows: '阴影',
+  geometry: '几何',
+  atmosphere: '大气',
+  'post-process': '后处理',
+  reflections: '反射',
+  rendering: '渲染',
+  materials: '材质',
+  transparency: '透明',
+  environment: '环境',
+  subsystem: '子系统',
+  diagnostics: '诊断',
+};
+
+const ZH_REALM_LABELS: Readonly<Record<string, string>> = {
+  world: '世界',
+  render: '渲染',
+  host: '宿主',
+  shared: '共享',
+};
+
+const ZH_TIER_LABELS: Readonly<Record<string, string>> = {
+  kernel: '内核',
+  domain: '域',
+};
+
+const ZH_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  js: 'JS',
+  wasm: 'WASM',
+  asset: '资产',
+  shader: '着色器',
+  font: '字体',
+  html: 'HTML',
+  other: '其他',
+};
+
+const ZH_KIND_LABELS: Readonly<Record<string, string>> = {
+  engine: '引擎',
+  npm: 'NPM',
+  project: '项目',
+  virtual: '虚拟',
+};
+
+function lookupLabel(map: Readonly<Record<string, string>>, value: string, locale: string): string {
+  return locale === 'zh' ? (map[value] ?? value) : value;
+}
+
+export function formatDomainLabel(domain: string, locale: string): string {
+  return lookupLabel(ZH_DOMAIN_LABELS, domain, locale);
+}
+
+export function formatGroupLabel(group: string, locale: string): string {
+  return lookupLabel(ZH_GROUP_LABELS, group, locale);
+}
+
+export function formatRealmLabel(realm: string, locale: string): string {
+  return lookupLabel(ZH_REALM_LABELS, realm, locale);
+}
+
+export function formatTierLabel(tier: string, locale: string): string {
+  return lookupLabel(ZH_TIER_LABELS, tier, locale);
+}
+
+export function formatCategoryLabel(category: string, locale: string): string {
+  return lookupLabel(ZH_CATEGORY_LABELS, category, locale);
+}
+
+export function formatKindLabel(kind: string, locale: string): string {
+  return lookupLabel(ZH_KIND_LABELS, kind, locale);
+}
+
+const DUP_HEAVY_MODULE_RE =
+  /^Duplicate heavy module "([^"]+)" \((\d+) B max\) appears in (\d+) chunks: (.+)$/;
+const DUP_WASM_SIZED_RE =
+  /^Duplicate WASM artifact "([^"]+)" \((\d+) B\) emitted (\d+) times: (.+)$/;
+const DUP_WASM_PLAIN_RE = /^Duplicate WASM artifact "([^"]+)" emitted (\d+) times: (.+)$/;
+
+export type DuplicateWarningKey = 'dupHeavyModule' | 'dupWasmSized' | 'dupWasmPlain';
+
+/** Format canonical duplicate warnings through the active locale catalog. */
+export function localizeDuplicateWarning(
+  warning: string,
+  translate: (key: DuplicateWarningKey, vars: Record<string, string | number>) => string,
+): string {
+  const heavy = DUP_HEAVY_MODULE_RE.exec(warning);
+  if (heavy) {
+    return translate('dupHeavyModule', {
+      label: heavy[1] ?? '',
+      bytes: formatBytes(Number(heavy[2] ?? 0)),
+      count: Number(heavy[3] ?? 0),
+      items: heavy[4] ?? '',
+    });
+  }
+  const wasmSized = DUP_WASM_SIZED_RE.exec(warning);
+  if (wasmSized) {
+    return translate('dupWasmSized', {
+      stem: wasmSized[1] ?? '',
+      bytes: formatBytes(Number(wasmSized[2] ?? 0)),
+      count: Number(wasmSized[3] ?? 0),
+      items: wasmSized[4] ?? '',
+    });
+  }
+  const wasmPlain = DUP_WASM_PLAIN_RE.exec(warning);
+  if (wasmPlain) {
+    return translate('dupWasmPlain', {
+      stem: wasmPlain[1] ?? '',
+      count: Number(wasmPlain[2] ?? 0),
+      items: wasmPlain[3] ?? '',
+    });
+  }
+  return warning;
 }
 
 export function sortByField<T>(

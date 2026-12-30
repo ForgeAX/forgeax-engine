@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';

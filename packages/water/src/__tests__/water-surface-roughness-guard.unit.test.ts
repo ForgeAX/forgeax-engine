@@ -9,10 +9,12 @@ const WATER_DEFORMATION_WGSL = readFileSync(
   resolve(SHADER_DIR, 'water-deformation-default.wgsl'),
   'utf8',
 );
-const SLW_LOWERING_TS = readFileSync(
-  resolve(import.meta.dirname, '../render/slw-material-lowering.ts'),
+const SLW_MEDIUM_TRANSPORT_WGSL = readFileSync(
+  resolve(SHADER_DIR, 'slw/medium-transport.wgsl'),
   'utf8',
 );
+const SLW_CAUSTICS_WGSL = readFileSync(resolve(SHADER_DIR, 'slw/caustics.wgsl'), 'utf8');
+const SLW_SHADING_MODEL_WGSL = readFileSync(resolve(SHADER_DIR, 'slw/shading-model.wgsl'), 'utf8');
 const WATER_WAVES_WGSL = readFileSync(resolve(SHADER_DIR, 'water-waves.wgsl'), 'utf8');
 const WATER_ADVANCED_SAMPLING_WGSL = readFileSync(
   resolve(SHADER_DIR, 'water-advanced-sampling.wgsl'),
@@ -54,6 +56,8 @@ describe('Single-Layer Water anti-oscillation roughness and distant-wave guards'
     expect(texSurfFn).toContain('- vec2<f32>(0.5)');
     expect(texSurfFn).not.toContain('* 2.0 - vec2<f32>(1.0)');
     expect(texSurfFn).not.toContain('ceil(farBlendAlpha)');
+    expect(WATER_SURFACE_WGSL).toContain('let pan = timeSeconds * speed;');
+    expect(texSurfFn.match(/material\.distantWaterSpeed/g)?.length).toBe(2);
 
     expect(WATER_SURFACE_WGSL).toContain(
       'surfaceNormalYUp = normalize(mix(surfaceNormalYUp, riverFlow.xyz, riverFlow.w));',
@@ -80,18 +84,24 @@ describe('Single-Layer Water anti-oscillation roughness and distant-wave guards'
     expect(WATER_ADVANCED_SAMPLING_WGSL).toContain('0.1');
   });
 
-  it('locks standard 0.1656 distortion scale, vertical shallow-water refraction gate, un-refracted shore opacity, and 4.5m caustics envelope', () => {
+  it('locks standard 0.1656 distortion scale without uncancelled 4x bias, vertical shallow-water refraction gate, un-refracted shore opacity, and 4.5m caustics envelope', () => {
     expect(WATER_BASE_PARAMETERS.causticsMaxIntensity).toBe(0.4);
-    expect(SLW_LOWERING_TS).toContain('vec2<f32>(0.1656, -0.1656)');
-    expect(SLW_LOWERING_TS).not.toContain('vec2<f32>(0.25, -0.25)');
-    expect(SLW_LOWERING_TS).toContain('_slw_vert_col_m');
-    expect(SLW_LOWERING_TS).toContain('max(0.0, _slw_bdepth0 - _slw_sdepth)');
-    expect(SLW_LOWERING_TS).toContain('smoothstep(2.5, 4.5, effDepthM)');
-    expect(SLW_LOWERING_TS).toContain('effDepthM >= 4.5');
-    expect(SLW_LOWERING_TS).toContain('vec3<f32>(-0.35)');
+    expect(SLW_MEDIUM_TRANSPORT_WGSL).toContain('vec2<f32>(0.1656, -0.1656)');
+    expect(SLW_MEDIUM_TRANSPORT_WGSL).not.toContain('vec2<f32>(0.25, -0.25)');
+    expect(SLW_MEDIUM_TRANSPORT_WGSL).not.toMatch(
+      /\*\s*4\.0\s*\*\s*clamp\(\(bDepthM - sDepthM\) \/ 0\.30/,
+    );
+    expect(SLW_SHADING_MODEL_WGSL).toContain('vertColM');
+    expect(SLW_SHADING_MODEL_WGSL).toContain('max(0.0, bdepth0 - sdepth)');
+    expect(SLW_MEDIUM_TRANSPORT_WGSL).toContain(
+      'return select(rawViewDepthM, fallbackViewDepthM, refrWorldY > waterCeilY);',
+    );
+    expect(SLW_CAUSTICS_WGSL).toContain('smoothstep(2.5, 4.5, effDepthM)');
+    expect(SLW_CAUSTICS_WGSL).toContain('effDepthM >= 4.5');
+    expect(SLW_CAUSTICS_WGSL).toContain('vec3<f32>(-0.35)');
   });
 
-  it('prevents 1px cross-body junction seams via priority-ordered WaterInfo draws, shared WaveVelocityMask, and global morph grid', () => {
+  it('prevents 1px cross-body junction seams via priority-ordered WaterInfo draws, shared flow velocity wave masking, and global morph grid', () => {
     expect(WATER_INFO_SYNC_TS).toContain('const orderedZoneBodies = [...zoneBodies].sort(');
     expect(WATER_INFO_SYNC_TS).toContain("const rankA = a.bodyType === 'river' ? 1 : 0;");
     expect(WATER_DEFORMATION_WGSL).toContain(

@@ -1,4 +1,4 @@
-import { DirectRowIndirectDrawPool } from '@forgeax/engine-shader/kernel-srp';
+import { DirectRowIndirectDrawPool } from '@forgeax/engine-shader/kernel-frame';
 import { expect, it } from 'vitest';
 import type { KernelAssetApi } from '../contract.js';
 import { ok } from '../errors.js';

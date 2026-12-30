@@ -530,7 +530,7 @@ fn hitSpotAttenuation(light: Light, pos: vec3f) -> f32 {
  let cone=select(smoothstep(light.cone.y,light.cone.x,c),step(light.cone.y,c),light.cone.x<=light.cone.y);
  return dist*cone;
 }
-// UE 5.8 LumenReflections Hit Lighting: evaluate full Cook-Torrance GGX direct
+// Hardware Ray-Traced Reflection Hit Lighting: evaluate full Cook-Torrance GGX direct
 // specular + energy-conserving diffuse with 1-hit hardware visibility at the exact
 // HWRT hit point for glossy hits, combining with the Surface Cache multi-bounce
 // indirect (cardLit - cardDirect) plus emission. Single call site avoids duplicating

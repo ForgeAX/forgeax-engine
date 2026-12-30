@@ -64,6 +64,84 @@ export interface TrimRegion {
 
 export type UvChannel = 'uv0' | 'uv1';
 
+/**
+ * Canonical internal metric UV scale unit shared across Rust `kernel-core::uv::pipeline`
+ * and TS UV projection helpers (`uv = pos_meters / metersPerUv`).
+ *
+ * Proposed `SolidUnwrapUvOptions` migration for batch integration:
+ * - Add explicit `readonly metersPerUv?: number` and `readonly uvPerMeter?: number`
+ *   (mutually exclusive; never silently invert existing `scale`).
+ * - Keep bare `scale?: number` explicitly interpreted as `uvPerMeter` until callers
+ *   migrate and the next version boundary retires ambiguous bare `scale`.
+ * - Wire `mk_solid_project_box_uv_ex(h, u_scale, v_scale, scale_unit, offset_u, offset_v, align_axis, origin_mode, channel_id, flags)`
+ *   using `UvScale::from_unit_code(scale_unit, value)`.
+ */
+export const CANONICAL_UV_SCALE_UNIT = 'metersPerUv' as const;
+export type UvScaleUnit = 'metersPerUv' | 'uvPerMeter';
+
+export type UvScaleSpec =
+  | { readonly metersPerUv: number; readonly uvPerMeter?: never }
+  | { readonly uvPerMeter: number; readonly metersPerUv?: never };
+
+function resolveScalarUvScale(
+  scale: number | UvScaleSpec,
+  unit: UvScaleUnit,
+  target: UvScaleUnit,
+): Result<number, ModelingError> {
+  let sourceUnit: UvScaleUnit = unit;
+  let value: number;
+  if (typeof scale === 'number') {
+    value = scale;
+  } else {
+    const raw = scale as { readonly metersPerUv?: number; readonly uvPerMeter?: number };
+    if (raw.metersPerUv !== undefined && raw.uvPerMeter !== undefined) {
+      return invalidArgument(
+        'specify either metersPerUv or uvPerMeter, not both',
+        { metersPerUv: raw.metersPerUv, uvPerMeter: raw.uvPerMeter },
+        'pass only one explicit UV scale unit',
+      );
+    }
+    if (raw.metersPerUv !== undefined) {
+      sourceUnit = 'metersPerUv';
+      value = raw.metersPerUv;
+    } else if (raw.uvPerMeter !== undefined) {
+      sourceUnit = 'uvPerMeter';
+      value = raw.uvPerMeter;
+    } else {
+      return invalidArgument('scale specifies a positive finite metersPerUv or uvPerMeter value', {
+        scale,
+      });
+    }
+  }
+  if (!Number.isFinite(value) || value <= 0) {
+    return invalidArgument(`${sourceUnit} must be finite and > 0`, { [sourceUnit]: value });
+  }
+  if (sourceUnit === target) return ok(value);
+  const converted = 1 / value;
+  if (!Number.isFinite(converted) || converted <= 0) {
+    return invalidArgument(`${sourceUnit} reciprocal is out of representable range`, {
+      [sourceUnit]: value,
+    });
+  }
+  return ok(converted);
+}
+
+/** Resolve any explicit UV scale specification to canonical `metersPerUv`. */
+export function resolveMetersPerUv(
+  scale: number | UvScaleSpec,
+  unit: UvScaleUnit = CANONICAL_UV_SCALE_UNIT,
+): Result<number, ModelingError> {
+  return resolveScalarUvScale(scale, unit, 'metersPerUv');
+}
+
+/** Resolve any explicit UV scale specification to `uvPerMeter` (`1 / metersPerUv`). */
+export function resolveUvPerMeter(
+  scale: number | UvScaleSpec,
+  unit: UvScaleUnit = CANONICAL_UV_SCALE_UNIT,
+): Result<number, ModelingError> {
+  return resolveScalarUvScale(scale, unit, 'uvPerMeter');
+}
+
 /** Seam source of an unwrap: marked seams, marked seams plus sharp edges, or marked seams plus a selection. */
 export type SeamSource = 'marked' | 'sharp' | EdgeSelector;
 

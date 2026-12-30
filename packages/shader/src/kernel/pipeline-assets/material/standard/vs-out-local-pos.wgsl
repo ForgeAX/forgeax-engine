@@ -1,1 +1,1 @@
-  @location(__FX_TPL_0__) local_pos: vec3<f32>,
+  @location(KERNEL_VERTEX_LOCATION) local_pos: vec3<f32>,

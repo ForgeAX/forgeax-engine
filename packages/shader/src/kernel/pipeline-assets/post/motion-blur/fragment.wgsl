@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 @group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
 @group(0) @binding(1) var t_tile_max: texture_2d<f32>;
 

@@ -1,16 +1,17 @@
-// ForgeaX TypeScript implementation of spline closest-key root finding and water spline
-// cross-section evaluation (SI metric meters & m/s, ForgeaX RH Y-up basis).
+// First-principles closest-point projection onto piecewise cubic Hermite splines
+// using Rolle-bracketed quintic root isolation and world-space cross-section framing
+// (SI meters & m/s, ForgeaX right-handed Y-up basis).
 
 import type { WaterQuat } from '@forgeax/engine-types';
 import {
   CompiledWaterSpline,
+  type CubicCurveVec3,
   compileWaterSpline,
   cubicInterpVec3,
-  type InterpCurveVec3,
   makeWaterSplineQuaternionFromForwardAndUp,
-  UE_KINDA_SMALL_NUMBER,
-  UE_SMALL_NUMBER,
   vec3SafeNormal,
+  WATER_COARSE_EPSILON,
+  WATER_EPSILON,
   WATER_IDENTITY_QUAT,
   WATER_SPLINE_DEFAULT_FORWARD,
   WATER_SPLINE_DEFAULT_RIGHT,
@@ -33,8 +34,6 @@ import {
 import { inverseTransformPoint, transformPoint } from './mesh-transforms.js';
 
 const ZERO_VEC3: Vec3 = Object.freeze([0, 0, 0]);
-
-/** Default Newton-bisection iteration cap in TPolynomialRootSolver (PolynomialRootSolver.h:36). */
 const DEFAULT_MAX_NEWTON_ITERATIONS = 20;
 
 export type QuinticPolynomialCoefficients = readonly [
@@ -83,7 +82,7 @@ export interface WaterSplineCrossSectionProjection extends WaterSplineWorldEvalu
   readonly normalizedLateralCoordinate: number;
 }
 
-function isNearlyEqual(left: number, right: number, tolerance = UE_KINDA_SMALL_NUMBER): boolean {
+function isNearlyEqual(left: number, right: number, tolerance = WATER_COARSE_EPSILON): boolean {
   return Math.abs(left - right) <= tolerance;
 }
 
@@ -99,56 +98,55 @@ function isIdentityMatrix(matrix: readonly number[] | undefined): boolean {
   if (matrix === undefined || matrix.length !== 16) {
     return matrix === undefined;
   }
-  for (let idx = 0; idx < 16; idx++) {
-    const expected = idx % 5 === 0 ? 1 : 0;
-    if (matrix[idx] !== expected) {
+  for (let i = 0; i < 16; i++) {
+    if (matrix[i] !== (i % 5 === 0 ? 1 : 0)) {
       return false;
     }
   }
   return true;
 }
 
-/** FTransform::TransformVector (applies 3x3 rotation + scale without translation). */
-function transformVectorWithScale(matrix: readonly number[], vector: Vec3): Vec3 {
-  const col0X = requireWaterValue(matrix[0]);
-  const col0Y = requireWaterValue(matrix[1]);
-  const col0Z = requireWaterValue(matrix[2]);
-  const col1X = requireWaterValue(matrix[4]);
-  const col1Y = requireWaterValue(matrix[5]);
-  const col1Z = requireWaterValue(matrix[6]);
-  const col2X = requireWaterValue(matrix[8]);
-  const col2Y = requireWaterValue(matrix[9]);
-  const col2Z = requireWaterValue(matrix[10]);
+/** Transforms a direction vector by the upper-left 3x3 linear part of a column-major matrix. */
+function transformLinearVector(matrix: readonly number[], vector: Vec3): Vec3 {
+  const c0x = requireWaterValue(matrix[0]);
+  const c0y = requireWaterValue(matrix[1]);
+  const c0z = requireWaterValue(matrix[2]);
+  const c1x = requireWaterValue(matrix[4]);
+  const c1y = requireWaterValue(matrix[5]);
+  const c1z = requireWaterValue(matrix[6]);
+  const c2x = requireWaterValue(matrix[8]);
+  const c2y = requireWaterValue(matrix[9]);
+  const c2z = requireWaterValue(matrix[10]);
   return freezeVec3(
-    col0X * vector[0] + col1X * vector[1] + col2X * vector[2],
-    col0Y * vector[0] + col1Y * vector[1] + col2Y * vector[2],
-    col0Z * vector[0] + col1Z * vector[1] + col2Z * vector[2],
+    c0x * vector[0] + c1x * vector[1] + c2x * vector[2],
+    c0y * vector[0] + c1y * vector[1] + c2y * vector[2],
+    c0z * vector[0] + c1z * vector[1] + c2z * vector[2],
   );
 }
 
-/** FTransform::TransformVectorNoScale (normalizes each basis column before rotating). */
-function transformVectorNoScale(matrix: readonly number[], vector: Vec3): Vec3 {
-  const col0X = requireWaterValue(matrix[0]);
-  const col0Y = requireWaterValue(matrix[1]);
-  const col0Z = requireWaterValue(matrix[2]);
-  const col1X = requireWaterValue(matrix[4]);
-  const col1Y = requireWaterValue(matrix[5]);
-  const col1Z = requireWaterValue(matrix[6]);
-  const col2X = requireWaterValue(matrix[8]);
-  const col2Y = requireWaterValue(matrix[9]);
-  const col2Z = requireWaterValue(matrix[10]);
+/** Rotates a direction vector by the normalized basis columns of a column-major 4x4 matrix. */
+function transformUnitBasisVector(matrix: readonly number[], vector: Vec3): Vec3 {
+  const c0x = requireWaterValue(matrix[0]);
+  const c0y = requireWaterValue(matrix[1]);
+  const c0z = requireWaterValue(matrix[2]);
+  const c1x = requireWaterValue(matrix[4]);
+  const c1y = requireWaterValue(matrix[5]);
+  const c1z = requireWaterValue(matrix[6]);
+  const c2x = requireWaterValue(matrix[8]);
+  const c2y = requireWaterValue(matrix[9]);
+  const c2z = requireWaterValue(matrix[10]);
 
-  const len0 = Math.hypot(col0X, col0Y, col0Z);
-  const len1 = Math.hypot(col1X, col1Y, col1Z);
-  const len2 = Math.hypot(col2X, col2Y, col2Z);
-  const inv0 = len0 > UE_SMALL_NUMBER ? 1.0 / len0 : 0.0;
-  const inv1 = len1 > UE_SMALL_NUMBER ? 1.0 / len1 : 0.0;
-  const inv2 = len2 > UE_SMALL_NUMBER ? 1.0 / len2 : 0.0;
+  const len0 = Math.hypot(c0x, c0y, c0z);
+  const len1 = Math.hypot(c1x, c1y, c1z);
+  const len2 = Math.hypot(c2x, c2y, c2z);
+  const inv0 = len0 > WATER_EPSILON ? 1.0 / len0 : 0.0;
+  const inv1 = len1 > WATER_EPSILON ? 1.0 / len1 : 0.0;
+  const inv2 = len2 > WATER_EPSILON ? 1.0 / len2 : 0.0;
 
   return freezeVec3(
-    col0X * inv0 * vector[0] + col1X * inv1 * vector[1] + col2X * inv2 * vector[2],
-    col0Y * inv0 * vector[0] + col1Y * inv1 * vector[1] + col2Y * inv2 * vector[2],
-    col0Z * inv0 * vector[0] + col1Z * inv1 * vector[1] + col2Z * inv2 * vector[2],
+    c0x * inv0 * vector[0] + c1x * inv1 * vector[1] + c2x * inv2 * vector[2],
+    c0y * inv0 * vector[0] + c1y * inv1 * vector[1] + c2y * inv2 * vector[2],
+    c0z * inv0 * vector[0] + c1z * inv1 * vector[1] + c2z * inv2 * vector[2],
   );
 }
 
@@ -163,201 +161,183 @@ function toLocalSplinePosition(
   if (inverted !== undefined) {
     return freezeVec3(inverted[0], inverted[1], inverted[2]);
   }
-  const transX = Number(worldMatrixM[12] ?? 0.0);
-  const transY = Number(worldMatrixM[13] ?? 0.0);
-  const transZ = Number(worldMatrixM[14] ?? 0.0);
-  return freezeVec3(
-    worldLocationM[0] - transX,
-    worldLocationM[1] - transY,
-    worldLocationM[2] - transZ,
-  );
+  const tx = Number(worldMatrixM[12] ?? 0.0);
+  const ty = Number(worldMatrixM[13] ?? 0.0);
+  const tz = Number(worldMatrixM[14] ?? 0.0);
+  return freezeVec3(worldLocationM[0] - tx, worldLocationM[1] - ty, worldLocationM[2] - tz);
 }
 
-function evalPolynomialHorner(coeffs: readonly number[], degree: number, param: number): number {
+function evalPolynomialHorner(coeffs: readonly number[], degree: number, x: number): number {
   let value = requireWaterValue(coeffs[degree]);
-  for (let idx = degree - 1; idx >= 0; idx--) {
-    value = value * param + requireWaterValue(coeffs[idx]);
+  for (let i = degree - 1; i >= 0; i--) {
+    value = value * x + requireWaterValue(coeffs[i]);
   }
   return value;
 }
 
 function refineBracketedRootNewtonBisection(
-  localCoeffs: readonly number[],
-  derivCoeffs: readonly number[],
-  curDegree: number,
-  curStart: number,
-  curStartValue: number,
-  curEnd: number,
+  poly: readonly number[],
+  deriv: readonly number[],
+  degree: number,
+  loInit: number,
+  loVal: number,
+  hiInit: number,
   tolerance: number,
-  maxNewtonIterations: number,
+  maxIterations: number,
 ): number {
-  let searchBegin = curStart;
-  const beginSign = Math.sign(curStartValue);
-  let searchEnd = curEnd;
-  let searchParam = 0.5 * (searchBegin + searchEnd);
-  let remainingIters = maxNewtonIterations;
-  let searchStepSize = 0.0;
+  let lo = loInit;
+  let hi = hiInit;
+  const loSign = Math.sign(loVal);
+  let x = 0.5 * (lo + hi);
+  let remaining = maxIterations;
+  let step = 0.0;
 
   do {
-    const searchParamValue = evalPolynomialHorner(localCoeffs, curDegree, searchParam);
-    if (searchParamValue * beginSign > 0.0) {
-      searchBegin = searchParam;
+    const fx = evalPolynomialHorner(poly, degree, x);
+    if (fx * loSign > 0.0) {
+      lo = x;
     } else {
-      searchEnd = searchParam;
+      hi = x;
     }
 
-    const derivValue = evalPolynomialHorner(derivCoeffs, curDegree - 1, searchParam);
-    let nextSearchParam = 0.5 * (searchBegin + searchEnd);
-    if (derivValue !== 0.0) {
-      const newtonApprox = searchParam - searchParamValue / derivValue;
-      if (newtonApprox > searchBegin && newtonApprox < searchEnd) {
-        nextSearchParam = newtonApprox;
+    const dfx = evalPolynomialHorner(deriv, degree - 1, x);
+    let nextX = 0.5 * (lo + hi);
+    if (dfx !== 0.0) {
+      const newtonX = x - fx / dfx;
+      if (newtonX > lo && newtonX < hi) {
+        nextX = newtonX;
       }
     }
+    step = Math.abs(nextX - x);
+    x = nextX;
+    remaining -= 1;
+  } while (step > tolerance && remaining > 0);
 
-    searchStepSize = Math.abs(nextSearchParam - searchParam);
-    searchParam = nextSearchParam;
-    remainingIters -= 1;
-  } while (searchStepSize > tolerance && remainingIters > 0);
-
-  return searchParam;
+  return x;
 }
 
-function solveQuadraticThirdDerivativeRoots(
-  localCoeffs: number[],
-  foundRoots: number[],
-  rangeStart: number,
-  rangeEnd: number,
+function solveQuadraticOpenIntervalRoots(
+  poly: readonly number[],
+  outRoots: number[],
+  lo: number,
+  hi: number,
 ): number {
-  const coeff0 = requireWaterValue(localCoeffs[0]);
-  const coeff1 = requireWaterValue(localCoeffs[1]);
-  const coeff2 = requireWaterValue(localCoeffs[2]);
-  const discrim = coeff1 * coeff1 - 4.0 * coeff0 * coeff2;
-  if (discrim < 0.0) {
-    return 0;
-  }
+  const c0 = requireWaterValue(poly[0]);
+  const c1 = requireWaterValue(poly[1]);
+  const c2 = requireWaterValue(poly[2]);
+  const disc = c1 * c1 - 4.0 * c0 * c2;
+  if (disc < 0.0) return 0;
 
-  let numFoundRoots = 0;
-  const rootDiscrim = Math.sqrt(discrim);
-  const quadTerm = -0.5 * (coeff1 + (coeff1 < 0.0 ? -rootDiscrim : rootDiscrim));
+  let count = 0;
+  const sqrtDisc = Math.sqrt(disc);
+  const q = -0.5 * (c1 + (c1 < 0.0 ? -sqrtDisc : sqrtDisc));
 
-  if (quadTerm !== 0.0) {
-    const root0 = coeff0 / quadTerm;
-    if (root0 > rangeStart && root0 < rangeEnd) {
-      foundRoots[0] = root0;
-      numFoundRoots += 1;
+  if (q !== 0.0) {
+    const r0 = c0 / q;
+    if (r0 > lo && r0 < hi) {
+      outRoots[count++] = r0;
     }
   }
-  if (coeff2 !== 0.0) {
-    const root1 = quadTerm / coeff2;
-    if (root1 > rangeStart && root1 < rangeEnd) {
-      foundRoots[numFoundRoots] = root1;
-      numFoundRoots += 1;
+  if (c2 !== 0.0) {
+    const r1 = q / c2;
+    if (r1 > lo && r1 < hi) {
+      outRoots[count++] = r1;
     }
   }
-  if (numFoundRoots === 2) {
-    const firstRoot = requireWaterValue(foundRoots[0]);
-    const secondRoot = requireWaterValue(foundRoots[1]);
-    if (secondRoot < firstRoot) {
-      foundRoots[0] = secondRoot;
-      foundRoots[1] = firstRoot;
-    } else if (firstRoot === secondRoot) {
-      numFoundRoots = 1;
+  if (count === 2) {
+    const r0 = requireWaterValue(outRoots[0]);
+    const r1 = requireWaterValue(outRoots[1]);
+    if (r1 < r0) {
+      outRoots[0] = r1;
+      outRoots[1] = r0;
+    } else if (r0 === r1) {
+      count = 1;
     }
   }
-  return numFoundRoots;
+  return count;
 }
 
-function integrateNextDegreePolynomial(
-  polyCoeffs: QuinticPolynomialCoefficients,
-  localCoeffs: number[],
-  derivCoeffs: number[],
-  curDegree: number,
+function buildDerivativeDegreeCoefficients(
+  quintic: QuinticPolynomialCoefficients,
+  curPoly: number[],
+  derivPoly: number[],
+  degree: number,
 ): void {
-  const derivScale = 1 + 5 - curDegree;
-  for (let coeffIdx = 0; coeffIdx < curDegree; coeffIdx++) {
-    derivCoeffs[coeffIdx] = derivScale * requireWaterValue(localCoeffs[coeffIdx]);
+  // Differentiate down to the current level directly from the target quintic:
+  // p^{(k)}(x) / k! keeps coefficient scale well-conditioned before Rolle bracketing.
+  const orderFromTop = 5 - degree;
+  const scale = orderFromTop + 1;
+  for (let i = 0; i < degree; i++) {
+    derivPoly[i] = scale * requireWaterValue(curPoly[i]);
   }
-  if (curDegree < 5) {
-    for (let coeffIdx = curDegree; coeffIdx > 0; coeffIdx--) {
-      localCoeffs[coeffIdx] = requireWaterValue(derivCoeffs[coeffIdx - 1]) / coeffIdx;
+  if (degree < 5) {
+    for (let i = degree; i > 0; i--) {
+      curPoly[i] = requireWaterValue(derivPoly[i - 1]) / i;
     }
-    localCoeffs[0] = requireWaterValue(polyCoeffs[5 - curDegree]);
+    curPoly[0] = requireWaterValue(quintic[orderFromTop]);
     return;
   }
-  for (let coeffIdx = 0; coeffIdx <= 5; coeffIdx++) {
-    localCoeffs[coeffIdx] = requireWaterValue(polyCoeffs[coeffIdx]);
+  for (let i = 0; i <= 5; i++) {
+    curPoly[i] = requireWaterValue(quintic[i]);
   }
 }
 
 /**
- * Implementation of `quintic polynomial root solver`
- * (`Engine/Source/Runtime/Core/Public/Math/PolynomialRootSolver.h:52-241`).
- *
- * Isolates all real roots of degree-5 polynomial `sum_{i=0..5} polyCoeffs[i] * x^i` in the open
- * interval `(rangeStart, rangeEnd)` via analytic 3rd-derivative quadratic roots followed by
- * Rolle-bracketed Newton-bisection up to degree 5.
+ * Isolates all real roots of degree-5 polynomial sum_{i=0..5} polyCoeffs[i] * x^i
+ * in the open interval (rangeStart, rangeEnd) using Rolle's theorem:
+ * analytically solves the quadratic 3rd derivative, then ascends to degree 5 via
+ * safeguarded Newton-bisection on each monotone sub-interval.
  */
 export function solveQuinticPolynomialRootsInOpenInterval(
   polyCoeffs: QuinticPolynomialCoefficients,
   rangeStart = 0.0,
   rangeEnd = 1.0,
-  tolerance = UE_SMALL_NUMBER,
+  tolerance = WATER_EPSILON,
   maxNewtonIterations = DEFAULT_MAX_NEWTON_ITERATIONS,
-  nearRootTolerance = UE_SMALL_NUMBER,
+  nearRootTolerance = WATER_EPSILON,
 ): readonly number[] {
-  const localCoeffs = [polyCoeffs[3], 4.0 * polyCoeffs[4], 10.0 * polyCoeffs[5], 0.0, 0.0, 0.0];
-  const derivCoeffs = [0.0, 0.0, 0.0, 0.0, 0.0];
-  const foundRoots = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+  // Scaled 3rd derivative: p'''(x) / 6 = c3 + 4*c4*x + 10*c5*x^2
+  const curPoly = [polyCoeffs[3], 4.0 * polyCoeffs[4], 10.0 * polyCoeffs[5], 0.0, 0.0, 0.0];
+  const derivPoly = [0.0, 0.0, 0.0, 0.0, 0.0];
+  const roots = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
-  let numFoundRoots = solveQuadraticThirdDerivativeRoots(
-    localCoeffs,
-    foundRoots,
-    rangeStart,
-    rangeEnd,
-  );
+  let rootCount = solveQuadraticOpenIntervalRoots(curPoly, roots, rangeStart, rangeEnd);
 
-  for (let curDegree = 3; curDegree <= 5; curDegree++) {
-    foundRoots[numFoundRoots] = rangeEnd;
-    integrateNextDegreePolynomial(polyCoeffs, localCoeffs, derivCoeffs, curDegree);
+  for (let degree = 3; degree <= 5; degree++) {
+    roots[rootCount] = rangeEnd;
+    buildDerivativeDegreeCoefficients(polyCoeffs, curPoly, derivPoly, degree);
 
-    let curStart = rangeStart;
-    let curStartValue = evalPolynomialHorner(localCoeffs, curDegree, curStart);
-    let numNewRoots = 0;
+    let subStart = rangeStart;
+    let subStartVal = evalPolynomialHorner(curPoly, degree, subStart);
+    let nextCount = 0;
 
-    for (let rootIdx = 0; rootIdx <= numFoundRoots; rootIdx++) {
-      const curEnd = requireWaterValue(foundRoots[rootIdx]);
-      const curEndValue = evalPolynomialHorner(localCoeffs, curDegree, curEnd);
+    for (let idx = 0; idx <= rootCount; idx++) {
+      const subEnd = requireWaterValue(roots[idx]);
+      const subEndVal = evalPolynomialHorner(curPoly, degree, subEnd);
 
-      if (curStartValue * curEndValue < 0.0) {
-        foundRoots[numNewRoots] = refineBracketedRootNewtonBisection(
-          localCoeffs,
-          derivCoeffs,
-          curDegree,
-          curStart,
-          curStartValue,
-          curEnd,
+      if (subStartVal * subEndVal < 0.0) {
+        roots[nextCount++] = refineBracketedRootNewtonBisection(
+          curPoly,
+          derivPoly,
+          degree,
+          subStart,
+          subStartVal,
+          subEnd,
           tolerance,
           maxNewtonIterations,
         );
-        numNewRoots += 1;
-      } else if (rootIdx > 0 && Math.abs(curStartValue) <= nearRootTolerance) {
-        foundRoots[numNewRoots] = curStart;
-        numNewRoots += 1;
+      } else if (idx > 0 && Math.abs(subStartVal) <= nearRootTolerance) {
+        roots[nextCount++] = subStart;
       }
 
-      curStart = curEnd;
-      curStartValue = curEndValue;
+      subStart = subEnd;
+      subStartVal = subEndVal;
     }
 
-    numFoundRoots = numNewRoots;
+    rootCount = nextCount;
   }
 
-  const out: number[] = [];
-  for (let idx = 0; idx < numFoundRoots; idx++) {
-    out.push(requireWaterValue(foundRoots[idx]));
-  }
-  return Object.freeze(out);
+  return Object.freeze(roots.slice(0, rootCount));
 }
 
 function solveCubicSegmentNearest(
@@ -369,69 +349,67 @@ function solveCubicSegmentNearest(
   scaledLeaveTan: Vec3,
   scaledArriveTan: Vec3,
 ): WaterSplineNearestResult {
-  const coeff0 = shiftedP0;
-  const coeff1 = scaledLeaveTan;
-  const coeff2 = freezeVec3(
+  // Represent C(t) - P in power basis: c0 + c1*t + c2*t^2 + c3*t^3, then solve
+  // 0.5 * d/dt ||C(t) - P||^2 = (C(t) - P) . C'(t) = 0 on (0, 1).
+  const c0 = shiftedP0;
+  const c1 = scaledLeaveTan;
+  const c2 = freezeVec3(
     -3.0 * shiftedP0[0] - 2.0 * scaledLeaveTan[0] - scaledArriveTan[0] + 3.0 * shiftedP1[0],
     -3.0 * shiftedP0[1] - 2.0 * scaledLeaveTan[1] - scaledArriveTan[1] + 3.0 * shiftedP1[1],
     -3.0 * shiftedP0[2] - 2.0 * scaledLeaveTan[2] - scaledArriveTan[2] + 3.0 * shiftedP1[2],
   );
-  const coeff3 = freezeVec3(
+  const c3 = freezeVec3(
     2.0 * shiftedP0[0] + scaledLeaveTan[0] + scaledArriveTan[0] - 2.0 * shiftedP1[0],
     2.0 * shiftedP0[1] + scaledLeaveTan[1] + scaledArriveTan[1] - 2.0 * shiftedP1[1],
     2.0 * shiftedP0[2] + scaledLeaveTan[2] + scaledArriveTan[2] - 2.0 * shiftedP1[2],
   );
 
-  const polyCoeffs: QuinticPolynomialCoefficients = [
-    vec3Dot(coeff0, coeff1),
-    vec3Dot(coeff1, coeff1) + 2.0 * vec3Dot(coeff0, coeff2),
-    3.0 * vec3Dot(coeff2, coeff1) + 3.0 * vec3Dot(coeff3, coeff0),
-    4.0 * vec3Dot(coeff3, coeff1) + 2.0 * vec3Dot(coeff2, coeff2),
-    5.0 * vec3Dot(coeff3, coeff2),
-    3.0 * vec3Dot(coeff3, coeff3),
+  const quintic: QuinticPolynomialCoefficients = [
+    vec3Dot(c0, c1),
+    vec3Dot(c1, c1) + 2.0 * vec3Dot(c0, c2),
+    3.0 * vec3Dot(c2, c1) + 3.0 * vec3Dot(c3, c0),
+    4.0 * vec3Dot(c3, c1) + 2.0 * vec3Dot(c2, c2),
+    5.0 * vec3Dot(c3, c2),
+    3.0 * vec3Dot(c3, c3),
   ];
 
   let bestDistSq = vec3LengthSq(shiftedP0);
-  let bestParam = 0.0;
+  let bestT = 0.0;
   const endDistSq = vec3LengthSq(shiftedP1);
   if (endDistSq < bestDistSq) {
     bestDistSq = endDistSq;
-    bestParam = 1.0;
+    bestT = 1.0;
   }
 
-  const roots = solveQuinticPolynomialRootsInOpenInterval(polyCoeffs, 0.0, 1.0);
-  for (const root of roots) {
-    const foundPoint = cubicInterpVec3(shiftedP0, scaledLeaveTan, shiftedP1, scaledArriveTan, root);
-    const rootDistSq = vec3LengthSq(foundPoint);
-    if (rootDistSq < bestDistSq) {
-      bestDistSq = rootDistSq;
-      bestParam = root;
+  for (const rootT of solveQuinticPolynomialRootsInOpenInterval(quintic, 0.0, 1.0)) {
+    const sample = cubicInterpVec3(shiftedP0, scaledLeaveTan, shiftedP1, scaledArriveTan, rootT);
+    const distSq = vec3LengthSq(sample);
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      bestT = rootT;
     }
   }
 
   return Object.freeze({
-    inputKey: bestParam * diff + startInVal,
+    inputKey: bestT * diff + startInVal,
     segmentIndex: ptIdx,
     distanceSquaredLocalM2: bestDistSq,
   });
 }
 
-/**
- * 1:1 translation of `FInterpCurve<FVector>::FindNearestOnSegment`
- * (`Engine/Source/Runtime/Core/Public/Math/InterpCurve.h:588-668`).
- */
+/** Finds the closest parametric key on a single segment of a 3D cubic curve. */
 export function findNearestOnPositionCurveSegment(
-  positionCurve: InterpCurveVec3,
+  positionCurve: CubicCurveVec3,
   localPointM: Vec3,
   segmentIndex: number,
 ): WaterSplineNearestResult {
   const points = positionCurve.points;
-  const numPoints = points.length;
-  const lastPoint = numPoints - 1;
-  if (numPoints === 0) {
+  const count = points.length;
+  const lastIdx = count - 1;
+  if (count === 0) {
     return Object.freeze({ inputKey: 0.0, segmentIndex: -1, distanceSquaredLocalM2: 0.0 });
   }
-  if (numPoints === 1) {
+  if (count === 1) {
     const only = requireWaterValue(points[0]);
     return Object.freeze({
       inputKey: only.inVal,
@@ -440,24 +418,24 @@ export function findNearestOnPositionCurveSegment(
     });
   }
 
-  const maxSegmentIndex = positionCurve.isLooped ? lastPoint : lastPoint - 1;
-  const ptIdx = clampScalar(Math.trunc(segmentIndex), 0, maxSegmentIndex);
-  const isLoopSeg = positionCurve.isLooped && ptIdx === lastPoint;
-  const nextPtIdx = isLoopSeg ? 0 : ptIdx + 1;
+  const maxSegIdx = positionCurve.isLooped ? lastIdx : lastIdx - 1;
+  const segIdx = clampScalar(Math.trunc(segmentIndex), 0, maxSegIdx);
+  const isClosing = positionCurve.isLooped && segIdx === lastIdx;
+  const nextIdx = isClosing ? 0 : segIdx + 1;
 
-  const startPt = requireWaterValue(points[ptIdx]);
-  const endPt = requireWaterValue(points[nextPtIdx]);
-  const nextInVal = isLoopSeg ? startPt.inVal + positionCurve.loopKeyOffset : endPt.inVal;
+  const startPt = requireWaterValue(points[segIdx]);
+  const endPt = requireWaterValue(points[nextIdx]);
+  const nextInVal = isClosing ? startPt.inVal + positionCurve.loopKeyOffset : endPt.inVal;
   const diff = nextInVal - startPt.inVal;
 
   if (startPt.interpMode === 'constant' || diff <= 0.0) {
-    const dist1 = vec3LengthSq(vec3Sub(startPt.outVal, localPointM));
-    const dist2 = vec3LengthSq(vec3Sub(endPt.outVal, localPointM));
-    const pickStart = startPt.interpMode === 'constant' ? dist1 < dist2 : dist1 <= dist2;
+    const d0 = vec3LengthSq(vec3Sub(startPt.outVal, localPointM));
+    const d1 = vec3LengthSq(vec3Sub(endPt.outVal, localPointM));
+    const pickStart = startPt.interpMode === 'constant' ? d0 < d1 : d0 <= d1;
     return Object.freeze({
       inputKey: pickStart ? startPt.inVal : nextInVal,
-      segmentIndex: ptIdx,
-      distanceSquaredLocalM2: pickStart ? dist1 : dist2,
+      segmentIndex: segIdx,
+      distanceSquaredLocalM2: pickStart ? d0 : d1,
     });
   }
 
@@ -465,19 +443,19 @@ export function findNearestOnPositionCurveSegment(
     const segVec = vec3Sub(endPt.outVal, startPt.outVal);
     const numer = vec3Dot(vec3Sub(startPt.outVal, localPointM), segVec);
     const denom = vec3LengthSq(segVec);
-    const alpha = denom > UE_SMALL_NUMBER ? clampScalar(-numer / denom, 0.0, 1.0) : 0.0;
-    const closestPt = vec3Lerp(startPt.outVal, endPt.outVal, alpha);
+    const t = denom > WATER_EPSILON ? clampScalar(-numer / denom, 0.0, 1.0) : 0.0;
+    const closest = vec3Lerp(startPt.outVal, endPt.outVal, t);
     return Object.freeze({
-      inputKey: alpha * diff + startPt.inVal,
-      segmentIndex: ptIdx,
-      distanceSquaredLocalM2: vec3LengthSq(vec3Sub(closestPt, localPointM)),
+      inputKey: t * diff + startPt.inVal,
+      segmentIndex: segIdx,
+      distanceSquaredLocalM2: vec3LengthSq(vec3Sub(closest, localPointM)),
     });
   }
 
   return solveCubicSegmentNearest(
     startPt.inVal,
     diff,
-    ptIdx,
+    segIdx,
     vec3Sub(startPt.outVal, localPointM),
     vec3Sub(endPt.outVal, localPointM),
     vec3Scale(startPt.leaveTangent, diff),
@@ -485,21 +463,18 @@ export function findNearestOnPositionCurveSegment(
   );
 }
 
-/**
- * 1:1 translation of `FInterpCurve<FVector>::FindNearest`
- * (`Engine/Source/Runtime/Core/Public/Math/InterpCurve.h:545-579`).
- */
+/** Finds the globally closest parametric key across all segments of a 3D cubic curve. */
 export function findNearestOnPositionCurve(
-  positionCurve: InterpCurveVec3,
+  positionCurve: CubicCurveVec3,
   localPointM: Vec3,
 ): WaterSplineNearestResult {
-  const numPoints = positionCurve.points.length;
-  const numSegments = positionCurve.isLooped ? numPoints : numPoints - 1;
+  const count = positionCurve.points.length;
+  const numSegments = positionCurve.isLooped ? count : count - 1;
 
-  if (numPoints > 1) {
+  if (count > 1) {
     let best = findNearestOnPositionCurveSegment(positionCurve, localPointM, 0);
-    for (let segment = 1; segment < numSegments; segment++) {
-      const candidate = findNearestOnPositionCurveSegment(positionCurve, localPointM, segment);
+    for (let seg = 1; seg < numSegments; seg++) {
+      const candidate = findNearestOnPositionCurveSegment(positionCurve, localPointM, seg);
       if (candidate.distanceSquaredLocalM2 < best.distanceSquaredLocalM2) {
         best = candidate;
       }
@@ -507,7 +482,7 @@ export function findNearestOnPositionCurve(
     return best;
   }
 
-  if (numPoints === 1) {
+  if (count === 1) {
     const only = requireWaterValue(positionCurve.points[0]);
     return Object.freeze({
       inputKey: only.inVal,
@@ -519,31 +494,22 @@ export function findNearestOnPositionCurve(
   return Object.freeze({ inputKey: 0.0, segmentIndex: -1, distanceSquaredLocalM2: 0.0 });
 }
 
-/**
- * 1:1 translation of `USplineComponent::FindInputKeyClosestToWorldLocation`
- * (`SplineComponent.cpp:2859-2867`), `WaterBody::FindInputKeyClosestToWorldLocation`
- * (`WaterBodyComponent.cpp:539-544`), and `WaterSplinePhysics::FindInputKeyClosestToWorldLocation`
- * (`WaterBodyTypes.cpp:33-38`).
- */
+/** Finds the spline input key closest to a world-space location. */
 export function findInputKeyClosestToWorldLocation(
   splineOrInput: CompiledWaterSpline | WaterSplineInput,
   worldLocationM: Vec3,
   worldMatrixM?: readonly number[] | undefined,
 ): number {
   const spline = ensureCompiledSpline(splineOrInput);
-  if (spline.getNumberOfSplinePoints() === 0) {
-    return 0.0;
-  }
-  const localLocationM = toLocalSplinePosition(worldLocationM, worldMatrixM);
-  return findNearestOnPositionCurve(spline.position, localLocationM).inputKey;
+  if (spline.getNumberOfSplinePoints() === 0) return 0.0;
+  const localPos = toLocalSplinePosition(worldLocationM, worldMatrixM);
+  return findNearestOnPositionCurve(spline.position, localPos).inputKey;
 }
 
 /**
- * 1:1 translation of `GetWaterSplineKeyFast` (`BuoyancyComponent.cpp:526-586`).
- *
- * Uses per-(pontoon, waterBody) cached `segment` index to search only `[segment - 1, segment + 1]`,
- * falling back to full `FindNearest` on first lookup (`segment === -1`) or when `BestResult` lands
- * at either boundary of the 3-segment search window.
+ * Temporal-coherence accelerated spline nearest-key lookup:
+ * searches the 3-segment neighborhood [cached - 1, cached + 1] and automatically falls back
+ * to a full curve scan whenever the query is uncached, closed-loop, or lands on a window edge.
  */
 export function getWaterSplineKeyFast<Key>(
   worldLocationM: Vec3,
@@ -553,45 +519,44 @@ export function getWaterSplineKeyFast<Key>(
   worldMatrixM?: readonly number[] | undefined,
 ): number {
   const spline = ensureCompiledSpline(splineOrInput);
-  const positionCurve = spline.position;
-  const numPoints = positionCurve.points.length;
-  if (numPoints <= 1) {
-    const seg = numPoints === 1 ? 0 : -1;
-    segmentMap.set(bodyKey, seg);
-    return numPoints === 1 ? requireWaterValue(positionCurve.points[0]).inVal : 0.0;
+  const posCurve = spline.position;
+  const count = posCurve.points.length;
+  if (count <= 1) {
+    segmentMap.set(bodyKey, count === 1 ? 0 : -1);
+    return count === 1 ? requireWaterValue(posCurve.points[0]).inVal : 0.0;
   }
 
-  const localLocationM = toLocalSplinePosition(worldLocationM, worldMatrixM);
-  const cachedSegment = segmentMap.get(bodyKey) ?? -1;
+  const localPos = toLocalSplinePosition(worldLocationM, worldMatrixM);
+  const cachedSeg = segmentMap.get(bodyKey) ?? -1;
 
-  if (cachedSegment < 0 || positionCurve.isLooped) {
-    const full = findNearestOnPositionCurve(positionCurve, localLocationM);
+  if (cachedSeg < 0 || posCurve.isLooped) {
+    const full = findNearestOnPositionCurve(posCurve, localPos);
     segmentMap.set(bodyKey, full.segmentIndex);
     return full.inputKey;
   }
 
-  const lastSegmentIdx = Math.max(0, numPoints - 2);
-  const lowSegment = clampScalar(Math.trunc(cachedSegment) - 1, 0, lastSegmentIdx);
-  const highSegment = clampScalar(Math.trunc(cachedSegment) + 1, 0, lastSegmentIdx);
+  const lastSeg = Math.max(0, count - 2);
+  const loSeg = clampScalar(Math.trunc(cachedSeg) - 1, 0, lastSeg);
+  const hiSeg = clampScalar(Math.trunc(cachedSeg) + 1, 0, lastSeg);
 
-  let best = findNearestOnPositionCurveSegment(positionCurve, localLocationM, lowSegment);
-  for (let segIdx = lowSegment + 1; segIdx <= highSegment; segIdx++) {
-    const candidate = findNearestOnPositionCurveSegment(positionCurve, localLocationM, segIdx);
-    if (candidate.distanceSquaredLocalM2 < best.distanceSquaredLocalM2) {
-      best = candidate;
+  let best = findNearestOnPositionCurveSegment(posCurve, localPos, loSeg);
+  for (let seg = loSeg + 1; seg <= hiSeg; seg++) {
+    const cand = findNearestOnPositionCurveSegment(posCurve, localPos, seg);
+    if (cand.distanceSquaredLocalM2 < best.distanceSquaredLocalM2) {
+      best = cand;
     }
   }
 
-  const lowBoundaryKey = requireWaterValue(positionCurve.points[lowSegment]).inVal;
-  const highBoundaryKey = requireWaterValue(positionCurve.points[highSegment + 1]).inVal;
-  const hitWindowEdge =
-    isNearlyEqual(best.inputKey, cachedSegment - 1) ||
-    isNearlyEqual(best.inputKey, cachedSegment + 1) ||
-    (lowSegment > 0 && isNearlyEqual(best.inputKey, lowBoundaryKey)) ||
-    (highSegment < lastSegmentIdx && isNearlyEqual(best.inputKey, highBoundaryKey));
+  const loKey = requireWaterValue(posCurve.points[loSeg]).inVal;
+  const hiKey = requireWaterValue(posCurve.points[hiSeg + 1]).inVal;
+  const atWindowBoundary =
+    isNearlyEqual(best.inputKey, cachedSeg - 1) ||
+    isNearlyEqual(best.inputKey, cachedSeg + 1) ||
+    (loSeg > 0 && isNearlyEqual(best.inputKey, loKey)) ||
+    (hiSeg < lastSeg && isNearlyEqual(best.inputKey, hiKey));
 
-  if (hitWindowEdge) {
-    const full = findNearestOnPositionCurve(positionCurve, localLocationM);
+  if (atWindowBoundary) {
+    const full = findNearestOnPositionCurve(posCurve, localPos);
     segmentMap.set(bodyKey, full.segmentIndex);
     return full.inputKey;
   }
@@ -601,9 +566,8 @@ export function getWaterSplineKeyFast<Key>(
 }
 
 /**
- * Evaluates a `CompiledWaterSpline` in world space at `inputKey`, preserving full 3D orthonormal
- * quaternion cross-section framing on 90-degree vertical waterfalls and 3D banked curves
- * (`WaterBodyTypes.cpp:40-94, 356-366`, `WaterBodyComponent.cpp:900-916`, `WaterBodyRiverComponent.cpp:379-387`).
+ * Evaluates a CompiledWaterSpline in world space at inputKey, preserving a non-degenerate
+ * orthonormal 3D cross-section frame along banked channels and steep waterfalls.
  */
 export function evaluateWaterSplineWorldAtKey(
   splineOrInput: CompiledWaterSpline | WaterSplineInput,
@@ -612,10 +576,10 @@ export function evaluateWaterSplineWorldAtKey(
 ): WaterSplineWorldEvaluation {
   const spline = ensureCompiledSpline(splineOrInput);
   if (spline.getNumberOfSplinePoints() === 0) {
-    const worldOrigin = transformPoint(worldMatrixM, ZERO_VEC3);
+    const origin = transformPoint(worldMatrixM, ZERO_VEC3);
     return Object.freeze({
       inputKey,
-      positionM: freezeVec3(worldOrigin[0], worldOrigin[1], worldOrigin[2]),
+      positionM: freezeVec3(origin[0], origin[1], origin[2]),
       direction: WATER_SPLINE_DEFAULT_FORWARD,
       rotationQuat: WATER_IDENTITY_QUAT,
       right: WATER_SPLINE_DEFAULT_RIGHT,
@@ -630,7 +594,6 @@ export function evaluateWaterSplineWorldAtKey(
 
   const localEval = spline.evaluateAtSplineInputKey(inputKey);
   if (isIdentityMatrix(worldMatrixM)) {
-    const velocityVectorMPerSec = vec3Scale(localEval.direction, localEval.velocityMPerSec);
     return Object.freeze({
       inputKey: localEval.inputKey,
       positionM: localEval.positionM,
@@ -641,32 +604,28 @@ export function evaluateWaterSplineWorldAtKey(
       widthM: Math.max(0.0, localEval.widthM),
       depthM: Math.max(0.0, localEval.depthM),
       velocityScalarMPerSec: localEval.velocityMPerSec,
-      velocityVectorMPerSec,
+      velocityVectorMPerSec: vec3Scale(localEval.direction, localEval.velocityMPerSec),
       audioIntensity: localEval.audioIntensity,
     });
   }
 
-  const rawWorldPos = transformPoint(worldMatrixM, localEval.positionM);
-  const positionM = freezeVec3(rawWorldPos[0], rawWorldPos[1], rawWorldPos[2]);
-  const direction = vec3SafeNormal(transformVectorWithScale(worldMatrixM, localEval.direction));
-  const rawWorldUp = vec3SafeNormal(transformVectorNoScale(worldMatrixM, localEval.up));
-  const upHint = vec3LengthSq(rawWorldUp) > UE_SMALL_NUMBER ? rawWorldUp : WATER_SPLINE_DEFAULT_UP;
-  const forwardHint =
-    vec3LengthSq(direction) > UE_SMALL_NUMBER ? direction : WATER_SPLINE_DEFAULT_FORWARD;
-  const rotationQuat = makeWaterSplineQuaternionFromForwardAndUp(forwardHint, upHint);
+  const rawPos = transformPoint(worldMatrixM, localEval.positionM);
+  const positionM = freezeVec3(rawPos[0], rawPos[1], rawPos[2]);
+  const direction = vec3SafeNormal(transformLinearVector(worldMatrixM, localEval.direction));
+  const worldUp = vec3SafeNormal(transformUnitBasisVector(worldMatrixM, localEval.up));
+  const upHint = vec3LengthSq(worldUp) > WATER_EPSILON ? worldUp : WATER_SPLINE_DEFAULT_UP;
+  const fwdHint =
+    vec3LengthSq(direction) > WATER_EPSILON ? direction : WATER_SPLINE_DEFAULT_FORWARD;
+  const rotationQuat = makeWaterSplineQuaternionFromForwardAndUp(fwdHint, upHint);
   const right = waterQuaternionRight(rotationQuat);
   const up = waterQuaternionUp(rotationQuat);
 
-  const scaledRight = transformVectorWithScale(worldMatrixM, localEval.right);
-  const scaledUp = transformVectorWithScale(worldMatrixM, localEval.up);
+  const scaledRight = transformLinearVector(worldMatrixM, localEval.right);
+  const scaledUp = transformLinearVector(worldMatrixM, localEval.up);
   const rightScale = Math.hypot(scaledRight[0], scaledRight[1], scaledRight[2]);
   const upScale = Math.hypot(scaledUp[0], scaledUp[1], scaledUp[2]);
-  const widthM =
-    Math.max(0.0, localEval.widthM) * (rightScale > UE_SMALL_NUMBER ? rightScale : 1.0);
-  const depthM = Math.max(0.0, localEval.depthM) * (upScale > UE_SMALL_NUMBER ? upScale : 1.0);
-
-  const velocityScalarMPerSec = localEval.velocityMPerSec;
-  const velocityVectorMPerSec = vec3Scale(direction, velocityScalarMPerSec);
+  const widthM = Math.max(0.0, localEval.widthM) * (rightScale > WATER_EPSILON ? rightScale : 1.0);
+  const depthM = Math.max(0.0, localEval.depthM) * (upScale > WATER_EPSILON ? upScale : 1.0);
 
   return Object.freeze({
     inputKey: localEval.inputKey,
@@ -677,15 +636,15 @@ export function evaluateWaterSplineWorldAtKey(
     up,
     widthM,
     depthM,
-    velocityScalarMPerSec,
-    velocityVectorMPerSec,
+    velocityScalarMPerSec: localEval.velocityMPerSec,
+    velocityVectorMPerSec: vec3Scale(direction, localEval.velocityMPerSec),
     audioIntensity: localEval.audioIntensity,
   });
 }
 
 /**
- * Finds the closest spline input key to `worldLocationM` (or evaluates an already-known `knownInputKey`)
- * and projects `worldLocationM` onto the local orthonormal 3D cross-section frame `(right, up, direction)`.
+ * Projects worldLocationM onto the closest spline cross-section frame (right, up, direction),
+ * or evaluates directly at knownInputKey when already resolved.
  */
 export function projectWorldPointToWaterSpline(
   splineOrInput: CompiledWaterSpline | WaterSplineInput,
@@ -702,23 +661,23 @@ export function projectWorldPointToWaterSpline(
       inputKey = knownInputKey;
       segmentIndex = Math.max(0, spline.position.getPointIndexForInputValue(inputKey));
     } else {
-      const localPosM = toLocalSplinePosition(worldLocationM, worldMatrixM);
-      const nearest = findNearestOnPositionCurve(spline.position, localPosM);
+      const localPos = toLocalSplinePosition(worldLocationM, worldMatrixM);
+      const nearest = findNearestOnPositionCurve(spline.position, localPos);
       inputKey = nearest.inputKey;
       segmentIndex = nearest.segmentIndex;
     }
   }
 
   const worldEval = evaluateWaterSplineWorldAtKey(spline, inputKey, worldMatrixM);
-  const deltaM = vec3Sub(worldLocationM, worldEval.positionM);
-  const lateralOffsetM = vec3Dot(deltaM, worldEval.right);
-  const normalOffsetM = vec3Dot(deltaM, worldEval.up);
-  const longitudinalOffsetM = vec3Dot(deltaM, worldEval.direction);
-  const centerlineDistanceM = Math.hypot(deltaM[0], deltaM[1], deltaM[2]);
+  const delta = vec3Sub(worldLocationM, worldEval.positionM);
+  const lateralOffsetM = vec3Dot(delta, worldEval.right);
+  const normalOffsetM = vec3Dot(delta, worldEval.up);
+  const longitudinalOffsetM = vec3Dot(delta, worldEval.direction);
+  const centerlineDistanceM = Math.hypot(delta[0], delta[1], delta[2]);
   const halfWidthM = worldEval.widthM * 0.5;
   const withinRiverWidth = Math.abs(lateralOffsetM) <= halfWidthM;
   const normalizedLateralCoordinate =
-    halfWidthM > UE_SMALL_NUMBER ? clampScalar(lateralOffsetM / halfWidthM, -1.0, 1.0) : 0.0;
+    halfWidthM > WATER_EPSILON ? clampScalar(lateralOffsetM / halfWidthM, -1.0, 1.0) : 0.0;
 
   return Object.freeze({
     ...worldEval,

@@ -62,7 +62,7 @@ describe('runtime asset reads', () => {
 });
 
 describe('prepared material content', () => {
-  it('selects active contract parameters on a flat material and rejects legacy parent children', async () => {
+  it('selects active contract parameters on root and parent-bearing child materials', async () => {
     const assets = new AssetRegistry();
     publishRuntimeAssets(assets, [
       {
@@ -80,7 +80,7 @@ describe('prepared material content', () => {
         guid: otherGuid,
         asset: {
           kind: 'material',
-          parent: parentGuid as never,
+          parent: parentGuid,
           values: { baseColor: [0.2, 0.3, 0.4, 1], displacementBias: 0 },
         },
         refs: [parentGuid],
@@ -94,8 +94,10 @@ describe('prepared material content', () => {
         .unwrap()
         .parameters?.map((parameter) => parameter.name),
     ).toEqual(['baseColor']);
-    const loaded = await assets.load(otherGuid, 'material');
-    expect(loaded.ok).toBe(false);
+    const loaded = (await assets.load(otherGuid, 'material')).unwrap();
+    const child = assets.read(loaded).unwrap();
+    expect(child.parameters?.map((parameter) => parameter.name)).toEqual(['baseColor']);
+    expect(child.values).toEqual({ baseColor: [0.2, 0.3, 0.4, 1] });
   });
 
   it('removes disabled defaults and values before runtime admission', () => {
@@ -144,18 +146,16 @@ describe('prepared material content', () => {
     expect(base.values).toEqual({ extra: 2 });
   });
 
-  it('rejects legacy parent-bearing materials explicitly before runtime admission', () => {
+  it('rejects missing parents and inheritance cycles before runtime admission', () => {
     expect(
-      prepareRuntimeAsset({ kind: 'material', parent: parentGuid as never }, () => undefined),
-    ).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
+      prepareRuntimeAsset({ kind: 'material', parent: parentGuid }, () => undefined),
+    ).toMatchObject({ ok: false, error: { code: 'material-parent-not-found' } });
     const sources = new Map([
-      [parentGuid, { kind: 'material' as const, parent: otherGuid as never }],
-      [otherGuid, { kind: 'material' as const, parent: parentGuid as never }],
+      [parentGuid, { kind: 'material' as const, parent: otherGuid }],
+      [otherGuid, { kind: 'material' as const, parent: parentGuid }],
     ]);
     expect(
-      prepareRuntimeAsset({ kind: 'material', parent: parentGuid as never }, (guid) =>
-        sources.get(guid),
-      ),
-    ).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
+      prepareRuntimeAsset({ kind: 'material', parent: parentGuid }, (guid) => sources.get(guid)),
+    ).toMatchObject({ ok: false, error: { code: 'material-circular-inheritance' } });
   });
 });

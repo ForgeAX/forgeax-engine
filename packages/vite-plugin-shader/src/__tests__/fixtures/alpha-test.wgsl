@@ -1,16 +1,14 @@
-#define_import_path learn_render::alpha_test
+#define_import_path custom_fixture::alpha_test
 
 #pragma variant_axis WEBGL2_COMPAT
 #pragma variant_axis STORAGE_BUFFER_AVAILABLE
 
 #import forgeax_view::common::{View, Mesh, view, meshes}
 
-// alpha-test.wgsl - LearnOpenGL section 4.3 blending demo.
+// alpha-test.wgsl - Minimal alpha-cutoff custom material test fixture.
 //
-// Minimal alpha-test material shader: the same unlit transform +
-// baseColor texture path, with a fragment-stage discard when the
-// sampled alpha falls below 0.1 (AC-12: discards fully transparent
-// fragments, mimicking the LO 4.3 grass/vegetation pattern).
+// Uses the standard unlit transform + baseColor texture path with a
+// fragment-stage discard when sampled alpha falls below 0.1.
 //
 // Bindings mirror unlit.wgsl byte-for-byte (D-4 shared 0-6 layout)
 // so the PBR pipeline factory can build this pipeline from the same

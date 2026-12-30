@@ -1,4 +1,4 @@
-// VolumetricCloud.usf:SamplePhaseFunction and ParticipatingMediaCommon.ush:92.
+//:SamplePhaseFunction and.
 // The incident direction is opposite to the vector pointing at the light.
 const CLOUD_PI = 3.141592653589793;
 const CLOUD_ISOTROPIC = 1.0 / (4.0 * CLOUD_PI);

@@ -3,18 +3,22 @@ import {
   computeTexelSnappedCascades,
   createCsmRetainedState,
   createTexelSnappedCsmScratch,
-} from '../kernel-srp/csm-math.js';
-import { extractProjectionNearFar } from '../kernel-srp/depth-pyramid.js';
+} from '../kernel-frame/csm-math.js';
+import { extractProjectionNearFar } from '../kernel-frame/depth-pyramid.js';
 import {
   AtmosphereMediumSigTracker,
   writeAtmosphereProjectionBounds,
-} from '../kernel-srp/features/atmosphere-medium-sig.js';
-import type { KernelAssetApi } from '../kernel-srp/kernel-interfaces.js';
-import { ok, type TextureId } from '../kernel-srp/kernel-primitives.js';
-import { kernelMat4LookAt, kernelMat4Multiply, kernelMat4Perspective } from '../kernel-srp/math.js';
-import { packContactShadowUniform } from '../kernel-srp/standard-fallback-uniforms.js';
-import { createStandardResources } from '../kernel-srp/standard-renderer-resources.js';
-import { TemporalHistoryPool } from '../kernel-srp/temporal-history.js';
+} from '../kernel-frame/features/atmosphere-medium-sig.js';
+import type { KernelAssetApi } from '../kernel-frame/kernel-interfaces.js';
+import { ok, type TextureId } from '../kernel-frame/kernel-primitives.js';
+import {
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+} from '../kernel-frame/math.js';
+import { packContactShadowUniform } from '../kernel-frame/standard-fallback-uniforms.js';
+import { createStandardResources } from '../kernel-frame/standard-renderer-resources.js';
+import { TemporalHistoryPool } from '../kernel-frame/temporal-history.js';
 
 function makeMockAssets(): KernelAssetApi & {
   registeredPrograms: number;

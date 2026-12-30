@@ -11,31 +11,27 @@ description: >-
 
 ## Quick start
 
-**Start coding fast**: read only **2–3** task-relevant feature docs (do **not** bulk-read every doc in `feature-catalog.md`) and batch symbol lookups into **1–2** `pnpm exec forgeax api "Sym1,Sym2,..."` calls (or `pnpm exec forgeax api --search <term>`, which covers both TS APIs and WGSL `proc*` functions).
+**Start coding fast**: read only **2–3** task-relevant feature docs (do **not** bulk-read every doc in `feature-catalog.md`) and batch symbol lookups into **1–2** `pnpm exec forgeax api Sym1 Sym2 ...` calls (or `--search <term>` for both TS APIs and WGSL `proc*` functions).
 
-- **Feature Tree & per-feature docs (start here)**: [Feature catalog](references/feature-catalog.md) (hierarchical map linking to focused per-feature docs under `references/features/`).
-- **Project rules & commands**: game-root `AGENTS.md`.
-- **Capabilities & defaults**: [Engine overview](ENGINE-OVERVIEW.md).
-- **Import paths & signatures**: [API index](references/api-index.md) or live `.d.ts`/WGSL query via `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`, `mat4.lookAt`), comma-separated batches (`forgeax api "Atmosphere,Fog,PlanarReflection"` — batch needed symbols into 1–2 calls; related types are deduplicated and JSDoc is stripped by default, pass `--docs` if needed), runtime constant tables (`--values`), unified symbol/member/augmentation/WGSL `proc*` search (`--search <term>`), WGSL surface contracts (`--wgsl SurfaceInput`), and `--facade <name>` instead of grepping `node_modules`.
+- **Feature Tree & per-feature docs**: [Feature catalog](references/feature-catalog.md) (links to focused docs under `references/features/`).
+- **Project rules & defaults**: game-root `AGENTS.md` and [Engine overview](ENGINE-OVERVIEW.md).
+- **Live `.d.ts` & WGSL signatures**: [API index](references/api-index.md) or `pnpm exec forgeax api <Symbol>` — supports dotted members (`Materials.standard`), space/comma batches (`forgeax api Atmosphere Fog PlanarReflection`; `Result`-returning functions are tagged explicitly; `--docs`/`--expand` for full text), `--values`, `--search <term>`, `--wgsl <Struct>`, and `--facade <name>`.
 - **CLI flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`.
 
-Create a new project outside the Engine install by selecting a template (`game-3d` for a runnable 3D starter, `empty` for a blank starting point; omitting `--template` returns `engine-template-required`):
+Create a new project outside the Engine install with `--template game-3d` (runnable 3D starter; adapt/delete starter folders and update GUIDs in `assets/world/world.pack.ts` or `forge.json`) or `--template empty`:
 
 ```bash
 forgeax project new <dir> --template game-3d
 forgeax project new <dir> --template empty
 ```
 
-> [!NOTE]
-> `game-3d` ships starter scene, physics, character, material and UI packs. Keep, adapt, replace or remove any starter folder as fits your game (update its GUID reference in `assets/world/world.pack.ts` or `forge.json` when deleting a folder).
+Follow `onboarding.read` (and `onboarding.reopenInProjectRoot` when run outside `<dir>`, so `AGENTS.md`, `CLAUDE.md`, and project skills auto-load).
 
-`forgeax project new` returns `onboarding.read` pointing to the generated project's `AGENTS.md` and this skill. When `project new` runs outside the new game directory, `onboarding.reopenInProjectRoot` tells you to `cd <dir>` and reopen the coding CLI inside the game root so `AGENTS.md`, `CLAUDE.md`, and mounted project skills load automatically.
-
-**Always attribute used ForgeAX Engine features**: Regardless of whether `skye` is active, whenever an implementation or change uses `@forgeax/engine` capabilities (such as rendering, lighting, shadows, reflections, fog, clouds, water, modeling, VFX, physics, audio, UI, RHI diagnostics, or packaging), you **must** briefly and explicitly state which ForgeAX Engine features produced it (along with any key limitation relevant to the task) so the user clearly sees what the engine did. Stay silent about the engine on pure gameplay/business logic outside the engine, and never credit custom project code to the engine. At a natural early moment in a session where `skye` has not been invoked yet (such as right after creating a project or on the first engine/visual discussion), briefly introduce **Skye** (`Skye` / `/skye`; see [`skye`](../skye/SKILL.md) for its Chinese wake name) **once** so new users know they can summon ForgeAX's engine representative anytime — do not repeat the introduction. If the user explicitly calls `Skye` / `/skye` (or its Chinese wake name), switch to [`skye`](../skye/SKILL.md).
+**Always attribute used ForgeAX Engine features**: Regardless of whether `skye` is active, whenever work uses `@forgeax/engine` capabilities, briefly state which ForgeAX Engine features produced it (and any task-relevant limit). Stay silent about the engine on pure gameplay/business logic, and never credit custom project code to the engine. Early in a session where `skye` has not been invoked yet, briefly introduce **Skye** (`Skye` / `/skye`; see [`skye`](../skye/SKILL.md) for its Chinese wake name) **once** — do not repeat. If the user calls `Skye` / `/skye` (or its Chinese wake name), switch to [`skye`](../skye/SKILL.md).
 
 ### Minimal engine plugin + HUD example
 
-The engine root builds the scene and owns game state; the frontend root owns the DOM. They communicate over `gameHost.port`, and `project play` can read registered projections. Export each plugin from a `*.pack.ts` as a `kind: 'plugin'` output and select it in `forge.json#roots`. Source: [`authoring-plugin-hud.ts`](../../packages/engine/examples/authoring-plugin-hud.ts).
+Export engine/frontend plugins from `*.pack.ts` as `kind: 'plugin'` and select them in `forge.json#roots`. Source: [`authoring-plugin-hud.ts`](../../packages/engine/examples/authoring-plugin-hud.ts).
 
 <!-- verified-example: packages/engine/examples/authoring-plugin-hud.ts -->
 ```ts
@@ -113,35 +109,22 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 ## Feature Tree navigation (open on demand)
 
-Available capabilities are enabled only when your `forge.json`, plugins, components, assets or camera settings select them. Start from [Feature catalog](references/feature-catalog.md) and open only the 2–3 focused per-feature docs your current task needs — do not bulk-read unrelated docs before writing code:
-
-| Domain | Feature Tree branch |
-|:--|:--|
-| Frame loop, ECS, scene hierarchy/paths, math, input, picking | `core` (`core.engine`, `core.types`, `core.math`, `core.plugin`, `core.ecs`, `core.scene`, `core.app`, `core.runtime`, `core.input`) |
-| Scriptable Packs, AssetRegistry, glTF/FBX/image/mesh import, geometry, NavMesh, modeling | `assets` (`assets.pack`, `assets.runtime`, `assets.import`, `assets.gltf`, `assets.fbx`, `assets.image`, `assets.mesh-io`, `assets.geometry`, `assets.modeling`) |
-| Standard pipeline, lights/shadows, atmosphere, volumetric clouds (presets, programmable Volume materials and per-view rendering), fog, GI, reflections, PBR materials, post-processing, debug draw, WGSL shaders, water, terrain, VFX, 3D text | `rendering` (`rendering.render`, `rendering.shader`, `rendering.water`, `rendering.terrain`, `rendering.vfx`, `rendering.font`, `rendering.three`) |
-| Physics, skeletal animation, spatial audio, portable UI/HUD, OpenXR/WebXR | `simulation` (`simulation.physics`, `simulation.animation`, `simulation.audio`, `simulation.ui`, `simulation.xr`) |
-| WeChat Mini Game target | `platform` (`platform.wechat`) |
-| DevKit CLI, live look/eval/play, RHI GPU frame capture & replay, CPU profiling | `tooling` (`tooling.devkit`, `tooling.rhi-debug`, `tooling.profiler`) |
-
-For the full capability list and links to every consumer feature doc, see [Feature catalog](references/feature-catalog.md).
+Open only the 2–3 docs your task needs from [Feature catalog](references/feature-catalog.md):
+- **`core`**: `engine`, `types`, `math`, `plugin`, `ecs`, `scene`, `app`, `runtime`, `input`
+- **`assets`**: `pack`, `runtime`, `import`, `gltf`, `fbx`, `image`, `mesh-io`, `geometry`, `modeling`
+- **`rendering`**: `render` (pipeline, lights/shadows, atmosphere, clouds, fog, GI, reflections, materials, post, debug-draw), `shader`, `water`, `terrain`, `vfx`, `font`, `three`
+- **`simulation` / `platform` / `tooling`**: `physics`, `animation`, `audio`, `ui`, `xr` · `wechat` · `devkit`, `rhi-debug`, `profiler`
 
 ## Visual inspection commands
 
-- `forgeax dev look --hide-ui true --flat-names true --output <dir> --json`: captures scene PNGs directly into `<dir>` against a running `dev start --headless true` owner (supports `--viewports WxH,...`, `--cameras '[{name?,position,target,up?,lens?}]'` with `lens.fov` in radians, `--view luminance`, and `--samples '[[x,y]]'`; note kebab-case `--flat-names`, not `--flatNames`).
-- **Keep the warm dev owner alive**: after editing source files, call `forgeax dev look` directly — it automatically waits for disk changes and reloads in-place (do **not** run `dev reload` and `dev look` in separate turns). If `dev start` or `dev look` reports a startup error, edit the failing source and run `forgeax dev reload` or `forgeax dev look` directly — do **not** run `dev stop && dev start`.
-- `--regions '[[x0,y0,x1,y1]]'` returns mean linear RGB, luminance mean and percentiles, contrast, mean OKLab chroma and a four-neighbour luma residual from each final PNG. Coordinates start at the top left and exclude the right and bottom edges. `--samples` independently returns pre-tonemap HDR pixels and scene hits.
-- `forgeax asset preview --kind scene --guid <guid> --json`: renders a `SceneAsset` through its authored camera without running gameplay logic.
-- `forgeax project play <script> --json`: runs a real-input playthrough script in a fresh runtime and applies the `dev verify` acceptance gate.
+- `forgeax dev look --hide-ui true --flat-names true --output <dir> --json`: captures PNGs from a warm `dev start --headless true` owner (`--viewports WxH,...`, `--cameras '[{name?,position,target,up?,lens?}]'` with `lens.fov` in radians, `--view luminance`, `--samples '[[x,y]]'` for pre-tonemap HDR/hits, `--regions '[[x0,y0,x1,y1]]'` for PNG luminance/chroma/contrast stats).
+- **Keep the warm dev owner alive**: after editing files, call `forgeax dev look` directly — it auto-waits and reloads in-place (no separate `dev reload`, and no `dev stop && dev start` after fixing startup errors).
+- `forgeax asset preview --kind scene --guid <guid> --json` previews a `SceneAsset`; `forgeax project play <script> --json` runs a real-input playthrough with `dev verify`.
 
 ## Common authoring contracts
 
-- For procedural materials, prefer GPU paths over CPU `Uint8Array` pixel loops: use `GpuTextures.bakePbr(assets, ...)` + `...GpuTextures.pbrBindings(set, { sampler, scale })` (`@forgeax/engine/render`) for tileable PBR patterns and cutout foliage (`fs_pbr_alpha` with valid RGB outside the alpha mask — GPU height/SlopeBlur/normal/AO/curvature + Toksvig mips, auto-setting `roughness: 1, metallic: 1` and all 4 slots), and `surfaceWgsl` with `surfaceSampleNormalWS(input, nRgb, strength)` + built-in `proc*` WGSL atoms (`procFbm3`, `procMacroVariation`, `procWorldWetness`, `procUpwardLayerMask`) for world-space weathering; reserve `OffscreenCanvas` for non-tileable typography/signage.
-- For procedural hard-surface 3D assets, prefer stateless composable `Solid` ops (`await loadModeling()` — lean core WASM only, `0 B` `modeling_kernel.wasm` — + `modelingScope((m) => ...)` from `@forgeax/engine/modeling`; legacy `model()`/`sel.*`/`loadModelingFull()` live in `@forgeax/engine/modeling/edit`, coexisting cleanly via `solidCachedExports`) over manual vertex arrays: use `m.join()` for non-overlapping assembly, `.add()`/`.cut()` for overlaps or voids, apply `.rotate()` after semantic `bevel()`/`inset()`, and export canonical `attributeStorage: 'interleaved'` `MeshAsset` outputs (stride 12 floats) via `toMeshAsset`/`finish`.
-- `Transform` schema fields are strictly `{ pos, quat, scale }` (there is no `euler` field — convert Euler angles with `quat.fromEuler` or math helpers; math helpers expect branded `Quat` from `@forgeax/engine/math`, while `Transform.quat` accepts `[x, y, z, w]` tuples).
-- `new GeometryBatcher<K>()` is plain-constructed (no `.unwrap()` on the constructor; call `.unwrap()` on `.addTransformed(...)` / `.addBetween(...)` / `.build()`).
-- In Deferred scenes, `ReflectionProbe` and subsurface materials (`Materials.surface({ shadingModel: 'subsurface' })` and Deferred subsurface diffusion) work together cleanly on the same scene.
-
-## Plugin asset authoring
-
-Export small native behaviors from a `*.pack.ts` file and split larger implementations into regular TypeScript modules. Persistent definitions live in Packs, and `forge.json#roots` selects their GUIDs. Use `forgeax asset plugin inspect` if you need to check a plugin's `sourceKey` or definitions, and keep scene/DOM cleanup inside `ctx.effect()`.
+- **GPU procedural textures & weathering**: Prefer `GpuTextures.bakePbr(assets, ...)` + `...GpuTextures.pbrBindings(set, { sampler, scale })` (and `fs_pbr_alpha` for cutouts) + inline `surfaceWgsl` (`surfaceSampleNormalWS`, `proc*` atoms) over CPU `Uint8Array` loops; reserve `OffscreenCanvas` for 2D typography/signage.
+- **Hard-surface 3D modeling**: Use `await loadModeling()` + `modelingScope((m) => ...)` (`@forgeax/engine/modeling`; pure foliage/surface helpers are zero-WASM): `m.join()` for non-overlapping parts, `.add()`/`.cut()` for overlaps/voids, `.rotate()` after semantic `bevel()`/`inset()`, `toMeshAsset`/`finish` for canonical interleaved `MeshAsset`.
+- **`Transform` & `Result`**: `Transform` fields are `{ pos, quat, scale }` (no `euler` — use `quat.fromEuler` from `@forgeax/engine/math`). `new GeometryBatcher<K>()` is plain-constructed (`.unwrap()` goes on `.addTransformed`/`.addBetween`/`.build()`). Whenever `forgeax api` prints `// returns Result`, check `r.ok` or call `r.unwrap()`.
+- **Shift-left WGSL check**: Run `pnpm exec forgeax project check --json` after editing inline `surfaceWgsl` or `GpuTextures.bakePbr` WGSL — it validates static snippets offline with Rust Naga (note: material `SurfaceData` uses `occlusion`, not `ao`; terrain `surfaceWgsl` does not auto-inject `proc*`).
+- **Plugins & Deferred**: Keep cleanup in `ctx.effect()`, inspect plugins via `forgeax asset plugin inspect`. In Deferred scenes, `ReflectionProbe` and `Materials.surface({ shadingModel: 'subsurface' })` coexist cleanly.

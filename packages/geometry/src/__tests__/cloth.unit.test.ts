@@ -211,7 +211,7 @@ describe('cloth surface binding', () => {
     ).toBe(false);
   });
 
-  it('bakes and validates UE-style multi-influence bindings (up to 5 nearest triangles)', async () => {
+  it('bakes and validates multi-influence bindings (up to 5 nearest triangles)', async () => {
     const ctrlRest = [0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0, 1, 1, 0, 2, 1, 0];
     const ctrlFaces = [0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4];
     const display = createMeshBuilder({

@@ -14,5 +14,5 @@ struct MaterialUniform {
   transmission0: vec4<f32>,
   transmission1: vec4<f32>,
   subsurface: vec4<f32>,
-  extra: array<vec4<f32>, __FX_TPL_0__>,
+  extra: array<vec4<f32>, KERNEL_MATERIAL_EXTRA_VEC4_COUNT>,
 };

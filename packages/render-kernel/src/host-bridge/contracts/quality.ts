@@ -3,7 +3,7 @@ import {
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
   ANTIALIAS_NONE,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
 } from './camera-and-components.js';
 import type { RenderProfile } from './color-space.js';
 import { assertTextureMipSkip } from './device-resource-types.js';
@@ -72,9 +72,9 @@ export function renderProfileForRequirements(
 
 export type RenderQualityLevel = 'low' | 'medium' | 'high' | 'epic' | 'cinematic';
 type OptionalQualityLevel = 'off' | RenderQualityLevel;
-export type LumenScalabilityTier = 'off' | RenderQualityLevel | 'ultra';
-export type LumenReflectionScalabilityTier = RenderQualityLevel | 'ultra';
-export type LumenTlasBuildMode = 'fast-build' | 'fast-trace';
+export type DynamicGiScalabilityTier = 'off' | RenderQualityLevel | 'ultra';
+export type DynamicGiReflectionScalabilityTier = RenderQualityLevel | 'ultra';
+export type DynamicGiTlasBuildMode = 'fast-build' | 'fast-trace';
 /**
  * Platform key for layered scalability lookup (`base` -> platform family -> platform).
  * Desktop platforms (`base`, `windows`, `macos`, `linux`, `unknown`) inherit the base
@@ -89,8 +89,8 @@ export type ScalabilityPlatform =
   | 'ios'
   | 'unknown';
 
-/** UE 5.9.0 `BaseScalability.ini` (`GlobalIlluminationQuality` + `ReflectionQuality`) Lumen HWRT budgets. */
-export interface LumenScalabilityBudgets {
+/** quality tier table (`GlobalIlluminationQuality` + `ReflectionQuality`) DynamicGi HWRT budgets. */
+export interface DynamicGiScalabilityBudgets {
   readonly gather: 'off' | 'irradiance-field' | 'screen-probe';
   readonly surfaceCacheAtlasSize: number;
   readonly surfaceCacheMaxLightsPerTile: 4 | 8;
@@ -103,77 +103,77 @@ export interface LumenScalabilityBudgets {
   readonly maxReflectionBounces: number;
   readonly hitLightingAllowed: boolean;
   readonly lightingMode: 'surface-cache' | 'hit-lighting-for-reflections';
-  /** UE 5.9.0 `SingleLayerWaterRendering.cpp`: Single-Layer Water reflections allowed at High/Epic/Cinematic (`false` Low/Medium). */
+  /**: Single-Layer Water reflections allowed at High/Epic/Cinematic (`false` Low/Medium). */
   readonly waterReflectionsAllowed: boolean;
-  /** UE 5.9.0 `BaseScalability.ini:580-593` `r.Lumen.TranslucencyReflections.FrontLayer.Allow` (`false` Low/Medium/High, `true` Epic/Cinematic). */
+  /** quality tier table:580-593` config parameter (`false` Low/Medium/High, `true` Epic/Cinematic). */
   readonly frontLayerReflectionsAllowed: boolean;
   /** Backward-compatible secondary-reflection summary (`waterReflectionsAllowed || frontLayerReflectionsAllowed`). */
   readonly secondaryReflectionsAllowed: boolean;
   readonly rtSkinningEnabled: boolean;
   readonly maxDynamicBlasUpdatesPerFrame: number;
-  /** UE 5.9.0 `r.Lumen.Reflections.DownsampleFactor` (`2` med, `1` high/ultra). */
+  /** config parameter (`2` med, `1` high/ultra). */
   readonly reflectionsDownsampleFactor: 1 | 2;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.DownsampleFactor` (`32` med, `16` high, `8` ultra). */
+  /** config parameter (`32` med, `16` high, `8` ultra). */
   readonly spDownsampleFactor: 8 | 16 | 32;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.TracingOctahedronResolution` (`8` med/high, `16` ultra). */
+  /** config parameter (`8` med/high, `16` ultra). */
   readonly spTracingOctahedronResolution: 8 | 16;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.NumAdaptiveProbes` (`16` med, `8` high, `4` ultra). */
+  /** config parameter (`16` med, `8` high, `4` ultra). */
   readonly spNumAdaptiveProbes: 4 | 8 | 16;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution` (`16` low/med, `32` high/ultra). */
+  /** config parameter (`16` low/med, `32` high/ultra). */
   readonly rcProbeResolution: 16 | 32;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`50` low, `100` med/high/ultra). */
+  /** config parameter (`50` low, `100` med/high/ultra). */
   readonly cardTexelDensityScale: number;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`2` low/high/ultra, `4` med). */
+  /** config parameter (`2` low/high/ultra, `4` med). */
   readonly cardMinResolution: 2 | 4;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`256` low, `512` med/high/ultra). */
+  /** config parameter (`256` low, `512` med/high/ultra). */
   readonly cardMaxResolution: 256 | 512;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`25` low, `0` med/high/ultra). */
+  /** config parameter in meters (`25` low, `0` med/high/ultra). */
   readonly cardClipSphereRadius: number;
-  /** UE 5.9.0 `r.LumenScene.DirectLighting.UpdateFactor` (`128` low, `64` med, `32` high/ultra). */
+  /** config parameter (`128` low, `64` med, `32` high/ultra). */
   readonly directLightingUpdateFactor: 32 | 64 | 128;
-  /** UE 5.9.0 `r.LumenScene.Radiosity.ProbeSpacing` (`4` low/high/ultra, `8` med). */
+  /** config parameter (`4` low/high/ultra, `8` med). */
   readonly radiosityProbeSpacing: 4 | 8;
-  /** UE 5.9.0 `r.LumenScene.Radiosity.HemisphereProbeResolution` (`3` low/med, `4` high/ultra). */
+  /** config parameter (`3` low/med, `4` high/ultra). */
   readonly radiosityHemisphereProbeResolution: 3 | 4;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.DownsampleFactor` (`1` low/high/ultra, `2` med). */
+  /** config parameter (`1` low/high/ultra, `2` med). */
   readonly shortRangeAoDownsampleFactor: 1 | 2;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.HorizonSearch.SliceCount` (`1` low, `2` med/high/ultra). */
+  /** config parameter (`1` low, `2` med/high/ultra). */
   readonly shortRangeAoSliceCount: 1 | 2;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.BentNormal` (`false` low/med, `true` high/ultra). */
+  /** config parameter (`false` low/med, `true` high/ultra). */
   readonly shortRangeAoBentNormal: boolean;
-  /** UE 5.9.0 `r.Lumen.ScreenProbeGather.ShortRangeAO.HardwareRayTracing` (`false` default across all tiers). */
+  /** config parameter (`false` default across all tiers). */
   readonly shortRangeAoHardwareRayTracing?: boolean | undefined;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.GridPixelSize` (`128` med, `64` high, `32` epic/cine). */
+  /** config parameter (`128` med, `64` high, `32` epic/cine). */
   readonly tvGridPixelSize: 32 | 64 | 128;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.SpatialFilter` (`false` low/med, `true` high/epic/cine). */
+  /** config parameter (`false` low/med, `true` high/epic/cine). */
   readonly tvSpatialFilter: boolean;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.TraceFromVolume` (`false` med/high, `true` epic/cine). */
+  /** config parameter (`false` med/high, `true` epic/cine). */
   readonly tvTraceFromVolume?: boolean | undefined;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.GridResolution` (`12` med, `24` high/epic/cine). */
+  /** config parameter (`12` med, `24` high/epic/cine). */
   readonly tvRcGridRes?: 12 | 24 | undefined;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.ProbeResolution` (`8` med/high/epic, `16` cine). */
+  /** config parameter (`8` med/high/epic, `16` cine). */
   readonly tvRcProbeResolution?: 8 | 16 | undefined;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.RadianceCache.NumProbesToTraceBudget` (`30` med, `70` high, `100` epic, `350` cine). */
+  /** config parameter (`30` med, `70` high, `100` epic, `350` cine). */
   readonly tvRcTraceBudget?: number | undefined;
-  /** UE 5.9.0 `r.Lumen.TranslucencyVolume.TracingOctahedronResolution` (`3` med/high/epic, `4` cine). */
+  /** config parameter (`3` med/high/epic, `4` cine). */
   readonly tvTracingOctRes?: 3 | 4 | undefined;
-  /** UE 5.9.0 `r.Lumen.Reflections.MaxRoughnessToTraceForFoliage` (`0.2` med, `0.4` high/ultra). */
+  /** config parameter (`0.2` med, `0.4` high/ultra). */
   readonly reflMaxRoughnessForFoliage: number;
-  /** UE 5.9.0 `r.Lumen.TranslucencyReflections.FrontLayer.Enable` (`false` low/med/high, `true` ultra). */
+  /** config parameter (`false` low/med/high, `true` ultra). */
   readonly reflFrontLayerEnable: boolean;
-  /** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`'fast-build'` @0..@2, `'fast-trace'` @3/Ultra). */
-  readonly tlasBuildMode: LumenTlasBuildMode;
-  /** UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`false` low, `true` med/high/ultra). */
+  /** config parameter (`'fast-build'` @0..@2, `'fast-trace'` @3/Ultra). */
+  readonly tlasBuildMode: DynamicGiTlasBuildMode;
+  /** config parameter (`false` low, `true` med/high/ultra). */
   readonly skeletalMeshCards: boolean;
 }
 /**
- * Shared five-level scalability index from `Engine/Config/BaseScalability.ini`
+ * Shared five-level scalability index from `Engine/Config/quality tier table
  * (post-processing and effects): `0 = Low`, `1 = Medium`, `2 = High`, `3 = Epic`, `4 = Cinematic`.
  */
 export type ScalabilityTier = 0 | 1 | 2 | 3 | 4;
 export type PostProcessScalabilityTier = ScalabilityTier;
 
-/** BaseScalability.ini, EffectsQuality 0/1/2/3/Cine. Distances are converted from km to m. */
+/** quality tier table, EffectsQuality 0/1/2/3/Cine. Distances are converted from km to m. */
 export const CLOUD_SCALABILITY_TIERS = Object.freeze({
   0: Object.freeze({ enabled: false, distanceToMaxSamplesMeters: 25000 }),
   1: Object.freeze({ enabled: true, distanceToMaxSamplesMeters: 25000 }),
@@ -186,15 +186,15 @@ export const CLOUD_SCALABILITY_TIERS = Object.freeze({
 >);
 
 /**
- * 13-field post-processing scalability preset subset from UE 5.9.0 `Engine/Config/BaseScalability.ini:599-753`
+ * 13-field post-processing scalability preset subset from `Engine/Config/quality tier table:599-753`
  * (`[PostProcessQuality@0..3,@Cine]`). Not the entire file: Cine DOF extends through line 768 and
- * `r.SceneColorFringeQuality` (`0/0/1/1/1`) is independent of `r.Tonemapper.Quality`.
+ * config parameter (`0/0/1/1/1`) is independent of config parameter.
  *
  * Preset values vs manual override ranges: the tier presets populate `tonemapperQuality` in `{0, 2, 5}`
  * and `bloomQuality` in `{4, 5}`, whereas manual CVar overrides accept `0..5` (`tonemapperQuality`
  * 2 enables vignette, 4 enables grain; `bloomQuality` 0 disables bloom and 1..5 select pyramid levels).
  * `bloomScreenPercentage` (`25/35.355/50/50/100`) is the FFT Bloom screen-percentage budget, not the
- * standard Gaussian Bloom pyramid level count. All 5 tiers set `r.EyeAdaptationQuality=2` (only an
+ * standard Gaussian Bloom pyramid level count. All 5 tiers set default 2 (only an
  * explicit `1` selects Basic), and no quality-tier hard gate restricts bilateral LocalExposure.
  */
 export interface PostProcessScalabilityTierConfig {
@@ -266,7 +266,7 @@ export interface RenderQualityBudgets {
   /** Upper bound on per-point shadow samples. Zero leaves the authored count unchanged. */
   readonly cloudShadowSamples: number;
   readonly renderPipelineCapacity?: 2 | 3 | 4;
-  readonly lumen?: LumenScalabilityBudgets;
+  readonly dynamicGi?: DynamicGiScalabilityBudgets;
   readonly postProcess?: PostProcessScalabilityBudgets;
 }
 
@@ -276,7 +276,7 @@ export type RenderQualityLimits = Partial<
     RenderQualityBudgets,
     | 'ambientOcclusion'
     | 'ssr'
-    | 'lumen'
+    | 'dynamic-gi'
     | 'postProcess'
     | 'cloudTier'
     | 'sceneShortSide'
@@ -295,7 +295,7 @@ const levelIndex = (level: RenderQualityLevel) => QUALITY_LEVELS.indexOf(level);
 const minLevel = (a: RenderQualityLevel, b: RenderQualityLevel | undefined) =>
   b !== undefined && levelIndex(b) < levelIndex(a) ? b : a;
 
-const LUMEN_GI_OFF = Object.freeze({
+const DYNAMIC_GI_GI_OFF = Object.freeze({
   gather: 'off' as const,
   surfaceCacheAtlasSize: 2048,
   surfaceCacheMaxLightsPerTile: 4 as const,
@@ -333,7 +333,7 @@ const LUMEN_GI_OFF = Object.freeze({
   skeletalMeshCards: false,
 });
 
-const LUMEN_GI_CINEMATIC = Object.freeze({
+const DYNAMIC_GI_GI_CINEMATIC = Object.freeze({
   gather: 'screen-probe' as const,
   surfaceCacheAtlasSize: 4096,
   surfaceCacheMaxLightsPerTile: 8 as const,
@@ -371,11 +371,11 @@ const LUMEN_GI_CINEMATIC = Object.freeze({
   skeletalMeshCards: true,
 });
 
-const LUMEN_GI_TIER_TABLE = {
-  off: LUMEN_GI_OFF,
-  // UE 5.9.0 GlobalIlluminationQuality@0 (Low: DiffuseIndirect.Allow=0)
-  low: LUMEN_GI_OFF,
-  // UE 5.9.0 GlobalIlluminationQuality@1 (Medium: Irradiance Volume)
+const DYNAMIC_GI_GI_TIER_TABLE = {
+  off: DYNAMIC_GI_GI_OFF,
+  // GlobalIlluminationQuality@0 (Low: DiffuseIndirect.Allow=0)
+  low: DYNAMIC_GI_GI_OFF,
+  // GlobalIlluminationQuality@1 (Medium: Irradiance Volume)
   medium: Object.freeze({
     gather: 'irradiance-field' as const,
     surfaceCacheAtlasSize: 2048,
@@ -413,7 +413,7 @@ const LUMEN_GI_TIER_TABLE = {
     tlasBuildMode: 'fast-build' as const,
     skeletalMeshCards: false,
   }),
-  // UE 5.9.0 GlobalIlluminationQuality@2 (High: ScreenProbeGather 32x)
+  // GlobalIlluminationQuality@2 (High: ScreenProbeGather 32x)
   high: Object.freeze({
     gather: 'screen-probe' as const,
     surfaceCacheAtlasSize: 3584,
@@ -451,7 +451,7 @@ const LUMEN_GI_TIER_TABLE = {
     tlasBuildMode: 'fast-build' as const,
     skeletalMeshCards: true,
   }),
-  // UE 5.9.0 GlobalIlluminationQuality@3 (Epic: ScreenProbeGather 16x + HitLighting allowed)
+  // GlobalIlluminationQuality@3 (Epic: ScreenProbeGather 16x + HitLighting allowed)
   epic: Object.freeze({
     gather: 'screen-probe' as const,
     surfaceCacheAtlasSize: 4096,
@@ -489,12 +489,12 @@ const LUMEN_GI_TIER_TABLE = {
     tlasBuildMode: 'fast-trace' as const,
     skeletalMeshCards: true,
   }),
-  // UE 5.9.0 GlobalIlluminationQuality@Cine (Cinematic: ScreenProbeGather 8x)
-  cinematic: LUMEN_GI_CINEMATIC,
-  ultra: LUMEN_GI_CINEMATIC,
+  // GlobalIlluminationQuality@Cine (Cinematic: ScreenProbeGather 8x)
+  cinematic: DYNAMIC_GI_GI_CINEMATIC,
+  ultra: DYNAMIC_GI_GI_CINEMATIC,
 } as const;
 
-const LUMEN_REFL_DISABLED = Object.freeze({
+const DYNAMIC_GI_REFL_DISABLED = Object.freeze({
   reflectionsEnabled: false,
   reflectionsDownsampleFactor: 2 as const,
   maxReflectionRoughness: 0.25,
@@ -506,7 +506,7 @@ const LUMEN_REFL_DISABLED = Object.freeze({
   reflFrontLayerEnable: false,
 });
 
-const LUMEN_REFL_CINEMATIC = Object.freeze({
+const DYNAMIC_GI_REFL_CINEMATIC = Object.freeze({
   reflectionsEnabled: true,
   reflectionsDownsampleFactor: 1 as const,
   maxReflectionRoughness: 0.4,
@@ -518,12 +518,12 @@ const LUMEN_REFL_CINEMATIC = Object.freeze({
   reflFrontLayerEnable: true,
 });
 
-const LUMEN_REFL_TIER_TABLE = {
-  // UE 5.9.0 ReflectionQuality@0/@1: r.Lumen.Reflections.Allow=0
-  low: LUMEN_REFL_DISABLED,
-  medium: LUMEN_REFL_DISABLED,
-  // UE 5.9.0 ReflectionQuality@2 (High): Reflections.Allow=1, DownsampleFactor=2,
-  // Single-Layer Water reflections allowed (`SingleLayerWaterRendering.cpp`), FrontLayer.Allow=0.
+const DYNAMIC_GI_REFL_TIER_TABLE = {
+  // ReflectionQuality@0/@1: config parameter=0
+  low: DYNAMIC_GI_REFL_DISABLED,
+  medium: DYNAMIC_GI_REFL_DISABLED,
+  // ReflectionQuality@2 (High): reflections enabled, 2x downsample,
+  // Single-Layer Water reflections allowed, front-layer reflections disabled.
   high: Object.freeze({
     reflectionsEnabled: true,
     reflectionsDownsampleFactor: 2 as const,
@@ -535,7 +535,7 @@ const LUMEN_REFL_TIER_TABLE = {
     reflMaxRoughnessForFoliage: 0.2,
     reflFrontLayerEnable: false,
   }),
-  // UE 5.9.0 ReflectionQuality@3 (Epic): Reflections.Allow=1, DownsampleFactor=1, FrontLayer.Allow=1
+  // ReflectionQuality@3 (Epic): Reflections.Allow=1, DownsampleFactor=1, FrontLayer.Allow=1
   epic: Object.freeze({
     reflectionsEnabled: true,
     reflectionsDownsampleFactor: 1 as const,
@@ -547,16 +547,16 @@ const LUMEN_REFL_TIER_TABLE = {
     reflMaxRoughnessForFoliage: 0.4,
     reflFrontLayerEnable: false,
   }),
-  // UE 5.9.0 ReflectionQuality@Cine: FrontLayer.Enable=1
-  cinematic: LUMEN_REFL_CINEMATIC,
-  ultra: LUMEN_REFL_CINEMATIC,
+  // ReflectionQuality@Cine: FrontLayer.Enable=1
+  cinematic: DYNAMIC_GI_REFL_CINEMATIC,
+  ultra: DYNAMIC_GI_REFL_CINEMATIC,
 } as const;
 
 /**
- * Verbatim 13-field post-processing subset from UE 5.9.0 `Engine/Config/BaseScalability.ini:599-753`
+ * Verbatim 13-field post-processing subset from `Engine/Config/quality tier table:599-753`
  * (`[PostProcessQuality@0..3,@Cine]`, `0 = Low`, `1 = Medium`, `2 = High`, `3 = Epic`, `4 = Cinematic`).
- * Distinct from the full file (Cine DOF continues through line 768; `r.SceneColorFringeQuality`
- * `0/0/1/1/1` is tracked independently of `r.Tonemapper.Quality`).
+ * Distinct from the full file (Cine DOF continues through line 768; config parameter
+ * `0/0/1/1/1` is tracked independently of config parameter).
  */
 export const POST_PROCESS_SCALABILITY_TIERS: Readonly<
   Record<PostProcessScalabilityTier, PostProcessScalabilityTierConfig>
@@ -658,7 +658,7 @@ function overlayPostProcessTiers(
   });
 }
 
-// UE 5.9.0 `Engine/Config/Android/AndroidScalability.ini:111-147` delta over `BaseScalability.ini`.
+// `Engine/Config/Android/AndroidScalability.ini:111-147` delta over quality tier table.
 const ANDROID_POST_PROCESS_SCALABILITY_TIERS = overlayPostProcessTiers(
   POST_PROCESS_SCALABILITY_TIERS,
   {
@@ -700,7 +700,7 @@ const ANDROID_POST_PROCESS_SCALABILITY_TIERS = overlayPostProcessTiers(
   },
 );
 
-// UE 5.9.0 `Engine/Config/IOS/IOSScalability.ini:111-147` differs from Android only on LightShafts @1/@2.
+// `Engine/Config/IOS/IOSScalability.ini:111-147` differs from Android only on LightShafts @1/@2.
 const IOS_POST_PROCESS_SCALABILITY_TIERS = overlayPostProcessTiers(
   ANDROID_POST_PROCESS_SCALABILITY_TIERS,
   {
@@ -781,13 +781,13 @@ export function resolvePostProcessScalabilityBudgets(
   });
 }
 
-/** Resolves the full UE 5.9.0 Lumen HWRT GI + Reflections scalability budget table. */
-export function resolveLumenScalabilityBudgets(
-  giLevel: LumenScalabilityTier,
-  reflectionsLevel: LumenReflectionScalabilityTier = 'high',
-): LumenScalabilityBudgets {
-  const giTier = LUMEN_GI_TIER_TABLE[giLevel];
-  const reflTier = LUMEN_REFL_TIER_TABLE[reflectionsLevel];
+/** Resolves the full DynamicGi HWRT GI + Reflections scalability budget table. */
+export function resolveDynamicGiScalabilityBudgets(
+  giLevel: DynamicGiScalabilityTier,
+  reflectionsLevel: DynamicGiReflectionScalabilityTier = 'high',
+): DynamicGiScalabilityBudgets {
+  const giTier = DYNAMIC_GI_GI_TIER_TABLE[giLevel];
+  const reflTier = DYNAMIC_GI_REFL_TIER_TABLE[reflectionsLevel];
   const giActive = giLevel !== 'off' && giLevel !== 'low';
   return Object.freeze({
     ...giTier,
@@ -805,9 +805,9 @@ export function resolveLumenScalabilityBudgets(
 
 /**
  * Merges scalability defaults underneath explicit user options so caller overrides
- * on `enableLumenHwrt(...)` always take precedence over tier defaults.
+ * on `enableDynamicGi(...)` always take precedence over tier defaults.
  */
-export function applyLumenScalabilityToOptions<
+export function applyDynamicGiScalabilityToOptions<
   T extends {
     readonly giEnabled?: boolean | undefined;
     readonly mode?: 'off' | 'irradiance-field' | 'screen-probe' | undefined;
@@ -854,10 +854,10 @@ export function applyLumenScalabilityToOptions<
     readonly tvTracingOctRes?: 3 | 4 | undefined;
     readonly reflMaxRoughnessForFoliage?: number | undefined;
     readonly reflFrontLayerEnable?: boolean | undefined;
-    readonly tlasBuildMode?: LumenTlasBuildMode | undefined;
+    readonly tlasBuildMode?: DynamicGiTlasBuildMode | undefined;
     readonly skeletalMeshCards?: boolean | undefined;
   },
->(options: T | undefined, scalability: LumenScalabilityBudgets | undefined): T | undefined {
+>(options: T | undefined, scalability: DynamicGiScalabilityBudgets | undefined): T | undefined {
   if (scalability === undefined) return options;
   const o = options ?? ({} as T);
   const defaultMode =
@@ -1009,7 +1009,7 @@ export function resolveRenderQualityBudgets(
     cloudSampleScale: 1,
     cloudShadowSamples: 0,
     renderPipelineCapacity,
-    lumen: resolveLumenScalabilityBudgets(groups.globalIllumination, groups.reflections),
+    dynamicGi: resolveDynamicGiScalabilityBudgets(groups.globalIllumination, groups.reflections),
     postProcess: resolvePostProcessScalabilityBudgets(
       groups.shading,
       groups.ambientOcclusion,
@@ -1049,7 +1049,7 @@ export function resolveRenderQualityBudgets(
     renderPipelineCapacity: (limits.renderPipelineCapacity === undefined
       ? (budget.renderPipelineCapacity ?? 3)
       : Math.min(budget.renderPipelineCapacity ?? 3, limits.renderPipelineCapacity)) as 2 | 3 | 4,
-    lumen: resolveLumenScalabilityBudgets(groups.globalIllumination, clampedReflLevel),
+    dynamicGi: resolveDynamicGiScalabilityBudgets(groups.globalIllumination, clampedReflLevel),
     postProcess: resolvePostProcessScalabilityBudgets(groups.shading, clampedAoLevel, platform),
   });
 }
@@ -1172,7 +1172,7 @@ function defaultAntialiasForQuality(source: RenderProfile, shading: RenderQualit
       ? source.renderPath === 'forward'
         ? ANTIALIAS_MSAA
         : ANTIALIAS_NONE
-      : ANTIALIAS_TSR;
+      : ANTIALIAS_TEMPORAL_UPSCALER;
   }
   if (shading === 'medium') {
     return source.renderPath === 'forward'
@@ -1215,8 +1215,8 @@ export function renderProfileForQuality(
   const mobile = isMobileScalabilityPlatform(platform);
   const source = authored ?? renderProfileForRequirements({}, mobile);
   const mobileForward = mobile && source.renderPath === 'forward';
-  // UE Android and IOS EffectsQuality 0..3 share the same fast AP volume.
-  const mobileAtmosphere = mobile && source.atmosphereLutModel !== 'ue5-desktop';
+  // Android and IOS EffectsQuality 0..3 share the same fast AP volume.
+  const mobileAtmosphere = mobile && source.atmosphereLutModel !== 'desktop-lut';
   const quality = viewQualityBudgets(
     groups,
     limits,
@@ -1289,8 +1289,8 @@ function clampDynamicBlasBudget(authored: number | undefined, ceiling: number): 
 }
 
 function resolveGiSurfaceCacheFields(
-  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'lumen-hwrt' }>,
-  budget: LumenScalabilityBudgets,
+  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'dynamic-gi' }>,
+  budget: DynamicGiScalabilityBudgets,
 ) {
   const gather: 'irradiance-field' | 'screen-probe' =
     budget.gather === 'irradiance-field'
@@ -1372,8 +1372,8 @@ function resolveGiSurfaceCacheFields(
 }
 
 function resolveGiReflectionAndRtFields(
-  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'lumen-hwrt' }>,
-  budget: LumenScalabilityBudgets,
+  gi: Extract<NonNullable<RenderProfile['gi']>, { readonly mode: 'dynamic-gi' }>,
+  budget: DynamicGiScalabilityBudgets,
 ) {
   return {
     reflectionsEnabled: gi.reflectionsEnabled === false ? false : budget.reflectionsEnabled,
@@ -1416,16 +1416,16 @@ function resolveGiReflectionAndRtFields(
 }
 
 /**
- * Resolves UE 5.9.0 Lumen HWRT GI + Reflections scalability budgets onto a `RenderProfile['gi']`.
- * Replaces the legacy `raysPerProbe`-only clamp with the full `BaseScalability.ini` matrix.
+ * Resolves DynamicGi HWRT GI + Reflections scalability budgets onto a `RenderProfile['gi']`.
+ * Replaces the legacy `raysPerProbe`-only clamp with the full quality tier table matrix.
  */
 export function resolveGiQuality(
   gi: NonNullable<RenderProfile['gi']>,
-  level: LumenScalabilityTier,
-  reflectionsLevel: LumenReflectionScalabilityTier = 'high',
+  level: DynamicGiScalabilityTier,
+  reflectionsLevel: DynamicGiReflectionScalabilityTier = 'high',
 ): NonNullable<RenderProfile['gi']> {
   if (level === 'off' || level === 'low' || gi.mode === 'off') return { mode: 'off' };
-  const budget = resolveLumenScalabilityBudgets(level, reflectionsLevel);
+  const budget = resolveDynamicGiScalabilityBudgets(level, reflectionsLevel);
   return {
     ...gi,
     ...resolveGiSurfaceCacheFields(gi, budget),
@@ -1453,7 +1453,7 @@ const BUDGET_KEYS = [
   'cloudSampleScale',
   'cloudShadowSamples',
   'renderPipelineCapacity',
-  'lumen',
+  'dynamicGi',
   'postProcess',
 ];
 const AO_LIMIT_KEYS = ['quality', 'resolutionScale'];
@@ -1518,9 +1518,9 @@ function validateSamplingBudgets(value: RenderQualityBudgets): string | undefine
     ![2, 3, 4].includes(value.renderPipelineCapacity)
   )
     return 'Render quality has invalid renderPipelineCapacity budget';
-  if (value.lumen !== undefined) {
-    const lumenFailure = validateLumenScalabilityBudgets(value.lumen);
-    if (lumenFailure !== undefined) return lumenFailure;
+  if (value.dynamicGi !== undefined) {
+    const dynamicGiFailure = validateDynamicGiScalabilityBudgets(value.dynamicGi);
+    if (dynamicGiFailure !== undefined) return dynamicGiFailure;
   }
   if (value.postProcess !== undefined)
     return validatePostProcessScalabilityBudgets(value.postProcess);
@@ -1596,7 +1596,7 @@ function validatePostProcessScalabilityBudgets(
   return undefined;
 }
 
-const LUMEN_BUDGET_KEYS = [
+const DYNAMIC_GI_BUDGET_KEYS = [
   'gather',
   'surfaceCacheAtlasSize',
   'surfaceCacheMaxLightsPerTile',
@@ -1643,142 +1643,156 @@ const LUMEN_BUDGET_KEYS = [
   'skeletalMeshCards',
 ];
 
-function isValidLumenSurfaceCacheBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiSurfaceCacheBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   const validAtlas =
-    isIntIn(lumen.surfaceCacheAtlasSize, 128, 4096) && lumen.surfaceCacheAtlasSize % 128 === 0;
+    isIntIn(dynamicGi.surfaceCacheAtlasSize, 128, 4096) &&
+    dynamicGi.surfaceCacheAtlasSize % 128 === 0;
   const validLights =
-    lumen.surfaceCacheMaxLightsPerTile === 4 || lumen.surfaceCacheMaxLightsPerTile === 8;
+    dynamicGi.surfaceCacheMaxLightsPerTile === 4 || dynamicGi.surfaceCacheMaxLightsPerTile === 8;
   const validDirect =
-    lumen.directLightingUpdateFactor === 32 ||
-    lumen.directLightingUpdateFactor === 64 ||
-    lumen.directLightingUpdateFactor === 128;
+    dynamicGi.directLightingUpdateFactor === 32 ||
+    dynamicGi.directLightingUpdateFactor === 64 ||
+    dynamicGi.directLightingUpdateFactor === 128;
   const validDensity =
-    Number.isFinite(lumen.cardTexelDensityScale) &&
-    lumen.cardTexelDensityScale > 0 &&
-    lumen.cardTexelDensityScale <= 1000;
-  const validClip = Number.isFinite(lumen.cardClipSphereRadius) && lumen.cardClipSphereRadius >= 0;
+    Number.isFinite(dynamicGi.cardTexelDensityScale) &&
+    dynamicGi.cardTexelDensityScale > 0 &&
+    dynamicGi.cardTexelDensityScale <= 1000;
+  const validClip =
+    Number.isFinite(dynamicGi.cardClipSphereRadius) && dynamicGi.cardClipSphereRadius >= 0;
   return (
     validAtlas &&
     validLights &&
     validDirect &&
     validDensity &&
     validClip &&
-    isIntIn(lumen.surfaceCacheMaxCapturesPerFrame, 1, 1024) &&
-    (lumen.cardMinResolution === 2 || lumen.cardMinResolution === 4) &&
-    (lumen.cardMaxResolution === 256 || lumen.cardMaxResolution === 512) &&
-    typeof lumen.skeletalMeshCards === 'boolean'
+    isIntIn(dynamicGi.surfaceCacheMaxCapturesPerFrame, 1, 1024) &&
+    (dynamicGi.cardMinResolution === 2 || dynamicGi.cardMinResolution === 4) &&
+    (dynamicGi.cardMaxResolution === 256 || dynamicGi.cardMaxResolution === 512) &&
+    typeof dynamicGi.skeletalMeshCards === 'boolean'
   );
 }
 
-function isValidLumenRadiosityAndRcBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiRadiosityAndRcBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   return (
-    (lumen.radiosityUpdateFactor === 64 || lumen.radiosityUpdateFactor === 128) &&
-    typeof lumen.radiosityEnabled === 'boolean' &&
-    isIntIn(lumen.rcTraceBudget, 8, 1024) &&
-    (lumen.rcProbeResolution === 16 || lumen.rcProbeResolution === 32) &&
-    (lumen.radiosityProbeSpacing === 4 || lumen.radiosityProbeSpacing === 8) &&
-    (lumen.radiosityHemisphereProbeResolution === 3 ||
-      lumen.radiosityHemisphereProbeResolution === 4)
+    (dynamicGi.radiosityUpdateFactor === 64 || dynamicGi.radiosityUpdateFactor === 128) &&
+    typeof dynamicGi.radiosityEnabled === 'boolean' &&
+    isIntIn(dynamicGi.rcTraceBudget, 8, 1024) &&
+    (dynamicGi.rcProbeResolution === 16 || dynamicGi.rcProbeResolution === 32) &&
+    (dynamicGi.radiosityProbeSpacing === 4 || dynamicGi.radiosityProbeSpacing === 8) &&
+    (dynamicGi.radiosityHemisphereProbeResolution === 3 ||
+      dynamicGi.radiosityHemisphereProbeResolution === 4)
   );
 }
 
-function isValidLumenGatherBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiGatherBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   const validGather =
-    lumen.gather === 'off' ||
-    lumen.gather === 'irradiance-field' ||
-    lumen.gather === 'screen-probe';
+    dynamicGi.gather === 'off' ||
+    dynamicGi.gather === 'irradiance-field' ||
+    dynamicGi.gather === 'screen-probe';
   const validSpDown =
-    lumen.spDownsampleFactor === 8 ||
-    lumen.spDownsampleFactor === 16 ||
-    lumen.spDownsampleFactor === 32;
+    dynamicGi.spDownsampleFactor === 8 ||
+    dynamicGi.spDownsampleFactor === 16 ||
+    dynamicGi.spDownsampleFactor === 32;
   const validSpAdapt =
-    lumen.spNumAdaptiveProbes === 4 ||
-    lumen.spNumAdaptiveProbes === 8 ||
-    lumen.spNumAdaptiveProbes === 16;
+    dynamicGi.spNumAdaptiveProbes === 4 ||
+    dynamicGi.spNumAdaptiveProbes === 8 ||
+    dynamicGi.spNumAdaptiveProbes === 16;
   return (
     validGather &&
     validSpDown &&
     validSpAdapt &&
-    (lumen.spTracingOctahedronResolution === 8 || lumen.spTracingOctahedronResolution === 16) &&
-    isValidLumenRadiosityAndRcBudgets(lumen)
+    (dynamicGi.spTracingOctahedronResolution === 8 ||
+      dynamicGi.spTracingOctahedronResolution === 16) &&
+    isValidDynamicGiRadiosityAndRcBudgets(dynamicGi)
   );
 }
 
-function isValidLumenTvRcBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiTvRcBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   return (
-    (lumen.tvTraceFromVolume === undefined || typeof lumen.tvTraceFromVolume === 'boolean') &&
-    (lumen.tvRcGridRes === undefined || lumen.tvRcGridRes === 12 || lumen.tvRcGridRes === 24) &&
-    (lumen.tvRcProbeResolution === undefined ||
-      lumen.tvRcProbeResolution === 8 ||
-      lumen.tvRcProbeResolution === 16) &&
-    (lumen.tvRcTraceBudget === undefined || isIntIn(lumen.tvRcTraceBudget, 8, 1024)) &&
-    (lumen.tvTracingOctRes === undefined ||
-      lumen.tvTracingOctRes === 3 ||
-      lumen.tvTracingOctRes === 4)
+    (dynamicGi.tvTraceFromVolume === undefined ||
+      typeof dynamicGi.tvTraceFromVolume === 'boolean') &&
+    (dynamicGi.tvRcGridRes === undefined ||
+      dynamicGi.tvRcGridRes === 12 ||
+      dynamicGi.tvRcGridRes === 24) &&
+    (dynamicGi.tvRcProbeResolution === undefined ||
+      dynamicGi.tvRcProbeResolution === 8 ||
+      dynamicGi.tvRcProbeResolution === 16) &&
+    (dynamicGi.tvRcTraceBudget === undefined || isIntIn(dynamicGi.tvRcTraceBudget, 8, 1024)) &&
+    (dynamicGi.tvTracingOctRes === undefined ||
+      dynamicGi.tvTracingOctRes === 3 ||
+      dynamicGi.tvTracingOctRes === 4)
   );
 }
 
-function isValidLumenAoAndTvBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiAoAndTvBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   return (
-    (lumen.shortRangeAoDownsampleFactor === 1 || lumen.shortRangeAoDownsampleFactor === 2) &&
-    (lumen.shortRangeAoSliceCount === 1 || lumen.shortRangeAoSliceCount === 2) &&
-    typeof lumen.shortRangeAoBentNormal === 'boolean' &&
-    (lumen.shortRangeAoHardwareRayTracing === undefined ||
-      typeof lumen.shortRangeAoHardwareRayTracing === 'boolean') &&
-    (lumen.tvGridPixelSize === 32 ||
-      lumen.tvGridPixelSize === 64 ||
-      lumen.tvGridPixelSize === 128) &&
-    typeof lumen.tvSpatialFilter === 'boolean' &&
-    isValidLumenTvRcBudgets(lumen)
+    (dynamicGi.shortRangeAoDownsampleFactor === 1 ||
+      dynamicGi.shortRangeAoDownsampleFactor === 2) &&
+    (dynamicGi.shortRangeAoSliceCount === 1 || dynamicGi.shortRangeAoSliceCount === 2) &&
+    typeof dynamicGi.shortRangeAoBentNormal === 'boolean' &&
+    (dynamicGi.shortRangeAoHardwareRayTracing === undefined ||
+      typeof dynamicGi.shortRangeAoHardwareRayTracing === 'boolean') &&
+    (dynamicGi.tvGridPixelSize === 32 ||
+      dynamicGi.tvGridPixelSize === 64 ||
+      dynamicGi.tvGridPixelSize === 128) &&
+    typeof dynamicGi.tvSpatialFilter === 'boolean' &&
+    isValidDynamicGiTvRcBudgets(dynamicGi)
   );
 }
 
-function isValidLumenReflectionFlags(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiReflectionFlags(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   return (
-    typeof lumen.reflectionsEnabled === 'boolean' &&
-    typeof lumen.hitLightingAllowed === 'boolean' &&
-    typeof lumen.waterReflectionsAllowed === 'boolean' &&
-    typeof lumen.frontLayerReflectionsAllowed === 'boolean' &&
-    typeof lumen.secondaryReflectionsAllowed === 'boolean' &&
-    typeof lumen.reflFrontLayerEnable === 'boolean' &&
-    typeof lumen.rtSkinningEnabled === 'boolean'
+    typeof dynamicGi.reflectionsEnabled === 'boolean' &&
+    typeof dynamicGi.hitLightingAllowed === 'boolean' &&
+    typeof dynamicGi.waterReflectionsAllowed === 'boolean' &&
+    typeof dynamicGi.frontLayerReflectionsAllowed === 'boolean' &&
+    typeof dynamicGi.secondaryReflectionsAllowed === 'boolean' &&
+    typeof dynamicGi.reflFrontLayerEnable === 'boolean' &&
+    typeof dynamicGi.rtSkinningEnabled === 'boolean'
   );
 }
 
-function isValidLumenReflectionAndRtBudgets(lumen: LumenScalabilityBudgets): boolean {
+function isValidDynamicGiReflectionAndRtBudgets(dynamicGi: DynamicGiScalabilityBudgets): boolean {
   const validRough =
-    Number.isFinite(lumen.maxReflectionRoughness) &&
-    lumen.maxReflectionRoughness >= 0 &&
-    lumen.maxReflectionRoughness <= 1;
+    Number.isFinite(dynamicGi.maxReflectionRoughness) &&
+    dynamicGi.maxReflectionRoughness >= 0 &&
+    dynamicGi.maxReflectionRoughness <= 1;
   const validFoliageRough =
-    Number.isFinite(lumen.reflMaxRoughnessForFoliage) &&
-    lumen.reflMaxRoughnessForFoliage >= 0 &&
-    lumen.reflMaxRoughnessForFoliage <= 1;
+    Number.isFinite(dynamicGi.reflMaxRoughnessForFoliage) &&
+    dynamicGi.reflMaxRoughnessForFoliage >= 0 &&
+    dynamicGi.reflMaxRoughnessForFoliage <= 1;
   const validLighting =
-    lumen.lightingMode === 'surface-cache' || lumen.lightingMode === 'hit-lighting-for-reflections';
+    dynamicGi.lightingMode === 'surface-cache' ||
+    dynamicGi.lightingMode === 'hit-lighting-for-reflections';
   const validBuildMode =
-    lumen.tlasBuildMode === 'fast-build' || lumen.tlasBuildMode === 'fast-trace';
+    dynamicGi.tlasBuildMode === 'fast-build' || dynamicGi.tlasBuildMode === 'fast-trace';
   return (
     validRough &&
     validFoliageRough &&
     validLighting &&
     validBuildMode &&
-    isValidLumenReflectionFlags(lumen) &&
-    (lumen.reflectionsDownsampleFactor === 1 || lumen.reflectionsDownsampleFactor === 2) &&
-    isIntIn(lumen.maxReflectionBounces, 1, 64) &&
-    isIntIn(lumen.maxDynamicBlasUpdatesPerFrame, 0, 1_000_000)
+    isValidDynamicGiReflectionFlags(dynamicGi) &&
+    (dynamicGi.reflectionsDownsampleFactor === 1 || dynamicGi.reflectionsDownsampleFactor === 2) &&
+    isIntIn(dynamicGi.maxReflectionBounces, 1, 64) &&
+    isIntIn(dynamicGi.maxDynamicBlasUpdatesPerFrame, 0, 1_000_000)
   );
 }
 
-function validateLumenScalabilityBudgets(lumen: LumenScalabilityBudgets): string | undefined {
-  if (typeof lumen !== 'object' || lumen === null || !hasOnlyKeys(lumen, LUMEN_BUDGET_KEYS))
-    return 'Render quality has invalid Lumen scalability budgets';
-  return isValidLumenSurfaceCacheBudgets(lumen) &&
-    isValidLumenGatherBudgets(lumen) &&
-    isValidLumenAoAndTvBudgets(lumen) &&
-    isValidLumenReflectionAndRtBudgets(lumen)
+function validateDynamicGiScalabilityBudgets(
+  dynamicGi: DynamicGiScalabilityBudgets,
+): string | undefined {
+  if (
+    typeof dynamicGi !== 'object' ||
+    dynamicGi === null ||
+    !hasOnlyKeys(dynamicGi, DYNAMIC_GI_BUDGET_KEYS)
+  )
+    return 'Render quality has invalid DynamicGi scalability budgets';
+  return isValidDynamicGiSurfaceCacheBudgets(dynamicGi) &&
+    isValidDynamicGiGatherBudgets(dynamicGi) &&
+    isValidDynamicGiAoAndTvBudgets(dynamicGi) &&
+    isValidDynamicGiReflectionAndRtBudgets(dynamicGi)
     ? undefined
-    : 'Render quality has invalid Lumen scalability budgets';
+    : 'Render quality has invalid DynamicGi scalability budgets';
 }
 
 const HIGH_GROUPS: RenderQualityGroups = {

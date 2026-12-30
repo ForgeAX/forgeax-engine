@@ -52,7 +52,7 @@ if (process.argv.includes('--build')) {
     if (process.env.FORGEAX_BUILD_NO_TASK_CACHE !== '1') {
       const inputFingerprint = sharedShaderInputFingerprint(root, {
         pointShadows: !profileFlags[profile].includes('--no-point-shadows'),
-        hdrpSsao: !profileFlags[profile].includes('--no-hdrp-ssao'),
+        screenSsao: !profileFlags[profile].includes('--no-screen-ssao'),
       });
       const candidates = [
         ...(sharedIndex >= 0
@@ -128,7 +128,7 @@ if (!process.argv.includes('--build')) {
   for (const profile of profiles) {
     const inputFingerprint = sharedShaderInputFingerprint(root, {
       pointShadows: !profileFlags[profile].includes('--no-point-shadows'),
-      hdrpSsao: !profileFlags[profile].includes('--no-hdrp-ssao'),
+      screenSsao: !profileFlags[profile].includes('--no-screen-ssao'),
     });
     let reason;
     const manifest = reusableSharedShader(

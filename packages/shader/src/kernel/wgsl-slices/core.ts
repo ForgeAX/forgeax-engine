@@ -22,9 +22,7 @@ import W_core_passes_4_bgl_normal from '../pipeline-assets/core/passes/4-bgl-nor
 import W_core_passes_4_bgl_scene_data_temporal from '../pipeline-assets/core/passes/4-bgl-scene-data-temporal.wgsl?raw';
 import W_core_passes_4_bgl_scene_data_temporal_scene4_bgl from '../pipeline-assets/core/passes/4-bgl-scene-data-temporal-scene4-bgl.wgsl?raw';
 import W_core_passes_4_bgl_unlit_primitive from '../pipeline-assets/core/passes/4-bgl-unlit-primitive.wgsl?raw';
-import W_core_passes_apply_custom_group1 from '../pipeline-assets/core/passes/apply-custom-group1.wgsl?raw';
 import W_core_passes_bindings from '../pipeline-assets/core/passes/bindings.wgsl?raw';
-import W_core_passes_build_standard_vertex from '../pipeline-assets/core/passes/build-standard-vertex.wgsl?raw';
 import W_core_passes_bump_n from '../pipeline-assets/core/passes/bump-n.wgsl?raw';
 import W_core_passes_deferred_surface_inputs from '../pipeline-assets/core/passes/deferred-surface-inputs.wgsl?raw';
 import W_core_passes_depth_copy from '../pipeline-assets/core/passes/depth-copy.wgsl?raw';
@@ -34,15 +32,11 @@ import W_core_passes_env_background from '../pipeline-assets/core/passes/env-bac
 import W_core_passes_env_background_cube from '../pipeline-assets/core/passes/env-background-cube.wgsl?raw';
 import W_core_passes_ext_opaque_fog_expr from '../pipeline-assets/core/passes/ext-opaque-fog-expr.wgsl?raw';
 import W_core_passes_forward_extras_bindings from '../pipeline-assets/core/passes/forward-extras-bindings.wgsl?raw';
-import W_core_passes_fs_block_build_kernel4_bgl_custom_shadow from '../pipeline-assets/core/passes/fs-block-build-kernel4-bgl-custom-shadow.wgsl?raw';
 import W_core_passes_fs_block_fs_shadow from '../pipeline-assets/core/passes/fs-block-fs-shadow.wgsl?raw';
 import W_core_passes_g_buffer_emissive from '../pipeline-assets/core/passes/g-buffer-emissive.wgsl?raw';
 import W_core_passes_g_buffer_out from '../pipeline-assets/core/passes/g-buffer-out.wgsl?raw';
 import W_core_passes_inline_ssr_helper from '../pipeline-assets/core/passes/inline-ssr-helper.wgsl?raw';
-import W_core_passes_interp from '../pipeline-assets/core/passes/interp.wgsl?raw';
 import W_core_passes_lod_coverage from '../pipeline-assets/core/passes/lod-coverage.wgsl?raw';
-import W_core_passes_out_struct_build_deferred_gbuffer_outputs from '../pipeline-assets/core/passes/out-struct-build-deferred-gbuffer-outputs.wgsl?raw';
-import W_core_passes_out_struct_deferred_g_buffer_out from '../pipeline-assets/core/passes/out-struct-deferred-g-buffer-out.wgsl?raw';
 import W_core_passes_point_shadow_stub from '../pipeline-assets/core/passes/point-shadow-stub.wgsl?raw';
 import W_core_passes_present_blit from '../pipeline-assets/core/passes/present-blit.wgsl?raw';
 import W_core_passes_shadow_tile_extract from '../pipeline-assets/core/passes/shadow-tile-extract.wgsl?raw';
@@ -52,7 +46,6 @@ import W_core_passes_skin_inputs from '../pipeline-assets/core/passes/skin-input
 import W_core_passes_ssao_cos_sin_turns from '../pipeline-assets/core/passes/ssao-cos-sin-turns.wgsl?raw';
 import W_core_passes_std_normal from '../pipeline-assets/core/passes/std-normal.wgsl?raw';
 import W_core_passes_std_normal_block from '../pipeline-assets/core/passes/std-normal-block.wgsl?raw';
-import W_core_passes_temp_field from '../pipeline-assets/core/passes/temp-field.wgsl?raw';
 import W_core_passes_temporal_cfg from '../pipeline-assets/core/passes/temporal-cfg.wgsl?raw';
 import W_core_passes_temporal_group3_structs from '../pipeline-assets/core/passes/temporal-group3-structs.wgsl?raw';
 import W_core_passes_ui_layer_overlay from '../pipeline-assets/core/passes/ui-layer-overlay.wgsl?raw';
@@ -75,6 +68,9 @@ import W_core_screen_ao_stmt_forward_extras from '../pipeline-assets/core/screen
 import W_core_screen_ao_stmt_subsurface from '../pipeline-assets/core/screen-ao-stmt-subsurface.wgsl?raw';
 import W_core_screen_ao_stmt_trace from '../pipeline-assets/core/screen-ao-stmt-trace.wgsl?raw';
 import W_core_screen_ao_world_pos from '../pipeline-assets/core/screen-ao-world-pos.wgsl?raw';
+import W_core_shading_model_contract from '../pipeline-assets/core/shading-model-contract.wgsl?raw';
+import W_core_shading_model_head from '../pipeline-assets/core/shading-model-head.wgsl?raw';
+import W_core_shading_model_varyings from '../pipeline-assets/core/shading-model-varyings.wgsl?raw';
 import W_core_skin_transform from '../pipeline-assets/core/skin-transform.wgsl?raw';
 import W_core_ssr_eval from '../pipeline-assets/core/ssr-eval.wgsl?raw';
 import W_core_standard_pbr_fragment_alpha from '../pipeline-assets/core/standard-pbr-fragment-alpha.wgsl?raw';
@@ -83,8 +79,6 @@ import W_core_temporal_rigid_vs_extra from '../pipeline-assets/core/temporal-rig
 import W_core_texture_sampling_block from '../pipeline-assets/core/texture-sampling-block.wgsl?raw';
 import W_core_uniform_material_base from '../pipeline-assets/core/uniform-material-base.wgsl?raw';
 import W_core_uniform_material_output from '../pipeline-assets/core/uniform-material-output.wgsl?raw';
-import W_core_unlit_out from '../pipeline-assets/core/unlit-out.wgsl?raw';
-import W_core_vs_replacement from '../pipeline-assets/core/vs-replacement.wgsl?raw';
 import W_core_vs_target from '../pipeline-assets/core/vs-target.wgsl?raw';
 import W_core_vs_wgsl from '../pipeline-assets/core/vs-wgsl.wgsl?raw';
 import W_core_world_pos from '../pipeline-assets/core/world-pos.wgsl?raw';
@@ -118,9 +112,7 @@ export const CORE_WGSL_ASSETS = {
   'core/passes/4-bgl-scene-data-temporal-scene4-bgl':
     W_core_passes_4_bgl_scene_data_temporal_scene4_bgl,
   'core/passes/4-bgl-unlit-primitive': W_core_passes_4_bgl_unlit_primitive,
-  'core/passes/apply-custom-group1': W_core_passes_apply_custom_group1,
   'core/passes/bindings': W_core_passes_bindings,
-  'core/passes/build-standard-vertex': W_core_passes_build_standard_vertex,
   'core/passes/bump-n': W_core_passes_bump_n,
   'core/passes/deferred-surface-inputs': W_core_passes_deferred_surface_inputs,
   'core/passes/depth-copy': W_core_passes_depth_copy,
@@ -130,17 +122,11 @@ export const CORE_WGSL_ASSETS = {
   'core/passes/env-background-cube': W_core_passes_env_background_cube,
   'core/passes/ext-opaque-fog-expr': W_core_passes_ext_opaque_fog_expr,
   'core/passes/forward-extras-bindings': W_core_passes_forward_extras_bindings,
-  'core/passes/fs-block-build-kernel4-bgl-custom-shadow':
-    W_core_passes_fs_block_build_kernel4_bgl_custom_shadow,
   'core/passes/fs-block-fs-shadow': W_core_passes_fs_block_fs_shadow,
   'core/passes/g-buffer-emissive': W_core_passes_g_buffer_emissive,
   'core/passes/g-buffer-out': W_core_passes_g_buffer_out,
   'core/passes/inline-ssr-helper': W_core_passes_inline_ssr_helper,
-  'core/passes/interp': W_core_passes_interp,
   'core/passes/lod-coverage': W_core_passes_lod_coverage,
-  'core/passes/out-struct-build-deferred-gbuffer-outputs':
-    W_core_passes_out_struct_build_deferred_gbuffer_outputs,
-  'core/passes/out-struct-deferred-g-buffer-out': W_core_passes_out_struct_deferred_g_buffer_out,
   'core/passes/point-shadow-stub': W_core_passes_point_shadow_stub,
   'core/passes/present-blit': W_core_passes_present_blit,
   'core/passes/shadow-tile-extract': W_core_passes_shadow_tile_extract,
@@ -151,7 +137,6 @@ export const CORE_WGSL_ASSETS = {
   'core/passes/ssao-cos-sin-turns': W_core_passes_ssao_cos_sin_turns,
   'core/passes/std-normal': W_core_passes_std_normal,
   'core/passes/std-normal-block': W_core_passes_std_normal_block,
-  'core/passes/temp-field': W_core_passes_temp_field,
   'core/passes/temporal-cfg': W_core_passes_temporal_cfg,
   'core/passes/temporal-group3-structs': W_core_passes_temporal_group3_structs,
   'core/passes/ui-layer-overlay': W_core_passes_ui_layer_overlay,
@@ -175,6 +160,9 @@ export const CORE_WGSL_ASSETS = {
   'core/screen-ao-stmt-subsurface': W_core_screen_ao_stmt_subsurface,
   'core/screen-ao-stmt-trace': W_core_screen_ao_stmt_trace,
   'core/screen-ao-world-pos': W_core_screen_ao_world_pos,
+  'core/shading-model-contract': W_core_shading_model_contract,
+  'core/shading-model-head': W_core_shading_model_head,
+  'core/shading-model-varyings': W_core_shading_model_varyings,
   'core/skin-transform': W_core_skin_transform,
   'core/ssr-eval': W_core_ssr_eval,
   'core/standard-pbr-fragment-alpha': W_core_standard_pbr_fragment_alpha,
@@ -183,8 +171,6 @@ export const CORE_WGSL_ASSETS = {
   'core/texture-sampling-block': W_core_texture_sampling_block,
   'core/uniform-material-base': W_core_uniform_material_base,
   'core/uniform-material-output': W_core_uniform_material_output,
-  'core/unlit-out': W_core_unlit_out,
-  'core/vs-replacement': W_core_vs_replacement,
   'core/vs-target': W_core_vs_target,
   'core/vs-wgsl': W_core_vs_wgsl,
   'core/world-pos': W_core_world_pos,

@@ -1,9 +1,9 @@
 
 struct ForgeaxCustomSurfaceParams {
-__FX_RTPL_0__
+SURFACE_PARAM_FIELDS
 };
 fn _fx_surface_params() -> ForgeaxCustomSurfaceParams {
   return ForgeaxCustomSurfaceParams(
-    __FX_RTPL_1__
+    SURFACE_PARAM_UNPACK_ARGS
   );
 }

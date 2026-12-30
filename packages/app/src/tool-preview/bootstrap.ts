@@ -11,7 +11,7 @@ import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine
 import { getRhiDebugHostHooks } from '@forgeax/engine-types/internal/domain-hooks';
 import { createRandomUuid } from '@forgeax/engine-types/internal/random-uuid';
 import { createApp } from '../browser';
-import type { App, BundlerOptions, CreateAppOptions } from '../types';
+import type { App, AppHostAdapter, CreateAppOptions } from '../types';
 import {
   createToolPreviewRecipe,
   type ToolPreviewAction,
@@ -42,7 +42,7 @@ export interface ToolPreviewHostOptions {
   readonly canvas?: HTMLCanvasElement;
   readonly root?: Document | HTMLElement;
   readonly app?: Omit<CreateAppOptions, 'rhi'>;
-  readonly bundler?: BundlerOptions;
+  readonly bundler?: AppHostAdapter;
   readonly resource?: ToolPreviewResourceRequest;
   readonly prepare?: (
     app: App,
@@ -714,10 +714,26 @@ export async function createToolPreviewHost(
     { ...(options.app ?? {}), ...(profiler === undefined ? {} : { profiler }) },
     {
       ...(options.bundler ?? {}),
-      attachGpuDeviceRecorder: async (device, surface) => {
-        const { attachBrowserGpuDeviceRecorder } = await import('../host-adapter');
-        recorder = await attachBrowserGpuDeviceRecorder(device, surface);
-        return recorder;
+      attachGpuDeviceRecorder: async (device, surface): Promise<RecorderAttachment> => {
+        const customAttach = options.bundler?.attachGpuDeviceRecorder;
+        if (customAttach !== undefined) {
+          const attached = await customAttach(device, surface);
+          recorder = attached;
+          return attached;
+        }
+        const hookAttach = getRhiDebugHostHooks()?.attachGpuDeviceRecorder;
+        if (hookAttach !== undefined) {
+          const attached = (await hookAttach(
+            device,
+            surface === undefined ? {} : { surface },
+          )) as Result<RecorderAttachment, { readonly hint: string }>;
+          if (!attached.ok) throw new Error(attached.error.hint);
+          recorder = attached.value;
+          return attached.value;
+        }
+        throw new Error(
+          'RHI Debug recorder is unavailable; pass bundler.attachGpuDeviceRecorder or install rhiDebugPlugin().',
+        );
       },
     },
   );

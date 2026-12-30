@@ -320,7 +320,7 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | 工作 | 边界 | 验证 |
 |:--|:--|:--|
 | 材质 constantUV math | 原 cook/uploadderived ABI | f32round/schemaoffset/direct-Scene-rigid-skin 一致，fragmentdependent 留 shader |
-| 重叠 neighborhood | 共享 actuallaneintegercoord 再 conservativefootprint/losslessrow | f32phase/nonpow2直 textureoracle，center/rowmajortie/invalidveto/background-farthest/barrier；rejectedregion、separatedevice replay 后 matchedlive；见 [TSR](../../packages/render/README.md#temporal-super-resolution) |
+| 重叠 neighborhood | 共享 actuallaneintegercoord 再 conservativefootprint/losslessrow | f32phase/nonpow2直 textureoracle，center/rowmajortie/invalidveto/background-farthest/barrier；rejectedregion、separatedevice replay 后 matchedlive；见 [TemporalUpscaler](../../packages/render/README.md#temporal-super-resolution) |
 | staticfeature/unusedresource | compileractivegraph/static switch | program/macro/layout/binding/startup 一致，animated 仍 data |
 | counteronly 复制 fullcapacity | persistentproducer 按 declareddemand 定 storage/import/copy | 默认 detailedreadback/originalframefence/pendingmapskip/replacecleanup |
 | loading-onlysource | 成功 prepare/admit transition | freshinvalid/coldfail/recover 可见 |
@@ -344,12 +344,12 @@ many-static-light 每帧多为重建未变 snapshot；componentmutationepoch per
 | 规则 | 原因/实测（r2 M4Pro1080p） |
 |:--|:--|
 | disableddiscard 源级 preprocessor 去掉，不 if(false)/override/uniform；默认 opaque backend 零 discard_fragment | Metal 保留 literal branch，可达 discard 使 TBDR 失 HSR/mobile earlyZ。两 never-taken 去掉重 shot16.6→8.5ms；viewclip/LOD 仅-0.1也去；全 dump38→17，剩实际用 pipeline |
-| material 选 ALPHA_MASK（cutoff>0或 alphaHash），每 variant 仅所需 cutoff/hash/clip/启 crossfade 才 LOD | sharedunuseddiscard 所有 opaque 付费，cutout 不带 LOD；UE mobile AllowDitheredLODTransition 默认 off。submit58.6→60、gap p95-2ms、union-2.6~-3.6，t600/1800checksum 同 |
+| material 选 ALPHA_MASK（cutoff>0或 alphaHash），每 variant 仅所需 cutoff/hash/clip/启 crossfade 才 LOD | sharedunuseddiscard 所有 opaque 付费，cutout 不带 LOD；移动端默认关闭抖动 LOD 过渡。submit58.6→60、gap p95-2ms、union-2.6~-3.6，t600/1800checksum 同 |
 | 新 axis 全入[variant-permutation-rules.ts](../../packages/shader/src/variant-permutation-rules.ts)，runtime 不可请求组合一 rule+reason+test，相关 switch 合 axis；512MBseed/128MiBpublication 不改 | independent LOD×clip 四倍 row、4GB OOM；三组合121.0/121.9MB；prune5747→3299row、143.9→121.3MB；SIMPLE 未剪3715/149.85MB→3395/129.35MB |
 | DIRECTIONAL_SHADOW_SIMPLE opt-in 仅 config 证明等价（1cascade/no blend/pcfvogel/no constantbiascamera），isSupportedVariantKey 否则 general；special 未编好用 prewarmgeneral 且 pixel equality/countfallback | 漏 prewarm CI 等12帧空图；1lightunion10.21→9.05（ablation90%），nolight8.29→7.55，MSL261→240KB |
 | shadercontainer ASCII JSON，非 Latin1（含 WGSLcomment）escape | 一字符使全 V8string 二字节；约175字符130M 容器约234MB，ASCII128MB，text+container402→280，过 Node22 512MBseed |
 
-perf 独占 slot 前先 cheapcheck：参考 UE 既有设计（permutation/DITHERED_LOD_TRANSITION/mobileEnvBRDFApprox/PSOprecache；64002override 取回 receiver 收益0%）；Dawn dump_shaders 查 MSL 已去 discard_fragment/_pickCascadeLayer/PCSS，仍有就不跑；freezeAt 约6秒重/典型/spike shot 定方向，kept 才 fullinterleavedAB，同 perfjob 所有 cell、只重建 changedpackage。620对1850的 spike main 多5.66ms 在 shadow receive（shadows0为1.56）。只减可比 cell：displaycapidle 降频，shadows0 union13.66反 base12.17；reference 同 programvariant，0light 选小 cluster 所以用1light；gputiming 本身57.0对60submit/s。新 Skinwrapper/recycledpage 不证 pose 不变，保留 conservative demand；logicalretained 不能初始化 replacementphysicalGPU。
+perf 独占 slot 前先 cheapcheck：优先采用编译期着色器特化模式（permutation 裁剪 / 抖动 LOD 过渡 / 移动端环境 BRDF 近似 / PSO 预缓存；64002override 取回 receiver 收益0%）；Dawn dump_shaders 查 MSL 已去 discard_fragment/_pickCascadeLayer/PCSS，仍有就不跑；freezeAt 约6秒重/典型/spike shot 定方向，kept 才 fullinterleavedAB，同 perfjob 所有 cell、只重建 changedpackage。620对1850的 spike main 多5.66ms 在 shadow receive（shadows0为1.56）。只减可比 cell：displaycapidle 降频，shadows0 union13.66反 base12.17；reference 同 programvariant，0light 选小 cluster 所以用1light；gputiming 本身57.0对60submit/s。新 Skinwrapper/recycledpage 不证 pose 不变，保留 conservative demand；logicalretained 不能初始化 replacementphysicalGPU。
 
 ## 保持调度、物理和延迟工作
 

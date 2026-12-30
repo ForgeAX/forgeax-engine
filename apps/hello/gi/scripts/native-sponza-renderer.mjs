@@ -6,7 +6,7 @@ import { standard3dBrowserPlugin } from '../../../../packages/render-kernel/dist
 /** @typedef {ReturnType<import('@forgeax/engine-render').Renderer['inspect']>['gi']} NativeGiInspection */
 /**
  * @param {NativeGiInspection | undefined} state
- * @returns {{state: 'off' | 'ready' | 'failed', requestedMode: 'off' | 'lumen-hwrt', effectiveMode: 'off' | 'lumen-hwrt', gather: 'screen-probe' | 'irradiance-field' | null, active: boolean, activePasses: readonly string[], failed: boolean, traversal: 'ray-query' | 'off', traversalFallback: NativeGiInspection['fallbackReason']}}
+ * @returns {{state: 'off' | 'ready' | 'failed', requestedMode: 'off' | 'dynamic-gi', effectiveMode: 'off' | 'dynamic-gi', gather: 'screen-probe' | 'irradiance-field' | null, active: boolean, activePasses: readonly string[], failed: boolean, traversal: 'ray-query' | 'off', traversalFallback: NativeGiInspection['fallbackReason']}}
  */
 export function inspectNativeSponzaGi(state) {
   if (state === undefined || state.requestedMode === 'off') {

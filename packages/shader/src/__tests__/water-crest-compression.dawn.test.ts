@@ -7,7 +7,7 @@ const source = readFileSync(
   'utf8',
 );
 
-it('evaluates UE 5.8 DrawWaveCrests convergence from Gerstner WPO height and overhanging normal at peaks, troughs, and attenuated depths', async () => {
+it('evaluates DrawWaveCrests convergence from Gerstner WPO height and overhanging normal at peaks, troughs, and attenuated depths', async () => {
   expect(source).not.toContain('cyclesPerPixel');
   expect(source).not.toContain('slopeVariance');
   expect(source).not.toContain('evaluateWaterWaveSlopeVariance');

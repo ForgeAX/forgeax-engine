@@ -44,6 +44,8 @@ export interface KernelPmremJobInput {
   readonly previousLevelsTextureId: TextureId;
   readonly cubeSize: number;
   readonly sourceIsCameraCube: boolean;
+  /** Flip Y when sampling the source cubemap (aligns with `ibl-sampling.wgsl` / `forward-screen` `-R.y`). */
+  readonly flipY?: boolean | undefined;
   readonly baseBlurSigma?: number | undefined;
   /** When `true`, filters all levels/faces in a single submitted frame (cold-start / baked probes). */
   readonly immediate?: boolean | undefined;
@@ -193,7 +195,7 @@ export class KernelPmremPrefilterRunner {
     for (let offset = 0; offset < faceCount; offset++) {
       this.uniformScratch[0] = level;
       this.uniformScratch[1] = faceStart + offset;
-      this.uniformScratch[2] = input.sourceIsCameraCube ? 1.0 : 0.0;
+      this.uniformScratch[2] = input.flipY ? 2.0 : input.sourceIsCameraCube ? 1.0 : 0.0;
       this.uniformScratch[3] = input.baseBlurSigma ?? 0.0;
       const slice = rec.writeUniform(this.uniformScratch);
       group0Sets.push(

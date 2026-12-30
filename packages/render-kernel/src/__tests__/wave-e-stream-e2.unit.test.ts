@@ -3,14 +3,14 @@
 // MAT-P0-7/8/9/12, surface_v1 (deform_vertex + evaluate_surface + vec3/vec4 finish_surface), and #5958 TSL GBuffer.
 import { createHash } from 'node:crypto';
 import { CLIPPING_WGSL, DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from '@forgeax/engine-shader';
+import { SUBSURFACE_DIFFUSION_COMPACT_WGSL } from '@forgeax/engine-shader/feature-sss';
 import {
   buildKernel4BglPbrWgsl,
   buildKernelUniformPbrWgsl,
   MATERIAL_UBO_FLOATS,
   packWaveETier1MaterialParams,
   resolveMaterialGroup1Plan,
-} from '@forgeax/engine-shader/kernel-srp';
-import { SUBSURFACE_DIFFUSION_COMPACT_WGSL } from '@forgeax/engine-shader/srp-sss';
+} from '@forgeax/engine-shader/kernel-frame';
 import * as dawn from 'upstream-webgpu';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';

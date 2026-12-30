@@ -1,7 +1,6 @@
-// Pure 1:1 SI-metric (m, m/s) & ForgeaX RH Y-up AShallowWaterRiver::Bake() kernel
+// SI-metric (m, m/s) & ForgeaX RH Y-up river-bake post-processing kernel
 // producing (heightOffsetM, depthM, vx_mps, vz_mps) + unit Y-up normal (nx, ny, nz, 1.0)
 // matching packages/water/src/river-bake.ts (water-river-bake/2).
-__FX_RTPL_0__
 
 const BAKE_MAX_F16_SAFE: f32 = 65500.0;
 

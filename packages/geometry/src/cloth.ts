@@ -24,7 +24,7 @@ export interface ClothProxyOptions {
   /** Number of nearest control triangles blended per display vertex (1..5). Defaults to 5. */
   readonly influences?: number;
   /**
-   * Kernel falloff radius in meters when `influences > 1` (UE `KernelMaxDistance`).
+   * Kernel falloff radius in meters when `influences > 1`.
    * Defaults to `1.5 * maxControlEdgeLength`.
    */
   readonly influenceRadius?: number;
@@ -48,12 +48,12 @@ export interface BakeClothOptions extends DeformableTopologyAnnotations {
   /** Maximum distance (in meters) allowed when `nearest` is true. Defaults to 0.25 m. */
   readonly nearestMaxDistance?: number;
   /**
-   * Number of nearest control triangles blended per display vertex (1..5, UE 5.8.1 `MultipleInfluences`).
+   * Number of nearest control triangles blended per display vertex (1..5).
    * Omit or set to 1 for single-influence binding; set 2..5 with `nearest: true` to smooth cross-edge folds.
    */
   readonly influences?: number;
   /**
-   * Kernel falloff radius in meters when `influences > 1` (UE `KernelMaxDistance`).
+   * Kernel falloff radius in meters when `influences > 1`.
    * Defaults to `1.5 * maxControlEdgeLength`.
    */
   readonly influenceRadius?: number;
@@ -253,7 +253,7 @@ function resolveInfluenceConfig(
   return ok({ count: raw, radius: Math.max(maxEdge * 1.5, 1e-3) });
 }
 
-/** UE 5.8.1 ClothingMeshUtils.cpp Houdini metaball kernel: (1 - clamp(d / R, 0, 1)^2)^3. */
+/** Smooth compactly-supported cubic polynomial falloff kernel: (1 - clamp(d / R, 0, 1)^2)^3. */
 function metaballKernel(distance: number, maxDistance: number): number {
   if (maxDistance <= 0) return 0;
   const r = Math.max(0, Math.min(1, distance / maxDistance));

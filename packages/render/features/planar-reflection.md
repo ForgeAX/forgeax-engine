@@ -20,8 +20,8 @@ world.spawn(
     data: {
       normal: [0, 1, 0],
       distance: 0,                     // Hessian plane dot(normal, P) + distance = 0 (use -H for y = H)
-      distortion: 5.0,                 // world-space meters (UE NormalDistortionStrength = 500 cm)
-      prefilterRoughness: 0.01,        // depth-aware vertical Gaussian prefilter (UE default 0.01)
+      distortion: 5.0,                 // world-space virtual sphere radius in meters
+      prefilterRoughness: 0.01,        // depth-aware vertical Gaussian prefilter (default 0.01)
       prefilterRoughnessDistance: 100, // reflection distance in meters where full prefilter applies
       captureExtraFovDegrees: 6,       // overscan FOV margin in degrees for distorted edge rays
       generateMipmaps: true,           // enables anisotropic GGX glossy blur for roughness > 0.045
@@ -44,9 +44,9 @@ const floorMat = assets.create(
 | `normal` | `[0, 1, 0]` | Unit world-space plane normal |
 | `distance` | `0` | Hessian plane offset in world meters (`dot(normal, P) + distance = 0`; a plane at `y = H` along `[0, 1, 0]` uses `distance = -H`) |
 | `clipBias` | `0.001` | Clipping plane bias in meters to prevent self-reflection acne |
-| `distortion` | `5.0` | **World-space meters** (virtual reflection sphere radius `position + R * distortion`, matching UE `NormalDistortionStrength = 500 cm`). `0` = unperturbed flat mirror; positive values scale normal-map reflection distortion in world meters. |
-| `prefilterRoughness` | `0.01` | UE-aligned depth-aware vertical Gaussian prefilter roughness (`clamped [0, 0.04]`, `0` disables). Keeps near-plane contact reflections sharp while vertically softening reflections at distance. |
-| `prefilterRoughnessDistance` | `100` | World-space reflection distance (meters) from the mirror plane at which `prefilterRoughness` reaches its full vertical kernel radius (UE default `10000 cm`). |
+| `distortion` | `5.0` | **World-space meters** (virtual reflection sphere radius `position + R * distortion`). `0` = unperturbed flat mirror; positive values scale normal-map reflection distortion in world meters. |
+| `prefilterRoughness` | `0.01` | Depth-aware vertical Gaussian prefilter roughness (`clamped [0, 0.04]`, `0` disables). Keeps near-plane contact reflections sharp while vertically softening reflections at distance. |
+| `prefilterRoughnessDistance` | `100` | World-space reflection distance (meters) from the mirror plane at which `prefilterRoughness` reaches its full vertical kernel radius (default `100 m`). |
 | `captureExtraFovDegrees` | `6` | Extra half-FOV overscan (degrees) applied to the mirrored capture projection so wave/ripple-distorted rays near viewport edges sample real overscan pixels. |
 | `generateMipmaps` | `true` | Generates a 13-tap Jimenez Gaussian/tent prefiltered mip chain after each capture to drive calibrated GGX glossy blur for `roughness > 0.045` (fading smoothly into 360° IBL/probes across `roughness` `0.55–0.92`). When `false`, reflections stay mirror-sharp at LOD `0` and fade out between roughness `0.2` and `0.3`. |
 | `resolutionScale` | `1` | Capture resolution relative to main viewport (`0.5–1.0` balances crispness and cost) |

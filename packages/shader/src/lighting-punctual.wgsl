@@ -98,7 +98,7 @@ fn evalVolumeSpot(
   );
 }
 
-// Exact-zero reach gates for per-light loops (clustered Standard / HDRP).
+// Exact-zero reach gates for per-light loops (clustered Standard).
 // A cluster list is conservative: it holds every light whose bounding volume
 // touches the cluster, so most fragments in a cluster sit outside most of the
 // listed lights' range or cone. These predicates are true unless the shared
@@ -223,13 +223,13 @@ fn evalPunctualBodyLobes(
   // The specular lobe sees the representative point of an extended source
   // (source.l, equal to l for a point source); diffuse keeps the centre.
   let specularNDotL = max(dot(surface.normal, source.l), 0.0);
-  // Unreal BRDF.ush:24-31: N.H / V.H from dot products, no normalised half vector.
+  // Direct half-vector N.H / V.H from dot products without materializing H.
   let viewDotLight = dot(surface.viewDir, l);
   let specularViewDotLight = dot(surface.viewDir, source.l);
   let halfTerms = halfVectorTerms(dot(surface.normal, source.l), signedNDotV, specularViewDotLight);
   let nDotH = halfTerms.x;
   let vDotH = halfTerms.y;
-  // Unreal's View.MinRoughness: direct lighting only (SceneView.cpp:2921).
+  // Direct-lighting perceptual roughness floor (analytical lights only).
   let directAlpha = directLightingAlpha(surface.alphaSq);
   var diffuse = (1.0 - surface.metallic) * surface.baseColor / 3.14159265;
   var specular = standardOpaqueSpecularFromView(directAlpha, surface.fresnelBase, surface.ms, specularNDotL, nDotH, vDotH,
@@ -262,7 +262,7 @@ fn evalPunctualBodyLobes(
 #endif
 #ifdef CLEARCOAT_AVAILABLE
   if (surface.ms.clearcoat.factor > 0.0) {
-    // UE 5.9 ClearCoatBxDF (ShadingModels.ush:394-424): evaluate the area-light
+    // Clear-coat area-light lobe: evaluate the area-light representative point on the coat normal.
     // representative point and energy normalization for clearcoat's own normal & alpha.
     let ccSource = punctualSpecularSource(
       l, toLight, lightSource, surface.ms.clearcoat.normal, surface.viewDir, surface.ms.clearcoat.alpha,
@@ -283,12 +283,12 @@ fn evalPunctualBodyLobes(
 #endif
 }
 
-// Specular incidence of a sphere or tube light (UE SourceRadius / SourceLength).
+// Specular incidence of a spherical or capsule area light (sourceRadius / sourceLength).
 // l is the direction of the representative point and energy its
 // normalization; a point source is (l to the centre, 1).
 struct PunctualSpecularSource { l: vec3<f32>, energy: f32, }
 
-// Karis 2013, "Real Shading in Unreal Engine 4", representative point: the
+// Karis 2013 (SIGGRAPH Physically Based Shading Course) representative point: the
 // specular lobe is evaluated toward the point of the source closest to the
 // mirror ray R, first on the tube segment (centre +- source.xyz), then within
 // source.w of it. The widened lobe is renormalized by (alpha / alpha')^2 for
@@ -374,7 +374,7 @@ fn evalPointLobes(
 // Flat 2D punctual evaluators share the range/cone math with the clustered
 // path, but intentionally skip the 3D BRDF normal term.
 // Sprite-lit treats every quad as an omnidirectional receiver; keeping this
-// owner here prevents URP and Cluster from drifting when the light lies in the
+// owner here prevents Forward and Cluster from drifting when the light lies in the
 // sprite plane (the common 2D flashlight setup).
 fn evalPointFlat(
   lightPos            : vec3<f32>,
@@ -415,13 +415,13 @@ fn evalSpotFlat(
 #ifdef POINT_SHADOW_AVAILABLE
 // Shadow-modulated omnidirectional point light: same BRDF body * shadow factor.
 //
-// feat-20260612-point-light-shadows-urp-hdrp M3 / T-M3-3 + M4 / T-M4-3
+// Point-light cube shadow sampling
 // (plan-strategy §D-1 + §D-8). Only emitted when POINT_SHADOW_AVAILABLE is
 // true (forward path with the cube_array atlas at @group(0) binding 5).
 // The shadow factor is reconstructed from `lightLocal` via the largest-axis
 // projection (research L0.5 Bevy pattern); the caller passes `near` / `far`
 // directly so both pipelines route the same constants without owning the
-// upstream binding (URP reads them from `shadowParams[layer]` at @group(0)
+// upstream binding (Forward reads them from `shadowParams[layer]` at @group(0)
 // binding 6; the shared DirectLightSlot metadata remains the identity owner
 // while this shadow-parameter buffer carries the reconstruction constants per
 // plan-strategy §D-8).
@@ -562,7 +562,7 @@ fn evalSpotLobes(
 // (unlike the point cube path's largest-axis projection).
 //
 // Atlas tiling: the host packs up to 4 spot shadows into a 2x2 grid of one
-// `spotShadowDepth` texture (urp-pipeline.ts). Tile N occupies quadrant
+// `spotShadowDepth` texture (forward pipeline). Tile N occupies quadrant
 // (col = N % 2, row = N / 2); the [0,1] light-clip UV is scaled to a 0.5x0.5
 // sub-rect and offset to the tile origin. PCF taps stay inside the tile by
 // scaling the texel step to the half-resolution sub-rect.

@@ -716,6 +716,390 @@ pub fn revolve_surface_full(
     })
 }
 
+/// Pre-sampled modulated revolution specification (callbacks sampled on the caller side).
+#[derive(Debug, Clone, Copy)]
+pub struct RevolveModulationSpec<'a> {
+    /// Open or closed `[radius, y]` meridian profile (`first == last` closes it).
+    pub points: &'a [[f64; 2]],
+    pub segments: u32,
+    /// Swept angle in degrees within `(0, 360]`.
+    pub angle_deg: f64,
+    /// Starting azimuth in degrees.
+    pub start_angle_deg: f64,
+    /// Optional row-major `[radius_scale, height_offset]` table of length `rows * cols`,
+    /// where `rows` is the number of unique profile points and `cols` is `segments`
+    /// (full 360 deg) or `segments + 1` (partial arc).
+    pub modulation: Option<&'a [[f64; 2]]>,
+    /// When `true` and the revolved surface is closed, reverse winding if signed volume is negative.
+    pub outward_winding: bool,
+    /// Optional crease angle in radians for marking sharp interior edges.
+    pub crease_angle_rad: Option<f64>,
+    /// Multiplier applied to metric `uv0` coordinates `[u_scale, v_scale]`.
+    pub uv_scale: [f64; 2],
+    pub center: Vec3,
+}
+
+/// Revolve a 2D meridian profile with an optional pre-sampled `[radius_scale, height_offset]`
+/// table, optional outward-winding normalization, UV scaling, and crease-angle sharpening.
+pub fn append_revolve_modulated(
+    mesh: &mut EditMesh,
+    spec: RevolveModulationSpec<'_>,
+    attr: Attribution,
+) -> Result<RevolveReport, KernelError> {
+    if spec.points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Err(KernelError::invalid_value(
+            "points",
+            "profile points must be finite",
+        ));
+    }
+    if !(spec.angle_deg.is_finite() && spec.angle_deg > 0.0 && spec.angle_deg <= 360.0) {
+        return Err(KernelError::invalid_value(
+            "angle",
+            "angle is in degrees, within (0, 360]",
+        ));
+    }
+    if !spec.start_angle_deg.is_finite()
+        || spec.center.iter().any(|c| !c.is_finite())
+        || spec.uv_scale.iter().any(|s| !s.is_finite() || *s <= 0.0)
+    {
+        return Err(KernelError::invalid_value(
+            "revolve",
+            "startAngle, center, and positive uvScale must be finite",
+        ));
+    }
+    if let Some(ang) = spec.crease_angle_rad {
+        if !ang.is_finite() || !(0.0..=std::f64::consts::PI).contains(&ang) {
+            return Err(KernelError::invalid_value(
+                "creaseAngleRad",
+                "crease angle must be finite within [0, pi]",
+            ));
+        }
+    }
+    let is_loop = spec.points.len() > 2 && spec.points.first() == spec.points.last();
+    let profile: &[[f64; 2]] = if is_loop {
+        &spec.points[..spec.points.len() - 1]
+    } else {
+        spec.points
+    };
+    let m = profile.len();
+    if m < 2 {
+        return Err(KernelError::invalid_value(
+            "points",
+            "points has at least 2 distinct points",
+        ));
+    }
+    let full = (spec.angle_deg - 360.0).abs() < 1e-12;
+    let min_seg = if full { 3 } else { 1 };
+    if spec.segments < min_seg {
+        return Err(KernelError::invalid_value(
+            "segments",
+            "revolve segments below minimum",
+        ));
+    }
+    let n = spec.segments as usize;
+    let cols = if full { n } else { n + 1 };
+    if let Some(table) = spec.modulation {
+        let expected = m.checked_mul(cols).ok_or_else(|| {
+            KernelError::work_budget("modulation", "modulation table dimensions overflow")
+        })?;
+        if table.len() != expected {
+            return Err(KernelError::invalid_value(
+                "modulation",
+                format!("expected {expected} modulation entries ({m} x {cols})"),
+            ));
+        }
+        if table.iter().any(|entry| {
+            !entry[0].is_finite() || entry[0] < 0.0 || !entry[1].is_finite()
+        }) {
+            return Err(KernelError::invalid_value(
+                "modulation",
+                "radiusScale must be finite >= 0 and heightOffset finite",
+            ));
+        }
+    }
+
+    let eff = |j: usize, i: usize| -> [f64; 2] {
+        let [r, y] = profile[j];
+        match spec.modulation {
+            Some(table) => {
+                let [rs, ho] = table[j * cols + (i % cols)];
+                [r * rs, y + ho]
+            }
+            None => [r, y],
+        }
+    };
+    let row_is_pole = |j: usize| -> bool { (0..cols).all(|i| eff(j, i)[0] == 0.0) };
+    let poles: Vec<bool> = (0..m).map(row_is_pole).collect();
+    for (j, &is_pole) in poles.iter().enumerate() {
+        if is_pole && (is_loop || (j > 0 && j < m - 1)) {
+            return Err(KernelError::invalid_value(
+                "points",
+                "only open profile endpoints may lie on the revolve axis",
+            ));
+        }
+    }
+    if !is_loop && m == 2 && poles[0] && poles[1] {
+        return Err(KernelError::degenerate(
+            "points",
+            "the profile has a point off the axis",
+        ));
+    }
+
+    let est_verts: u128 = poles
+        .iter()
+        .map(|&p| if p { 1u128 } else { cols as u128 })
+        .sum();
+    check_primitive_size(mesh, est_verts)?;
+
+    let mut ids: Vec<Vec<i32>> = Vec::with_capacity(m);
+    let mut local_xy: HashMap<i32, [f64; 2]> = HashMap::with_capacity(est_verts as usize);
+    for j in 0..m {
+        let count = if poles[j] { 1 } else { cols };
+        let mut ring = Vec::with_capacity(count);
+        for i in 0..count {
+            let [r, y] = eff(j, i);
+            let phi = (spec.start_angle_deg + (i as f64) * spec.angle_deg / (n as f64)).to_radians();
+            let lx = r * crate::dmath::sin(phi);
+            let lz = r * crate::dmath::cos(phi);
+            let v = mesh.add_vertex(lx + spec.center[0], y + spec.center[1], lz + spec.center[2])?;
+            local_xy.insert(v, [lx, lz]);
+            ring.push(v);
+        }
+        ids.push(ring);
+    }
+
+    let at = |j: usize, i: usize| -> i32 {
+        let ring = &ids[j];
+        if ring.len() == 1 {
+            ring[0]
+        } else {
+            ring[i % cols]
+        }
+    };
+    let spans = if is_loop { m } else { m - 1 };
+    let cap_of = |j: usize| -> Option<u8> {
+        if j == 0 && !is_loop && poles[0] && (0..cols).all(|i| eff(0, i)[1] == eff(1, i)[1]) {
+            Some(0)
+        } else if j + 1 == m - 1
+            && !is_loop
+            && poles[m - 1]
+            && (0..cols).all(|i| eff(j, i)[1] == eff(m - 1, i)[1])
+        {
+            Some(1)
+        } else {
+            None
+        }
+    };
+
+    let mut profile_v = Vec::with_capacity(spans + 1);
+    profile_v.push(0.0f64);
+    for j in 0..spans {
+        let a = eff(j, 0);
+        let b = eff((j + 1) % m, 0);
+        let step = if cap_of(j).is_none() {
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        } else {
+            0.0
+        };
+        profile_v.push(profile_v[j] + step);
+    }
+    let d_phi = spec.angle_deg.to_radians() / (n as f64);
+    let [su, sv] = spec.uv_scale;
+    let u_at = |j: usize, i: usize| -> f64 { eff(j, i)[0] * (i as f64) * d_phi * su };
+
+    let mut side_loops: Vec<Vec<i32>> = Vec::new();
+    let mut side_uvs: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut cap_defs: Vec<(u8, &str, Vec<i32>, usize)> = Vec::new();
+    for j in 0..spans {
+        let k = (j + 1) % m;
+        if let Some(cap_kind) = cap_of(j) {
+            if cap_kind == 0 {
+                let mut rim: Vec<i32> = (0..cols).map(|i| at(k, cols - 1 - i)).collect();
+                if full {
+                    mesh.remove_vertex(at(j, 0));
+                } else {
+                    let mut lp = Vec::with_capacity(cols + 1);
+                    lp.push(at(j, 0));
+                    lp.append(&mut rim);
+                    rim = lp;
+                }
+                cap_defs.push((0, "bottom", rim, k));
+            } else {
+                let mut rim: Vec<i32> = (0..cols).map(|i| at(j, i)).collect();
+                if full {
+                    mesh.remove_vertex(at(k, 0));
+                } else {
+                    rim.push(at(k, 0));
+                }
+                cap_defs.push((1, "top", rim, j));
+            }
+            continue;
+        }
+        let j_pole = poles[j];
+        let k_pole = poles[k];
+        let vj = profile_v[j] * sv;
+        let vk = profile_v[j + 1] * sv;
+        for i in 0..n {
+            let a = at(j, i);
+            let b = at(j, i + 1);
+            let c = at(k, i + 1);
+            let d = at(k, i);
+            if j_pole {
+                side_loops.push(vec![a, c, d]);
+                side_uvs.push(vec![
+                    [((u_at(k, i) + u_at(k, i + 1)) * 0.5) as f32, vj as f32],
+                    [u_at(k, i + 1) as f32, vk as f32],
+                    [u_at(k, i) as f32, vk as f32],
+                ]);
+            } else if k_pole {
+                side_loops.push(vec![a, b, c]);
+                side_uvs.push(vec![
+                    [u_at(j, i) as f32, vj as f32],
+                    [u_at(j, i + 1) as f32, vj as f32],
+                    [((u_at(j, i) + u_at(j, i + 1)) * 0.5) as f32, vk as f32],
+                ]);
+            } else {
+                side_loops.push(vec![a, b, c, d]);
+                side_uvs.push(vec![
+                    [u_at(j, i) as f32, vj as f32],
+                    [u_at(j, i + 1) as f32, vj as f32],
+                    [u_at(k, i + 1) as f32, vk as f32],
+                    [u_at(k, i) as f32, vk as f32],
+                ]);
+            }
+        }
+    }
+
+    let closed = full && (is_loop || (poles[0] && poles[m - 1]));
+    let mut flip_winding = false;
+    if closed && spec.outward_winding && (!side_loops.is_empty() || !cap_defs.is_empty()) {
+        let pivot = side_loops
+            .first()
+            .and_then(|lp| lp.first().copied())
+            .or_else(|| cap_defs.first().and_then(|d| d.2.first().copied()))
+            .map(|v| mesh.position(v))
+            .unwrap_or([0.0; 3]);
+        let mut vol = 0.0;
+        for lp in side_loops.iter().chain(cap_defs.iter().map(|d| &d.2)) {
+            if lp.len() < 3 {
+                continue;
+            }
+            let p0 = sub(mesh.position(lp[0]), pivot);
+            for w in lp[1..].windows(2) {
+                let pa = sub(mesh.position(w[0]), pivot);
+                let pb = sub(mesh.position(w[1]), pivot);
+                vol += crate::mesh::geom::dot(p0, crate::mesh::geom::cross(pa, pb)) / 6.0;
+            }
+        }
+        if vol < 0.0 {
+            flip_winding = true;
+            for lp in &mut side_loops {
+                lp.reverse();
+            }
+            for uvs in &mut side_uvs {
+                uvs.reverse();
+            }
+            for (_, _, lp, _) in &mut cap_defs {
+                lp.reverse();
+            }
+        }
+    }
+
+    let side_faces = add_attributed_faces(mesh, &side_loops, attr, "side")?;
+    let side_count = side_faces.len();
+    let mut all_faces = side_faces.clone();
+    let mut uv_faces = side_faces;
+    let mut start_cap = 0usize;
+    let mut end_cap = 0usize;
+    for (cap_kind, role, lp, rim_row) in cap_defs {
+        let pts: Vec<[f64; 2]> = lp
+            .iter()
+            .map(|v| local_xy.get(v).copied().unwrap_or([0.0, 0.0]))
+            .collect();
+        let cap_uv: Vec<[f32; 2]> = planar_cap_uv(&pts)
+            .into_iter()
+            .map(|[u, v]| [u * su as f32, v * sv as f32])
+            .collect();
+        let cf = add_attributed_faces(mesh, &[lp], attr, role)?;
+        if cap_kind == 0 {
+            start_cap += cf.len();
+        } else {
+            end_cap += cf.len();
+        }
+        all_faces.extend(&cf);
+        uv_faces.extend(&cf);
+        side_uvs.push(cap_uv);
+        let rim_count = if full { cols } else { cols - 1 };
+        for i in 0..rim_count {
+            let h = mesh.find_half(at(rim_row, i), at(rim_row, i + 1));
+            if h != NONE {
+                let e = (h >> 1) as usize;
+                mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SHARP);
+            }
+        }
+    }
+
+    for (f, uvs) in uv_faces.iter().zip(side_uvs.iter()) {
+        for (h, uv) in mesh.face_halves(*f).into_iter().zip(uvs.iter()) {
+            mesh.set_corner(CornerChannelKind::Uv0, h, uv);
+        }
+    }
+    if full {
+        for j in 0..spans {
+            if cap_of(j).is_none() {
+                let h = mesh.find_half(at(j, 0), at((j + 1) % m, 0));
+                if h != NONE {
+                    let e = (h >> 1) as usize;
+                    mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SEAM);
+                }
+            }
+        }
+        if is_loop {
+            for i in 0..n {
+                let h = mesh.find_half(at(0, i), at(0, i + 1));
+                if h != NONE {
+                    let e = (h >> 1) as usize;
+                    mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SEAM);
+                }
+            }
+        }
+    }
+    if let Some(crease) = spec.crease_angle_rad {
+        let cos_thresh = crease.cos();
+        for &f in &all_faces {
+            let nf = crate::mesh::geom::face_normal(mesh, f);
+            for h in mesh.face_halves(f) {
+                let twin = h ^ 1;
+                let tf = mesh.h_face[twin as usize];
+                if tf != NONE && tf > f {
+                    let nt = crate::mesh::geom::face_normal(mesh, tf);
+                    if crate::mesh::geom::dot(nf, nt) < cos_thresh {
+                        let e = (h >> 1) as usize;
+                        mesh.e_flags[e] = merge_flags(mesh.e_flags[e], EDGE_SHARP);
+                    }
+                }
+            }
+        }
+    }
+    if closed && !all_faces.is_empty() && !flip_winding {
+        let anchor = mesh.f_half[all_faces[0] as usize];
+        let pivot = mesh.position(mesh.h_vert[anchor as usize]);
+        let volume = faces_volume_about(mesh, all_faces.iter().copied(), pivot);
+        if !(volume > 0.0) {
+            return Err(KernelError::degenerate(
+                "volume",
+                "the closed surface faces outward (positive volume)",
+            ));
+        }
+    }
+    Ok(RevolveReport {
+        faces: all_faces,
+        side: side_count,
+        start_cap,
+        end_cap,
+    })
+}
+
 fn revolve_surface(
     mesh: &mut EditMesh,
     raw_points: &[[f64; 2]],
@@ -751,18 +1135,20 @@ pub fn append_revolve(
     angle_deg: f64,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    revolve_surface(
+    Ok(revolve_surface_full(
         mesh,
         points,
         segments,
         angle_deg,
         0.0,
+        true,
         "side",
         "bottom",
         "top",
         attr,
         |x, y, z| [x, y, z],
-    )
+    )?
+    .faces)
 }
 
 pub fn append_cylinder(
@@ -776,19 +1162,43 @@ pub fn append_cylinder(
     center: Vec3,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    if radius_top < 0.0 || radius_bottom < 0.0 || (radius_top == 0.0 && radius_bottom == 0.0) {
+    if !radius_top.is_finite()
+        || !radius_bottom.is_finite()
+        || radius_top < 0.0
+        || radius_bottom < 0.0
+        || (radius_top == 0.0 && radius_bottom == 0.0)
+    {
         return Err(KernelError::invalid_value(
             "radius",
-            "cylinder radii must be >= 0 with at least one > 0",
+            "cylinder radii must be finite and >= 0 with at least one > 0",
         ));
     }
-    if !(height > 0.0) {
+    if !height.is_finite() || !(height > 0.0) {
         return Err(KernelError::invalid_value(
             "height",
-            "cylinder height must be > 0",
+            "cylinder height must be finite and > 0",
         ));
     }
-    let rows = height_segments.max(1);
+    if center.iter().any(|c| !c.is_finite()) {
+        return Err(KernelError::invalid_value(
+            "center",
+            "cylinder center must be finite",
+        ));
+    }
+    if radial_segments < 3 {
+        return Err(KernelError::invalid_value(
+            "radialSegments",
+            "cylinder radial segments must be >= 3",
+        ));
+    }
+    if height_segments < 1 {
+        return Err(KernelError::invalid_value(
+            "heightSegments",
+            "cylinder height segments must be >= 1",
+        ));
+    }
+    let rows = height_segments;
+    check_primitive_size(mesh, (u128::from(rows) + 1) * u128::from(radial_segments))?;
     let half = 0.5 * height;
     let mut profile: Vec<[f64; 2]> = Vec::new();
     let caps = !open_ended;
@@ -832,13 +1242,35 @@ pub fn append_sphere(
     center: Vec3,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    if !(radius > 0.0) {
+    if !radius.is_finite() || !(radius > 0.0) {
         return Err(KernelError::invalid_value(
             "radius",
-            "sphere radius must be > 0",
+            "sphere radius must be finite and > 0",
         ));
     }
-    let h = height_segments.max(2);
+    if center.iter().any(|c| !c.is_finite()) {
+        return Err(KernelError::invalid_value(
+            "center",
+            "sphere center must be finite",
+        ));
+    }
+    if width_segments < 3 {
+        return Err(KernelError::invalid_value(
+            "widthSegments",
+            "sphere width segments must be >= 3",
+        ));
+    }
+    if height_segments < 2 {
+        return Err(KernelError::invalid_value(
+            "heightSegments",
+            "sphere height segments must be >= 2",
+        ));
+    }
+    let h = height_segments;
+    check_primitive_size(
+        mesh,
+        (u128::from(h) - 1) * u128::from(width_segments) + 2,
+    )?;
     let mut profile: Vec<[f64; 2]> = Vec::with_capacity((h + 1) as usize);
     profile.push([0.0, -radius]);
     for k in 1..h {
@@ -860,6 +1292,85 @@ pub fn append_sphere(
     )
 }
 
+/// Minimum full-circle segment count whose chord sagitta stays within `tolerance`,
+/// matching `packages/modeling/src/geom.ts::segmentsFor` (`atan2` form for cross-realm parity).
+pub fn segments_for_chord(
+    radius: f64,
+    tolerance: f64,
+    minimum: u32,
+) -> Result<u32, KernelError> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "radius",
+            "radius must be finite and > 0",
+        ));
+    }
+    if !tolerance.is_finite() || tolerance <= 0.0 || tolerance >= 2.0 * radius {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance must be finite, > 0, and < 2 * radius",
+        ));
+    }
+    let e = tolerance / radius;
+    let step = crate::dmath::atan2((e * (2.0 - e)).sqrt(), 1.0 - e);
+    if !step.is_finite() || step <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is too small for finite segment count",
+        ));
+    }
+    let raw = (std::f64::consts::PI / step).ceil();
+    if !raw.is_finite() || raw > u32::MAX as f64 {
+        return Err(KernelError::work_budget(
+            "tolerance",
+            "requested chord tolerance exceeds u32 segment capacity",
+        ));
+    }
+    Ok((raw as u32).max(minimum.max(1)))
+}
+
+/// Canonical torus specification with unambiguous ring vs tube cross-section names.
+#[derive(Debug, Clone, Copy)]
+pub struct TorusSpec {
+    /// Distance from the torus center to the middle of the tube (`> minor_radius`).
+    pub major_radius: f64,
+    /// Tube cross-section radius (`0 < minor_radius < major_radius`).
+    pub minor_radius: f64,
+    /// Segments around the major ring path (`>= 3` for full 360 deg, `>= 1` for partial arcs).
+    pub ring_segments: u32,
+    /// Segments around the minor tube cross-section (`>= 3`).
+    pub section_segments: u32,
+    /// Swept major ring angle in degrees within `(0, 360]`.
+    pub angle_deg: f64,
+    pub center: Vec3,
+}
+
+/// Append a torus using unambiguous `ring_segments` (major ring) and `section_segments`
+/// (minor tube cross-section) naming.
+pub fn append_torus_named(
+    mesh: &mut EditMesh,
+    spec: TorusSpec,
+    attr: Attribution,
+) -> Result<Vec<i32>, KernelError> {
+    append_torus(
+        mesh,
+        spec.major_radius,
+        spec.minor_radius,
+        spec.section_segments,
+        spec.ring_segments,
+        spec.angle_deg,
+        spec.center,
+        attr,
+    )
+}
+
+/// Append a torus.
+///
+/// Legacy parameter mapping (preserved without silently swapping axes):
+/// - `radial_segments`: minor tube cross-section segments (`section_segments`).
+/// - `tubular_segments`: major ring segments (`ring_segments`).
+///
+/// Prefer [`append_torus_named`] with [`TorusSpec`] for new callers.
 pub fn append_torus(
     mesh: &mut EditMesh,
     radius: f64,
@@ -870,13 +1381,53 @@ pub fn append_torus(
     center: Vec3,
     attr: Attribution,
 ) -> Result<Vec<i32>, KernelError> {
-    if !(radius > 0.0) || !(tube > 0.0) || tube >= radius {
+    if !radius.is_finite()
+        || !tube.is_finite()
+        || !(radius > 0.0)
+        || !(tube > 0.0)
+        || tube >= radius
+    {
         return Err(KernelError::invalid_value(
             "torus",
-            "0 < tube < radius required",
+            "finite 0 < tube < radius required",
         ));
     }
-    let rs = radial_segments.max(3);
+    if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 360.0 {
+        return Err(KernelError::invalid_value(
+            "angle",
+            "angle is in degrees, within (0, 360]",
+        ));
+    }
+    if center.iter().any(|c| !c.is_finite()) {
+        return Err(KernelError::invalid_value(
+            "center",
+            "torus center must be finite",
+        ));
+    }
+    if radial_segments < 3 {
+        return Err(KernelError::invalid_value(
+            "radialSegments",
+            "torus radial segments must be >= 3",
+        ));
+    }
+    let min_tubular = if (angle_deg - 360.0).abs() < 1e-12 {
+        3
+    } else {
+        1
+    };
+    if tubular_segments < min_tubular {
+        return Err(KernelError::invalid_value(
+            "tubularSegments",
+            "torus tubular segments below minimum",
+        ));
+    }
+    let rs = radial_segments;
+    let cols = if min_tubular == 3 {
+        u128::from(tubular_segments)
+    } else {
+        u128::from(tubular_segments) + 1
+    };
+    check_primitive_size(mesh, u128::from(rs) * cols)?;
     let mut profile: Vec<[f64; 2]> = Vec::with_capacity((rs + 1) as usize);
     for k in 0..rs {
         let v = std::f64::consts::TAU * (k as f64) / (rs as f64);

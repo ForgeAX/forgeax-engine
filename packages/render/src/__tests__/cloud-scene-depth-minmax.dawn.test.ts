@@ -88,7 +88,7 @@ function expectedDepthRange(
     const pick = (cx + cy) % 2;
     farZ = nearZ = sceneZ(Math.min(width - 1, cx * 2 + pick), Math.min(height - 1, cy * 2 + pick));
   } else if (mode === 2) {
-    // The scene texture is full-size, but the UE source coordinate is
+    // The scene texture is full-size, but the source coordinate is
     // capped at (width-1,height-1)/4. At scale 0.4 the second x tap
     // distinguishes the float32 stride of 12 from the old stride of 8.
     const step = scale === 1 ? 4 : 12;

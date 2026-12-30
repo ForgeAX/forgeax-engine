@@ -1,13 +1,13 @@
 import { expect, it } from 'vitest';
-import { buildClusterLodEmitVisibleWgsl } from '../kernel-srp/cluster-lod/cluster-lod-traversal-wgsl.js';
-import { CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES } from '../kernel-srp/cluster-lod/cluster-lod-types.js';
+import { buildClusterLodEmitVisibleWgsl } from '../kernel-frame/cluster-lod/cluster-lod-traversal-wgsl.js';
+import { CLUSTER_LOD_DEBUG_TRI_STRIDE_BYTES } from '../kernel-frame/cluster-lod/cluster-lod-types.js';
 import {
   buildClusterLodDebugRasterWgsl,
   buildClusterLodEmitWgsl,
   buildClusterVisibilityViewportWgsl,
   packClusterLodBatchUniform,
   packClusterLodSelectUniform,
-} from '../kernel-srp/cluster-lod/cluster-lod-wgsl.js';
+} from '../kernel-frame/cluster-lod/cluster-lod-wgsl.js';
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 

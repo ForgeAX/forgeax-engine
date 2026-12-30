@@ -107,7 +107,7 @@ it.each([
     readback.unmap();
     expect(values.every(Number.isFinite)).toBe(true);
     if (profile === 'subsurface') {
-      // Stored golden values for UE SubsurfaceBxDF with unit AO and incidence.
+      // Stored golden values for SubsurfaceBxDF with unit AO and incidence.
       // Point positions are two world units away, giving a radiance factor of 1/4.
       expect(values[0]).toBeCloseTo(0.1 / 4, 5);
       expect(values[4]).toBeCloseTo(1.50623239 / 4, 5);
@@ -118,7 +118,7 @@ it.each([
       expect(values[24]).toBeCloseTo(0.051049 / 4, 5);
       return;
     }
-    // UE TwoSidedBxDF uses wrap=0.5, GGX alpha squared=0.36. The point
+    // two-sided foliage BTDF uses wrap=0.5, GGX alpha squared=0.36. The point
     // light is two units away, so every expected radiance includes 1/4.
     const foliage = (nl: number, vl: number) =>
       ((Math.max(0, 0.5 - nl) / 2.25) * 0.36) /

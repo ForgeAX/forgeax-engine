@@ -87,7 +87,7 @@ export type DirectCanvasTarget = {
   dispose?(): void;
 };
 export type ThinRendererFacadeOptions = {
-  readonly pipelineKind?: RK.SrpPipelineKind | undefined;
+  readonly pipelineKind?: RK.RenderPathKind | undefined;
   readonly assetBackend: AB.ThinAssetBackend;
   readonly transformFlushTarget: RK.SlabTransformFlushTarget;
   readonly fusedNativeUiBg?: boolean | undefined;
@@ -258,14 +258,14 @@ export class ThinRendererFacade {
     this.st.h = Math.max(1, Math.floor(h));
   };
   setStaticAuditMode = (m: StaticAuditMode) => setStaticAuditMode(m);
-  addRenderFeature(f: RK.SrpRenderFeature): this {
+  addRenderFeature(f: RK.RenderPathFeature): this {
     this.pipeline.register(f);
     return this;
   }
 
   renderFrame(
     root: SS.ThreeObject3DLike,
-    graph: RK.SrpGraphSink,
+    graph: RK.RenderPathGraphSink,
     elapsedSeconds = 0,
   ): ThinRenderFrameReport {
     this.st.fi += 1;

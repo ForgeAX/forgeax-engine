@@ -21,7 +21,7 @@ function decodeRgba16f(bytes: Uint8Array, x: number, y: number): [number, number
   ];
 }
 
-it('packs SampleFluidSimulation NormalRT (Normal.xz, Height_m, Foam) with antisymmetric surface slope around an impact sphere', async () => {
+it('packs shallow-water NormalRT (Normal.xz, Height_m, Foam) with antisymmetric surface slope around an impact sphere', async () => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const fluid = createWaterFluidKernelFeature(kernel.assets).unwrap();
   const whiteTex = kernel.assets

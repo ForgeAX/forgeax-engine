@@ -455,7 +455,7 @@ function reflectVec3(
  * Computes a Forward-Z / Reverse-Z [0, 1] reflected camera view with standard perspective
  * projection matching `KernelStandardSceneRenderer`'s right-handed WebGPU [0, 1] NDC convention.
  *
- * Aligns with UE 5.9 `PlanarReflectionRendering.cpp:506-581`: reflection geometry below the mirror
+ * Aligns with: reflection geometry below the mirror
  * plane is clipped via `captureCam.clippingPlane` (`View->GlobalClippingPlane`), keeping the
  * projection matrix free of oblique near-plane distortion so `inverseViewProj` ray reconstruction
  * in `SkyAtmosphere` and `VolumetricCloudLayer` remains physically exact.
@@ -506,7 +506,7 @@ export function buildForwardZPlanarReflectionView(
 
 /**
  * Strips aerial-perspective distance scaling and the analytic solar disk for reflection probe
- * atmosphere overrides (UE 5.9 `bRenderSunDisk = false` during reflection capture, matching
+ * atmosphere overrides (`bRenderSunDisk = false` during reflection capture, matching
  * Skylight IBL capture in `atmosphere-sky-feature.ts` so PMREM mips never double-count the sun).
  */
 export function withoutProbeAerialPerspective(snapshot: unknown): unknown {
@@ -1378,7 +1378,7 @@ export class EcsReflectionSync {
     useActiveCameraView: boolean,
   ): void {
     // Active/observed views already carry the exact pre-view-translated world-to-view
-    // matrix on `ctx.camera.view` (UE PlanarReflectionRendering.cpp reflects from the
+    // matrix on `ctx.camera.view` (reflects from the
     // rendered view, never a stale owner Transform).
     if (useActiveCameraView && ctx.camera.view !== undefined && ctx.camera.view.length >= 16) {
       kernelMat4Invert(ctx.camera.view, this.camWorldScratch);
@@ -1988,7 +1988,7 @@ export class EcsReflectionSync {
       let capRes: Result<unknown, KernelError>;
       // Unbind scene reflection probes during reflection-probe capture so re-capturing probes
       // never self-sample stale PMREM layers, while preserving Skylight IBL/SH via `ctx.envBinding`
-      // (matching UE 5.9 reflection capture views and PlanarReflection captures).
+      // (matching reflection capture views and PlanarReflection captures).
       const setReflectionProbes =
         entry.kind === 'reflection-probe'
           ? (assets.setReflectionProbes ?? assets.sceneLighting?.setReflectionProbes)

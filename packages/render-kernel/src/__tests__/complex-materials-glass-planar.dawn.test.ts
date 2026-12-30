@@ -209,6 +209,150 @@ describe('Stream 3 Dawn GPU end-to-end verification (glass, transmission, rough 
     }
   });
 
+  it('orders thin-translucent filter before additive radiance after material slot reuse', async () => {
+    const deviceErrors: string[] = [];
+    const kernel = await createOwnedHeadlessKernel();
+    const unsub = kernel.onDeviceError((msg) => deviceErrors.push(msg));
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    mountRenderPluginsSync(renderer.slots, [standard3dBrowserPlugin()]);
+
+    try {
+      const size = 48;
+      const view = kernelMat4LookAt([0, 0, 3.0], [0, 0, 0], [0, 1, 0], new Float32Array(16));
+      const proj = kernelMat4Perspective((50 * Math.PI) / 180, 1, 0.1, 30, new Float32Array(16));
+      const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
+      renderer.ensureMesh({ key: 'quad', vertices: QUAD_VERTS, indices: QUAD_INDICES }).unwrap();
+
+      // Create and remove a dummy material so the next material reuses a freed slot with
+      // generation 2 (numerically higher u32 handle than a fresh generation-1 slot).
+      renderer
+        .ensureMaterial({
+          key: 'temp-freelist-primer',
+          baseColor: [0.5, 0.5, 0.5, 1],
+          roughness: 0.5,
+        })
+        .unwrap();
+      renderer.removeMaterial('temp-freelist-primer');
+
+      // Bright neutral backdrop + strongly amber thin-translucent pane (blocks blue to 2%).
+      // With correct order (filter -> radiance), white specular adds un-tinted blue (> 0.25).
+      // With inverted order (radiance -> filter), multiply crushes white specular blue to ~2%.
+      renderer
+        .ensureMaterial({
+          key: 'neutral-backdrop',
+          baseColor: [0.85, 0.85, 0.85, 1],
+          roughness: 0.9,
+          unlit: true,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'amber-filter',
+          shadingModel: 'thin-translucent',
+          thinTranslucentStage: 'filter',
+          thinTransmittanceColor: [0.95, 0.25, 0.02],
+          thinSurfaceCoverage: 1.0,
+          thinCoatingOpacity: 0.0,
+          baseColor: [1, 1, 1, 1],
+          roughness: 0.12,
+          ior: 1.52,
+          transparent: true,
+          multiplicativeBlend: true,
+          blendMode: 'multiply',
+          depthWrite: false,
+          doubleSided: true,
+          queue: 3000,
+        })
+        .unwrap();
+      renderer
+        .ensureMaterial({
+          key: 'amber-radiance',
+          shadingModel: 'thin-translucent',
+          thinTranslucentStage: 'radiance',
+          thinTransmittanceColor: [0.95, 0.25, 0.02],
+          thinSurfaceCoverage: 1.0,
+          thinCoatingOpacity: 0.0,
+          baseColor: [1, 1, 1, 1],
+          roughness: 0.12,
+          ior: 1.52,
+          transparent: true,
+          additive: true,
+          blendMode: 'additive',
+          depthWrite: false,
+          doubleSided: true,
+          queue: 3000,
+        })
+        .unwrap();
+
+      // Head-on directional light aligns half-vector with +Z normal for a strong white specular peak.
+      renderer
+        .renderFrame({
+          width: size,
+          height: size,
+          camera: {
+            viewProj,
+            position: [0, 0, 3.0],
+            near: 0.1,
+            far: 30,
+            clearColor: [0.0, 0.0, 0.0, 1.0],
+            tonemap: 'none',
+            exposure: 1.0,
+          },
+          lights: [
+            {
+              kind: 'directional',
+              direction: [0.0, 0.0, -1.0],
+              color: [1.0, 1.0, 1.0],
+              intensity: 3.0,
+            },
+          ],
+          skylight: {
+            skyColor: [0.8, 0.8, 0.8],
+            groundColor: [0.6, 0.6, 0.6],
+            intensity: 0.5,
+          },
+          objects: [
+            {
+              entityId: 10,
+              meshKey: 'quad',
+              materialKey: 'neutral-backdrop',
+              worldMatrix: new Float32Array([4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 1, 0, 0, 0, -1.5, 1]),
+            },
+            {
+              entityId: 11,
+              meshKey: 'quad',
+              materialKey: 'amber-radiance',
+              worldMatrix: translateMat(0, 0, 0),
+              renderOrder: 32768,
+            },
+            {
+              entityId: 12,
+              meshKey: 'quad',
+              materialKey: 'amber-filter',
+              worldMatrix: translateMat(0, 0, 0),
+              renderOrder: 32768,
+            },
+          ],
+          readbackTicketId: 9103,
+        })
+        .unwrap();
+      const rb = (await renderer.readbackTicket(9103)).unwrap();
+      const px = readPixel(rb.pixels, size, size >> 1, size >> 1);
+      expect(deviceErrors).toEqual([]);
+      // If multiply ran after additive, blue would be crushed to ~0.02 * (0.85 + spec) <= 25/255.
+      // With filter before radiance, achromatic specular keeps blue bright (> 100/255) alongside red.
+      expect(px[0]).toBeGreaterThan(180);
+      expect(px[2]).toBeGreaterThan(100);
+    } finally {
+      unsub();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
   it('refracts the real opaque backdrop through queue-3002 transmissive glacier ice', async () => {
     const deviceErrors: string[] = [];
     const kernel = await createOwnedHeadlessKernel();

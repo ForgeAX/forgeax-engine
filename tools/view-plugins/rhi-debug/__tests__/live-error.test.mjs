@@ -30,3 +30,30 @@ test('prefixes pnpm exec on startCommand when live dev is not running', () => {
     'pnpm exec forgeax dev start --root "/tmp/game" --rhi-capture true',
   );
 });
+
+test('extracts canArmPlayRhi and playRunning for View Play unarmed and stopped states', () => {
+  const unarmed = extractLiveRhiError({
+    code: 'play-rhi-capture-disabled',
+    hint: 'Restart Play with RHI Capture enabled.',
+    detail: {
+      playRunning: true,
+      canArmPlayRhi: true,
+      startCommand: 'forgeax dev start --root "/tmp/game" --rhi-capture true',
+    },
+  });
+  assert.equal(unarmed.busy, false);
+  assert.equal(unarmed.canArmPlayRhi, true);
+  assert.equal(unarmed.playRunning, true);
+  assert.equal(
+    unarmed.startCommand,
+    'pnpm exec forgeax dev start --root "/tmp/game" --rhi-capture true',
+  );
+
+  const stopped = extractLiveRhiError({
+    code: 'live-not-running',
+    hint: 'Start dev or View Play.',
+    detail: { canArmPlayRhi: true },
+  });
+  assert.equal(stopped.canArmPlayRhi, true);
+  assert.equal(stopped.playRunning, undefined);
+});

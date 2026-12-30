@@ -149,7 +149,7 @@ describe('user material shader variant manifest', () => {
     };
     expect(manifest.entries.length).toBeGreaterThan(0);
     expect(manifest.materialShaders).not.toContainEqual(
-      expect.objectContaining({ identifier: 'learn_render::alpha_test' }),
+      expect.objectContaining({ identifier: 'custom_fixture::alpha_test' }),
     );
   });
 
@@ -198,13 +198,13 @@ describe('user material shader variant manifest', () => {
 
     const first = await readManifest();
     expect(first.materialShaders.map((entry) => entry.identifier)).toContain(
-      'learn_render::alpha_test',
+      'custom_fixture::alpha_test',
     );
 
     activePack = blinnPhongPack;
     const second = await readManifest();
     expect(second.materialShaders.map((entry) => entry.identifier)).toEqual([
-      'learn_render::5_1_blinn_phong',
+      'custom_fixture::blinn_phong',
     ]);
   });
 
@@ -286,7 +286,7 @@ describe('user material shader variant manifest', () => {
       materialShaders: MaterialShaderManifestEntry[];
     };
     const entry = manifest.materialShaders.find(
-      (item) => item.identifier === 'learn_render::alpha_test',
+      (item) => item.identifier === 'custom_fixture::alpha_test',
     );
     expect(entry).toBeDefined();
     if (entry === undefined) return;
@@ -390,7 +390,7 @@ describe('user material shader variant manifest', () => {
       }>;
     };
     const entry = manifest.materialShaders.find(
-      (item) => item.identifier === 'learn_render::5_1_blinn_phong',
+      (item) => item.identifier === 'custom_fixture::blinn_phong',
     );
     expect(entry?.variants).toHaveLength(2);
     expect(entry?.variants.map((variant) => variant.defines.STORAGE_BUFFER_AVAILABLE)).toEqual([

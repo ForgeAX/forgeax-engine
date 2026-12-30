@@ -1,3 +1,4 @@
+import type { EntityHandle } from '@forgeax/engine-ecs';
 import type { RuntimePackContent } from '@forgeax/engine-import';
 import {
   attachBrowserInputBackend,
@@ -9,6 +10,7 @@ import { type Context, type Fiber, joinPluginFiber, type Plugin } from '@forgeax
 import {
   defaultViewportOutputInspection,
   isViewportOutputMode,
+  MeshRenderer,
   type ViewportOutputMode,
 } from '@forgeax/engine-render';
 import type { AssetHandle } from '@forgeax/engine-types';
@@ -42,7 +44,7 @@ import type { WorkspaceAssetFieldWrite } from './workspace-asset-authoring';
 import { parseRuntimeAssetGuid } from './workspace-asset-references';
 import { bindWorkspaceCameraEvents } from './workspace-camera-events';
 import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
-import type { MaterialPreviewMesh } from './workspace-material-preview';
+import type { MaterialPreviewBackdrop, MaterialPreviewMesh } from './workspace-material-preview';
 import {
   disposeWorkspacePluginFiber,
   type EngineWorkspaceRuntimePackRequest,
@@ -630,6 +632,7 @@ export interface EngineWorkspaceBrowserOptions {
     >[0] & { canvas: HTMLCanvasElement; runtimeSnapshot?: unknown },
   ) => Promise<EngineWorkspaceResourcePreviewOwner>;
   readonly openScenePreview?: OpenWorkspaceScenePreview;
+  readonly subscribeAssetReload?: (targetApp: App, listener: (guid: string) => void) => () => void;
 }
 
 type CommandInput = EngineWorkspaceCameraInput & {
@@ -663,8 +666,12 @@ type CommandInput = EngineWorkspaceCameraInput & {
   readonly lighting?: ScenePreviewLightingUpdate;
   readonly uvChannel?: number;
   readonly mesh?: MaterialPreviewMesh;
+  readonly backdrop?: MaterialPreviewBackdrop;
   readonly yaw?: number;
   readonly pitch?: number;
+  readonly frameLimit?: number;
+  readonly eventLimit?: number;
+  readonly runId?: string;
 };
 type ExecuteInput = CommandInput & { readonly signal: AbortSignal };
 interface Command {
@@ -702,7 +709,235 @@ const READ_ONLY_OPERATIONS = new Set([
   'preview.lighting.get',
   'target.pick',
   'viewport.output.get',
+  'diagnostics.status',
+  'diagnostics.profile.capture',
+  'diagnostics.rhi.capture',
 ]);
+
+const DEFAULT_PROFILE_FRAME_LIMIT = 60;
+const DEFAULT_PROFILE_EVENT_LIMIT = 4_096;
+const PROFILE_CAPTURE_TIMEOUT_MS = 90_000;
+const RHI_SNAPSHOT_TIMEOUT_MS = 120_000;
+
+interface WorkspaceProfilerSessionLike {
+  readonly captureId: string;
+  finish(): unknown;
+}
+
+interface WorkspaceProfilerLike {
+  startCapture(limits: {
+    readonly frameLimit: number;
+    readonly eventLimit: number;
+    readonly detail?: 'owner' | 'passes' | 'nested';
+  }): {
+    readonly ok: boolean;
+    readonly value?: WorkspaceProfilerSessionLike;
+    readonly error?: {
+      readonly code: string;
+      readonly expected: string;
+      readonly hint: string;
+      readonly detail?: Readonly<Record<string, unknown>>;
+    };
+  };
+  activeCaptureId(): string | undefined;
+  activeSession(): WorkspaceProfilerSessionLike | undefined;
+  latestCapture(): unknown;
+}
+
+function clampCaptureLimit(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function resolveWorkspaceProfiler(ctx: Context, app: App): WorkspaceProfilerLike | undefined {
+  return (
+    (ctx.get('profiler', false) as WorkspaceProfilerLike | undefined) ??
+    (app.pluginContext?.get?.('profiler', false) as WorkspaceProfilerLike | undefined)
+  );
+}
+
+function resolveRhiTapeEndpoint(canvas: HTMLCanvasElement): string {
+  const baseHref = canvas.ownerDocument?.defaultView?.location?.href ?? globalThis.location?.href;
+  return baseHref === undefined
+    ? '/__forgeax-debug/tape'
+    : new URL('__forgeax-debug/tape', baseHref).href;
+}
+
+function createDiagnosticsRunId(): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  return `view-play-rhi-${randomUuid ?? `${Date.now()}-${Math.floor(Math.random() * 1e6)}`}`;
+}
+
+async function waitForProfileCaptureComplete(
+  profiler: WorkspaceProfilerLike,
+  captureId: string,
+  session: WorkspaceProfilerSessionLike,
+  canvas: HTMLCanvasElement,
+  signal: AbortSignal,
+  timeoutMs = PROFILE_CAPTURE_TIMEOUT_MS,
+): Promise<void> {
+  if (profiler.activeCaptureId() !== captureId) return;
+  const finishIfStillActive = () => {
+    if (profiler.activeSession() === session) {
+      try {
+        session.finish();
+      } catch {}
+    }
+  };
+  await new Promise<void>((resolveWait, rejectWait) => {
+    let settled = false;
+    let removeSubmitted: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (poll !== undefined) clearInterval(poll);
+      removeSubmitted?.();
+      signal.removeEventListener('abort', onAbort);
+    };
+    const settleOk = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveWait();
+    };
+    const settleErr = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      finishIfStillActive();
+      rejectWait(error);
+    };
+    const checkDone = () => {
+      if (profiler.activeCaptureId() !== captureId) settleOk();
+    };
+    const onAbort = () =>
+      settleErr(signal.reason ?? new DOMException('Profile capture cancelled', 'AbortError'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (typeof canvas.addEventListener === 'function') {
+      removeSubmitted = subscribeBrowserFrameSubmitted(canvas, checkDone);
+    }
+    poll = setInterval(checkDone, 50);
+    timer = setTimeout(
+      () =>
+        settleErr(
+          new EngineWorkspaceError(
+            'profile-capture-timeout',
+            'The live profiler to finish within its bounded window',
+            'Retry with a smaller frame limit or verify that Play frames are advancing.',
+            { captureId, timeoutMs },
+          ),
+        ),
+      timeoutMs,
+    );
+    checkDone();
+  });
+}
+
+async function captureWorkspaceProfile(
+  profiler: WorkspaceProfilerLike | undefined,
+  input: ExecuteInput,
+  canvas: HTMLCanvasElement,
+): Promise<{ readonly captureId: string; readonly capture: unknown }> {
+  if (profiler === undefined) {
+    throw new EngineWorkspaceError(
+      'profile-capture-unavailable',
+      'An active profiler capability in the Play session',
+      'Restart Play or ensure the development profiler is enabled.',
+    );
+  }
+  const frameLimit = clampCaptureLimit(input.frameLimit, 1, 120, DEFAULT_PROFILE_FRAME_LIMIT);
+  const eventLimit = clampCaptureLimit(input.eventLimit, 64, 20_000, DEFAULT_PROFILE_EVENT_LIMIT);
+  const started = profiler.startCapture({ frameLimit, eventLimit, detail: 'nested' });
+  if (!started.ok || started.value === undefined) {
+    const err = started.error;
+    const code =
+      err?.code === 'capture-already-active'
+        ? 'capture-busy'
+        : (err?.code ?? 'profile-capture-unavailable');
+    throw new EngineWorkspaceError(
+      code,
+      err?.expected ?? 'The profiler capture to start',
+      err?.hint ?? 'Wait for the active capture to complete and retry.',
+      err?.detail ?? {},
+    );
+  }
+  const session = started.value;
+  await waitForProfileCaptureComplete(profiler, session.captureId, session, canvas, input.signal);
+  const capture = profiler.latestCapture();
+  if (capture === null || capture === undefined || typeof capture !== 'object') {
+    throw new EngineWorkspaceError(
+      'profile-capture-unavailable',
+      'A completed ProfileCapture artifact',
+      'The live profiler finished without returning a capture payload.',
+      { captureId: session.captureId },
+    );
+  }
+  return { captureId: session.captureId, capture };
+}
+
+async function captureWorkspaceRhi(
+  app: App,
+  input: ExecuteInput,
+  canvas: HTMLCanvasElement,
+  fallbackFrameId: number,
+): Promise<{
+  readonly path: string;
+  readonly digest: string;
+  readonly bytes: number;
+  readonly runId: string;
+  readonly frameId: number;
+}> {
+  const rhiCapture = app.rhiCapture;
+  if (rhiCapture === undefined) {
+    throw new EngineWorkspaceError(
+      'capture-unavailable',
+      'An RHI-capture-armed View Play session',
+      'Restart Play with RHI Capture enabled to capture a live GPU frame.',
+    );
+  }
+  const captured = await rhiCapture.captureFrame({
+    snapshotTimeoutMs: RHI_SNAPSHOT_TIMEOUT_MS,
+    signal: input.signal,
+  });
+  if (!captured.ok) throw workspaceCommandFailure(captured.error);
+  const runId =
+    typeof input.runId === 'string' && /^[A-Za-z0-9_-]+$/.test(input.runId)
+      ? input.runId
+      : createDiagnosticsRunId();
+  const endpoint = resolveRhiTapeEndpoint(canvas);
+  const uploaded = await rhiCapture.upload(captured.value, {
+    runId,
+    endpoint,
+    signal: input.signal,
+  });
+  if (!uploaded.ok) throw workspaceCommandFailure(uploaded.error);
+  const ref = uploaded.value;
+  if (typeof ref.path !== 'string' || typeof ref.digest !== 'string') {
+    throw new EngineWorkspaceError(
+      'capture-artifact-invalid',
+      'A persisted .rhitape artifact reference from the upload endpoint',
+      'The tape upload endpoint did not return a local path and digest.',
+      { endpoint, runId },
+    );
+  }
+  const submitted = captured.value.submittedFrame;
+  const frameId =
+    submitted.status === 'complete' || submitted.status === 'remote-complete'
+      ? submitted.receipt.frameId
+      : fallbackFrameId;
+  return {
+    path: ref.path,
+    digest: ref.digest,
+    bytes: typeof ref.bytes === 'number' ? ref.bytes : captured.value.byteLength,
+    runId,
+    frameId,
+  };
+}
 
 function copyErrorCauseFields(
   value: object,
@@ -982,7 +1217,103 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       );
     }
 
+    function matchesCustomShaderToken(
+      candidate: string,
+      failingToken: string,
+      failingHash: string | undefined,
+    ): boolean {
+      const lower = candidate.toLowerCase();
+      const token = lower.replace(/[^a-z0-9]/g, '');
+      if (failingHash !== undefined && lower.includes(failingHash)) return true;
+      return token.includes(failingToken) || (token.length >= 6 && failingToken.includes(token));
+    }
+
+    function materialHasCustomToken(
+      assets: NonNullable<App['assets']>,
+      startHandle: number,
+      failingToken: string,
+      failingHash: string | undefined,
+    ): boolean {
+      let current: number | string | undefined = startHandle;
+      for (let depth = 0; depth < 16 && typeof current === 'number'; depth++) {
+        const read = assets.read(current as AssetHandle<'material'>);
+        if (!read.ok || read.value.kind !== 'material') return false;
+        const payload = read.value as {
+          readonly passes?: readonly { readonly program?: { readonly module?: string } }[];
+          readonly surface?: { readonly module?: string; readonly model?: string };
+          readonly name?: string;
+          readonly parent?: number | string;
+        };
+        const candidates = [
+          payload.name,
+          payload.surface?.module,
+          payload.surface?.model,
+          ...(payload.passes?.map((p) => p.program?.module) ?? []),
+        ].filter((v): v is string => typeof v === 'string');
+        if (candidates.some((text) => matchesCustomShaderToken(text, failingToken, failingHash)))
+          return true;
+        current = payload.parent;
+      }
+      return false;
+    }
+
+    function worldHasCustomShaderToken(
+      assets: NonNullable<App['assets']>,
+      failingToken: string,
+      failingHash: string | undefined,
+    ): boolean {
+      const query = app.world.query({ with: [MeshRenderer] });
+      const spans = query.ok ? query.value.spans() : undefined;
+      if (!spans?.ok) return false;
+      for (const span of spans.value) {
+        for (let i = 0; i < span.length; i++) {
+          const entity = span.entities[i];
+          if (entity === undefined) continue;
+          const renderer = app.world.get(entity as EntityHandle, MeshRenderer);
+          if (!renderer.ok) continue;
+          for (const matHandle of renderer.value.materials) {
+            if (matHandle && materialHasCustomToken(assets, matHandle, failingToken, failingHash))
+              return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function isForeignShaderDeviceError(error: {
+      readonly code: string;
+      readonly hint: string;
+    }): boolean {
+      const isShaderValidation =
+        error.code === 'shader-compile-failed' ||
+        (error.code === 'queue-submit-failed' &&
+          /CreateShaderModule|Invalid ShaderModule|CreateRenderPipeline/i.test(error.hint));
+      if (!isShaderValidation) return false;
+      const customMatch = /standard\.custom\.([a-zA-Z0-9_.:-]+)/.exec(error.hint);
+      if (!customMatch?.[1]) return false;
+      const failingToken = customMatch[1].toLowerCase().replace(/[^a-z0-9]/g, '');
+      const failingHash = /\|h:([0-9a-f]{6,})/i.exec(error.hint)?.[1]?.toLowerCase();
+      const assetKind = options.initialAsset?.kind;
+      if (
+        assetKind === 'texture' ||
+        assetKind === 'equirect' ||
+        assetKind === 'gpu-texture' ||
+        assetKind === 'texture-generator'
+      )
+        return true;
+      const assets = app.assets;
+      if (!assets || worldHasCustomShaderToken(assets, failingToken, failingHash)) return false;
+      const sourceKey = options.initialAsset?.guid
+        ? assets.catalogEntry?.(options.initialAsset.guid)?.sourceKey
+        : undefined;
+      return !(
+        typeof sourceKey === 'string' &&
+        matchesCustomShaderToken(sourceKey, failingToken, failingHash)
+      );
+    }
+
     const removeErrors = app.onError((error) => {
+      if (isForeignShaderDeviceError(error)) return;
       if (errors.length === 32) errors.shift();
       errors.push({
         code: error.code,
@@ -1185,6 +1516,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       childCanvas.width = childTarget.width;
       childCanvas.height = childTarget.height;
       surface.append(childCanvas);
+
       let opened: unknown;
       let childApp: App | undefined;
       let childBrowser: Fiber | undefined;
@@ -1218,6 +1550,9 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
                 ? {}
                 : { initialRuntimeSnapshot: input.runtimeSnapshot }),
               ...(openResourcePreview ? { openResourcePreview } : {}),
+              ...(options.subscribeAssetReload
+                ? { subscribeAssetReload: options.subscribeAssetReload }
+                : {}),
               transport: {
                 async request(_service: string, payload: unknown) {
                   const value = payload as Record<string, unknown>;
@@ -1442,6 +1777,14 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           input.preparation,
           input.fields as WorkspaceAssetFieldWrite[],
         );
+        if (owner.assetBinding !== undefined) {
+          void send({
+            kind: 'preview-updated',
+            sessionId: target.sessionId,
+            targetId: owner.target.targetId,
+            assetBinding: owner.assetBinding,
+          });
+        }
         return null;
       },
       'target.control': (input) => {
@@ -1538,12 +1881,29 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         afterPresentationChange(requireDisplay(input).set(input.display ?? {})),
       'preview.material.get': (input) => requireMaterial(input).get(),
       'preview.material.set': (input) =>
-        afterPresentationChange(requireMaterial(input).set(input.mesh as MaterialPreviewMesh)),
+        afterPresentationChange(
+          requireMaterial(input).set(
+            input.backdrop === undefined && input.mesh !== undefined
+              ? input.mesh
+              : {
+                  ...(input.mesh === undefined ? {} : { mesh: input.mesh }),
+                  ...(input.backdrop === undefined ? {} : { backdrop: input.backdrop }),
+                },
+          ),
+        ),
       'preview.material.rotate': (input) =>
         afterPresentationChange(
           requireMaterial(input).rotate({ yaw: input.yaw as number, pitch: input.pitch as number }),
         ),
       'preview.material.reset': (input) => afterPresentationChange(requireMaterial(input).reset()),
+      'diagnostics.status': () => ({
+        profilerAvailable: resolveWorkspaceProfiler(ctx, app) !== undefined,
+        rhiCaptureAvailable: app.rhiCapture !== undefined,
+        frameId: submittedFrame,
+      }),
+      'diagnostics.profile.capture': (input) =>
+        captureWorkspaceProfile(resolveWorkspaceProfiler(ctx, app), input, canvas),
+      'diagnostics.rhi.capture': (input) => captureWorkspaceRhi(app, input, canvas, submittedFrame),
     };
 
     const execute = async (
@@ -1652,6 +2012,22 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       pending.set(command.id, { controller, completion });
       if (!readOnly) queue = completion;
     });
+
+    if (options.subscribeAssetReload) {
+      const offReload = options.subscribeAssetReload(app, (reloadedGuid) => {
+        if (disposed || workspaceClosed || !preview) return;
+        const previewGuid = preview.asset?.guid?.toLowerCase();
+        if (previewGuid && reloadedGuid.toLowerCase() !== previewGuid) return;
+        preview.refreshContent?.();
+        void send({
+          kind: 'preview-updated',
+          sessionId: target.sessionId,
+          targetId: target.targetId,
+          assetBinding: preview.assetBinding,
+        });
+      });
+      ctx.effect(() => offReload);
+    }
 
     let opened: unknown;
     if (options.initialAsset)

@@ -1,4 +1,4 @@
-// feat-20260612-hdrp-deferred-shading-learn-render-5-8 M3 / w14
+// Deferred shading material routing unit tests
 // Materials.standard multi-pass literal grep — TDD red-phase.
 //
 // Tests that Materials.standard() produces a MaterialAsset whose passes[]
@@ -40,7 +40,7 @@ describe('Materials.standard multi-pass (w14)', () => {
       expect(deferredPass?.program.fragmentEntry).toBe('fs_gbuffer');
     });
 
-    it('routes only through the HDRP deferred selector', () => {
+    it('routes only through the deferred selector', () => {
       const mat = Materials.standard({ baseColor: [0.5, 0.5, 0.5, 1] });
       const deferredPass = mat.passes?.find((p) => p.name === ('deferred' as PassKind));
       expect(deferredPass?.renderState?.tags).toEqual({ LightMode: 'Deferred' });

@@ -35,7 +35,7 @@ import {
   readCommittedCameraFacts,
   resolveCameraAntialiasLabel,
   resolveCompatForwardPassState,
-  resolveCompatRasterTsr,
+  resolveCompatRasterTemporalUpscaler,
   resolveWorldShadowClippingSignature,
 } from '../kernel-compat-inspection';
 import { createKernelFrameRetentionTracker } from '../kernel-compat-surface-helpers';
@@ -390,7 +390,7 @@ describe('compat host allocation reduction invariants', () => {
     registry.dispose();
   });
 
-  it('keeps resolveCompatRasterTsr identical to buildCompatCapabilities', () => {
+  it('keeps resolveCompatRasterTemporalUpscaler identical to buildCompatCapabilities', () => {
     const cases: readonly [
       Parameters<typeof buildCompatCapabilities>[0],
       Parameters<typeof buildCompatCapabilities>[1],
@@ -430,7 +430,9 @@ describe('compat host allocation reduction invariants', () => {
     ];
     for (const [caps, backend] of cases) {
       const built = buildCompatCapabilities(caps, backend).capabilities;
-      expect(resolveCompatRasterTsr(caps, backend)).toBe(!built.compute || !built.storageTexture);
+      expect(resolveCompatRasterTemporalUpscaler(caps, backend)).toBe(
+        !built.compute || !built.storageTexture,
+      );
     }
   });
 

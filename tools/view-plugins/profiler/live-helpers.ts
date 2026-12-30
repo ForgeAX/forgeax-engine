@@ -6,11 +6,51 @@ export const BUDGET_60FPS_MICROS = 16_667;
 export const CHART_WIDTH = 1000;
 export const CHART_HEIGHT = 224;
 export const PAD_LEFT = 68;
-export const PAD_RIGHT = 18;
+export const PAD_RIGHT = 112;
 export const PAD_TOP = 18;
 export const PAD_BOTTOM = 30;
 export const PLOT_WIDTH = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
 export const PLOT_HEIGHT = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
+
+/**
+ * Compute non-overlapping Y coordinates for right-gutter reference labels
+ * (`16.6ms (60fps)` and `P95`) outside the bar plot area.
+ */
+export function computeRightGutterLabelY(
+  budgetY: number,
+  p95Y: number | null,
+  minGap = 14,
+): { readonly budgetLabelY: number; readonly p95LabelY: number | null } {
+  const minY = PAD_TOP + 10;
+  const maxY = PAD_TOP + PLOT_HEIGHT - 2;
+  const clampedBudget = Math.max(minY, Math.min(maxY, budgetY + 3));
+  if (p95Y === null) return { budgetLabelY: clampedBudget, p95LabelY: null };
+  let clampedP95 = Math.max(minY, Math.min(maxY, p95Y + 3));
+  if (Math.abs(clampedP95 - clampedBudget) < minGap) {
+    if (clampedP95 <= clampedBudget) {
+      clampedP95 = Math.max(minY, clampedBudget - minGap);
+    } else {
+      clampedP95 = Math.min(maxY, clampedBudget + minGap);
+    }
+    if (Math.abs(clampedP95 - clampedBudget) < minGap) {
+      const shiftedBudget = Math.min(maxY, clampedP95 + minGap);
+      return { budgetLabelY: shiftedBudget, p95LabelY: clampedP95 };
+    }
+  }
+  return { budgetLabelY: clampedBudget, p95LabelY: clampedP95 };
+}
+
+/** True only when a frame contains phase records from multiple sources (e.g. App + Render). */
+export function hasMultipleProfileSources(
+  invocations: readonly { readonly source: string }[],
+): boolean {
+  let first: string | undefined;
+  for (const inv of invocations) {
+    if (first === undefined) first = inv.source;
+    else if (inv.source !== first) return true;
+  }
+  return false;
+}
 
 const BUSY_LIVE_ERROR_CODES = new Set([
   'live-eval-running',
@@ -22,6 +62,7 @@ export interface NormalizedLiveProfileError {
   readonly code: string;
   readonly hint: string;
   readonly busy: boolean;
+  readonly canStartPlay?: boolean;
   readonly startCommand?: string;
 }
 
@@ -176,7 +217,16 @@ export function normalizeLiveProfileError(error: unknown): NormalizedLiveProfile
     detail?.startCommand,
   ]);
   const startCommand = rawStartCommand ? ensurePnpmExecPrefix(rawStartCommand) : undefined;
-  return startCommand === undefined
-    ? { code, hint: rawHint, busy: false }
-    : { code, hint: rawHint, busy: false, startCommand };
+  const canStartPlay =
+    rec.canStartPlay === true ||
+    detail?.canStartPlay === true ||
+    failureDetail?.canStartPlay === true ||
+    failurePayload?.canStartPlay === true;
+  return {
+    code,
+    hint: rawHint,
+    busy: false,
+    ...(canStartPlay ? { canStartPlay: true } : {}),
+    ...(startCommand === undefined ? {} : { startCommand }),
+  };
 }

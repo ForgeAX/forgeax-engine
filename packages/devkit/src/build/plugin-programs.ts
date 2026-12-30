@@ -33,6 +33,7 @@ import {
   type ExecutionWorkerEntriesApi,
   engineCapabilityMeta,
   executionWorkerEntriesName,
+  inputCaptureResolveFlag,
 } from './execution-workers.js';
 import { literalMarkerSpans } from './module-specifiers.js';
 import { runtimeProgramIdentity } from './pack-program-imports.js';
@@ -57,6 +58,10 @@ import {
   normalizeDevProgramUrl,
   withDevProgramSession,
 } from './plugin-programs-dev.js';
+import {
+  computePackRuntimeProjectionPrune,
+  findDefaultDefinePackStatement,
+} from './plugin-runtime-prune.js';
 
 export const pluginRuntimeQuery = '?forgeax-plugin-runtime';
 const prefix = 'virtual:forgeax/plugin-programs/';
@@ -139,9 +144,11 @@ function pluginSourceFile(source: string, filename: string) {
   return ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 }
 
-function assertLiteralImports(file: ts.SourceFile, removed?: ts.Node): void {
+function assertLiteralImports(
+  file: ts.SourceFile,
+  keptStatements?: ReadonlySet<ts.Statement>,
+): void {
   function visit(node: ts.Node): void {
-    if (node === removed) return;
     if (
       ts.isCallExpression(node) &&
       node.expression.kind === ts.SyntaxKind.ImportKeyword &&
@@ -152,79 +159,25 @@ function assertLiteralImports(file: ts.SourceFile, removed?: ts.Node): void {
       throw new TypeError(`${file.fileName}: plugin runtime imports must have literal specifiers`);
     ts.forEachChild(node, visit);
   }
-  visit(file);
+  if (keptStatements === undefined) {
+    visit(file);
+    return;
+  }
+  for (const stmt of keptStatements) visit(stmt);
 }
 
 export function assertStaticPluginImports(source: string, filename: string): void {
   assertLiteralImports(pluginSourceFile(source, filename));
 }
 
-/** Remove the authoring expression. Remaining exports use standard bundler semantics. */
+/** Remove the authoring expression and dead build-only declarations/imports. */
 export function projectPluginRuntimeSource(source: string, filename: string) {
   const file = pluginSourceFile(source, filename);
-  const defineNames = new Set<string>();
-  for (const node of file.statements) {
-    if (
-      !ts.isImportDeclaration(node) ||
-      !ts.isStringLiteral(node.moduleSpecifier) ||
-      !['@forgeax/engine/pack/source', '@forgeax/engine-pack/source'].includes(
-        node.moduleSpecifier.text,
-      )
-    )
-      continue;
-    const bindings = node.importClause?.namedBindings;
-    if (bindings && ts.isNamedImports(bindings))
-      for (const binding of bindings.elements) {
-        if ((binding.propertyName ?? binding.name).text === 'definePack')
-          defineNames.add(binding.name.text);
-      }
-  }
-  const declaration = file.statements.find(
-    (node) =>
-      ts.isExportAssignment(node) &&
-      !node.isExportEquals &&
-      ts.isCallExpression(node.expression) &&
-      ts.isIdentifier(node.expression.expression) &&
-      defineNames.has(node.expression.expression.text),
-  );
+  const declaration = findDefaultDefinePackStatement(file);
   if (!declaration)
     throw new TypeError(`${filename}: expected default definePack(...) for the runtime projection`);
-  assertLiteralImports(file, declaration);
-  const edits = [{ start: declaration.getStart(file), end: declaration.end, text: '' }];
-  for (const node of file.statements) {
-    if (
-      !ts.isImportDeclaration(node) ||
-      !node.importClause?.namedBindings ||
-      !ts.isNamedImports(node.importClause.namedBindings)
-    )
-      continue;
-    const bindings = node.importClause.namedBindings;
-    const remaining = bindings.elements.filter((binding) => !defineNames.has(binding.name.text));
-    if (remaining.length === bindings.elements.length) continue;
-    const clause = ts.factory.updateImportClause(
-      node.importClause,
-      node.importClause.isTypeOnly,
-      node.importClause.name,
-      remaining.length ? ts.factory.updateNamedImports(bindings, remaining) : undefined,
-    );
-    const replacement =
-      remaining.length || clause.name
-        ? ts
-            .createPrinter()
-            .printNode(
-              ts.EmitHint.Unspecified,
-              ts.factory.updateImportDeclaration(
-                node,
-                node.modifiers,
-                clause,
-                node.moduleSpecifier,
-                node.attributes,
-              ),
-              file,
-            )
-        : '';
-    edits.push({ start: node.getStart(file), end: node.end, text: replacement });
-  }
+  const { keptStatements, edits } = computePackRuntimeProjectionPrune(file, declaration);
+  assertLiteralImports(file, keptStatements);
   const output = new MagicString(source);
   for (const edit of edits) output.overwrite(edit.start, edit.end, edit.text);
   return {
@@ -847,9 +800,14 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
       async handler() {
         if (command !== 'build' || !hasRoots) return;
         const inventory = await options.inventory();
-        await captureSelectionInputs(
-          inventory,
-          async (specifier, importer) => (await this.resolve(specifier, importer))?.id,
+        await captureSelectionInputs(inventory, async (specifier, importer) =>
+          /^@forgeax\/engine(?:$|[/-])/.test(specifier)
+            ? undefined
+            : (
+                await this.resolve(specifier, importer, {
+                  custom: { [inputCaptureResolveFlag]: true },
+                })
+              )?.id,
         );
       },
     },
@@ -977,7 +935,13 @@ export function pluginProgramsBuild(options: PluginProgramBuildOptions): Plugin 
           await captureSelectionInputs(
             inventory,
             async (specifier, importer) =>
-              (await environment.pluginContainer.resolveId(specifier, importer))?.id,
+              /^@forgeax\/engine(?:$|[/-])/.test(specifier)
+                ? undefined
+                : (
+                    await environment.pluginContainer.resolveId(specifier, importer, {
+                      custom: { [inputCaptureResolveFlag]: true },
+                    })
+                  )?.id,
             (key, location) =>
               selections.set(key, `/@id/__x00__${exportModule(location.module, location.export)}`),
           );

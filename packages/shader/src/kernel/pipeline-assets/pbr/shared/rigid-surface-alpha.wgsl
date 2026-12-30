@@ -18,8 +18,8 @@
   _fx_in.uvFootprint0 = vec4<f32>(dpdx(mat_uv), dpdy(mat_uv));
   _fx_in.uvFootprint1 = _fx_in.uvFootprint0;
   _fx_in.objectToWorld = mat3x3<f32>(_fx_obj.world[0].xyz, _fx_obj.world[1].xyz, _fx_obj.world[2].xyz);
-  _fx_in.frameTime = __FX_FRAME_TIME__;
-  _fx_in.materialTextureMipBias = __FX_MIP_BIAS__;
+  _fx_in.frameTime = KERNEL_DEPTH_FRAME_TIME;
+  _fx_in.materialTextureMipBias = KERNEL_DEPTH_MIP_BIAS;
   _fx_in.instanceRandom = bitcast<f32>(_fx_meta.x);
   _fx_in.instanceColor = select(vec3<f32>(1.0), _fx_obj.params0.rgb, _fx_obj.params0.w > 0.0);
   _fx_in.instanceCustomDataOffset = _fx_meta.y;

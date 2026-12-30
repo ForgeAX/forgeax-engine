@@ -27,8 +27,6 @@ const shadowFrustumTriangles = array<u32, 36>(
   return PunctualProjectionVertex(clip, slot);
 }
 
-__FX_TPL_0__
-
 @vertex fn vs_point_volume(@builtin(vertex_index) index : u32,
     @builtin(instance_index) slot : u32) -> PunctualProjectionVertex {
   let light = lights[slot];

@@ -16,26 +16,20 @@
 // (D-04 moduleId convention). Pure helpers, no bindings or host state -
 // safe to reuse from any material shader that needs microfacet specular.
 
-// N.H and V.H from dot products, the way Unreal builds its BxDF context:
-// UE 5.8.1 BRDF.ush:24-31 (Init). With |V+L|^2 = 2 + 2 V.L the half vector never
-// needs to be materialised: InvLenH = rsqrt(2 + 2 V.L), N.H = (N.L + N.V) *
-// InvLenH and V.H = InvLenH + InvLenH * V.L. Inputs are the signed cosines (N.L
-// and N.V unclamped). The 1e-8 floor keeps V = -L finite where Unreal divides by
-// zero; it equals the old `max(dot(h, h), 1e-8)` bound on the unnormalised half
-// vector. Returns (N.H, V.H), both saturated as in Unreal.
+// Half-vector dot products (N.H and V.H) derived directly from signed cosines without
+// materialising H = normalize(V + L): since |V + L|^2 = 2 + 2 (V.L), invLenH = rsqrt(2 + 2 V.L),
+// N.H = (N.L + N.V) * invLenH, and V.H = invLenH * (1 + V.L). The 1e-8 floor keeps V = -L finite.
+// Returns saturated (N.H, V.H).
 fn halfVectorTerms(nDotL : f32, nDotV : f32, vDotL : f32) -> vec2<f32> {
   let invLenH = inverseSqrt(max(2.0 + 2.0 * vDotL, 1e-8));
   return vec2<f32>(saturate((nDotL + nDotV) * invLenH), saturate(invLenH + invLenH * vDotL));
 }
 
-// Direct-lighting roughness floor. Unreal sets View.MinRoughness =
-// clamp(r.MinRoughnessOverride, 0.02, 1) (SceneView.cpp:2921) and applies it to
-// the roughness of every direct light before the BRDF is evaluated
-// (CapsuleLightIntegrate.ush:110, MegaLightsMaterial.ush:140, Substrate.ush:3418),
-// never to the environment lobe. The engine has no per-view override, so the
-// default 0.02 is a constant. Callers hold alpha = roughness^2, hence the
-// squared bound. Without it a roughness-0 receiver puts D(N.H = 1) = 1 / (pi *
-// alpha^2) on a single texel, which a sub-pixel normal ripple turns into a glint.
+// Direct-lighting perceptual roughness floor (0.02 -> alpha_min = 0.0004). Applied to
+// direct analytical lights before evaluating GGX (Walter et al. 2007), never to the
+// environment lobe. Without a floor, a zero-roughness receiver concentrates
+// D(N.H = 1) = 1 / (pi * alpha^2) onto a single texel and turns sub-pixel normal ripples
+// into severe specular aliasing glints.
 const DIRECT_MIN_ROUGHNESS : f32 = 0.02;
 fn directLightingAlpha(alpha : f32) -> f32 {
   return max(alpha, DIRECT_MIN_ROUGHNESS * DIRECT_MIN_ROUGHNESS);
@@ -47,7 +41,7 @@ fn d_ggx(nDotH : f32, a : f32) -> f32 {
   return min(a2 / max(3.14159265 * f * f, 1e-12), 65000.0);
 }
 
-// Unreal TwoSidedBxDF uses signed incidence for wrap and V.L for its backscatter peak.
+// Wrapped diffuse transmission with GGX forward-scattering lobe along -V.L for thin foliage.
 fn thinSurfaceTransmission(signedNDotL : f32, viewDotLight : f32) -> f32 {
 #ifdef TWO_SIDED_FOLIAGE
   let wrap = saturate((0.5 - signedNDotL) / 2.25);
@@ -64,11 +58,10 @@ fn v_smith(nDotV : f32, nDotL : f32, a : f32) -> f32 {
   return 0.5 / max(gv + gl, 1e-5);
 }
 
-// Grazing reflectance derived from F0 (Unreal's specular occlusion). No real
-// material has F0 below 2%, so a smaller value means authored "no specular":
-// the grazing lobe fades with it and `specular: 0` becomes pure Lambert.
-// F0 >= 0.02 keeps F90 = 1, so physically based inputs are unchanged, and
-// deferred lighting derives it from the stored F0 without a new channel.
+// Grazing reflectance F90 derived from F0 (Schlick 1994 micro-occlusion convention).
+// No real dielectric has F0 below 2%, so smaller values indicate authored specular
+// suppression: F90 fades linearly to 0 for F0 in [0, 0.02], keeping F90 = 1 for
+// physically based dielectrics and conductors without an extra G-Buffer channel.
 fn specularF90(f0 : vec3<f32>) -> f32 {
   return saturate(50.0 * max(f0.r, max(f0.g, f0.b)));
 }
@@ -166,7 +159,8 @@ fn sampleDirectDfg(roughness: f32, nDotV: f32, useLut: bool,
   return approximateDirectDfg(roughness, nDotV);
 }
 
-// UE 5.8.1 / Turquin 2019 O(1) direct-light GGX multiple-scattering excess:
+// Turquin 2019 ("Practical multiple scattering compensation for microfacet models")
+// O(1) direct-light GGX multiple-scattering excess:
 // ms_comp = 1 + F0 * (1 / Ess(roughness, nDotV) - 1), returning the excess
 // term F0 * max(1 / max(dfg.x + dfg.y, 1e-4) - 1, 0).
 fn directMultiScatter(
@@ -190,7 +184,7 @@ fn directMultiScatter(
 }
 
 // Per-pixel view-side direct specular cache hoisted outside punctual light loops.
-// Stores the UE 5.8.1 / Turquin O(1) multi-scatter excess so per-light shading
+// Stores the Turquin 2019 O(1) multi-scatter excess so per-light shading
 // requires zero additional DFG evaluations.
 struct DirectSpecularView {
   msExcess : vec3<f32>,
@@ -361,9 +355,9 @@ fn standardOpaqueSpecularFromView(alpha: f32, f0: vec3<f32>,
 
 // One evaluation for raster direct lighting and the opaque reference integrator.
 // Preserves Standard's existing additive Lambert + GGX/multiple-scatter convention.
-// Specular lobe of the standard opaque BRDF with an explicit D scale. `dEnergy`
-// multiplies the GGX distribution only (Unreal: `D_GGX(a2, NoH) * Energy`,
-// ShadingModels.ush:187-190); 1.0 is the point-light lobe.
+// Specular lobe of the standard opaque BRDF (Walter et al. 2007 GGX + Heitz 2014 Smith
+// height-correlated visibility + Schlick 1994 Fresnel) with an explicit NDF energy scale
+// `dEnergy` (1.0 for punctual point/directional lights; Karis 2013 normalization for discs).
 fn standardOpaqueSpecularEnergy(alpha: f32, f0: vec3<f32>,
   nDotV: f32, nDotL: f32, nDotH: f32, vDotH: f32, dEnergy: f32, useLut: bool,
 #ifdef DIRECT_DFG_LUT_AVAILABLE
@@ -419,12 +413,11 @@ fn standardOpaqueBrdf(baseColor: vec3<f32>, metallic: f32, alpha: f32, f0: vec3<
   );
 }
 
-// Unreal SphereMaxNoH, UE 5.8.1 BRDF.ush:63-137 (de Carpentier 2017, "Decima
-// Engine: Advances in Lighting and AA"), with the bNewtonIteration = true branch
-// (BRDF.ush:96-118). Moves L to the point of the light disc (angular radius
-// asin(sinAlpha)) that maximises N.H. Inputs are the signed N.L, N.V and V.L;
-// returns (N.H, V.H). The anisotropic X/Y terms are `#if 0` in Unreal and are
-// not ported. sinAlpha <= 0 returns the point-light terms from halfVectorTerms.
+// Representative-point disc specular maximizer (de Carpentier 2017, "Decima Engine:
+// Advances in Lighting and AA", SIGGRAPH 2017) with one Newton refinement step.
+// Shifts L toward the point on the light disc (angular radius asin(sinAlpha)) that
+// maximizes N.H. Inputs are signed N.L, N.V, and V.L; returns saturated (N.H, V.H).
+// When sinAlpha <= 0, reduces to the point-light halfVectorTerms.
 fn sphereMaxNoH(nDotL : f32, nDotV : f32, vDotL : f32, sinAlpha : f32) -> vec2<f32> {
   if (!(sinAlpha > 0.0)) {
     return halfVectorTerms(nDotL, nDotV, vDotL);
@@ -432,13 +425,13 @@ fn sphereMaxNoH(nDotL : f32, nDotV : f32, vDotL : f32, sinAlpha : f32) -> vec2<f
   let cosAlpha = sqrt(max(1.0 - sinAlpha * sinAlpha, 0.0));
   let roL = 2.0 * nDotL * nDotV - vDotL;
   if (roL >= cosAlpha) {
-    // BRDF.ush:72-78: the reflection vector lies inside the disc.
+    // Reflection vector lies inside the light disc cone: N.H = 1, V.H = |N.V|.
     return vec2<f32>(1.0, abs(nDotV));
   }
   let rInvLengthT = sinAlpha * inverseSqrt(max(1.0 - roL * roL, 1e-8));
   var noTr = rInvLengthT * (nDotV - roL * nDotL);
   var voTr = rInvLengthT * (2.0 * nDotV * nDotV - 1.0 - roL * vDotL);
-  // BRDF.ush:96-118: one Newton step. NxLoV = |dot(cross(N, L), V)|.
+  // Single Newton-Raphson refinement step along the disc rim; NxLoV = |dot(cross(N, L), V)|.
   let nxLoV = sqrt(saturate(1.0 - nDotL * nDotL - nDotV * nDotV - vDotL * vDotL + 2.0 * nDotL * nDotV * vDotL));
   let noBr = rInvLengthT * nxLoV;
   let voBr = rInvLengthT * nxLoV * 2.0 * nDotV;
@@ -455,30 +448,28 @@ fn sphereMaxNoH(nDotL : f32, nDotV : f32, vDotL : f32, sinAlpha : f32) -> vec2<f
   let cosTheta = 1.0 - twoX1 * xNum;
   noTr = cosTheta * noTr + sinTheta * noBr;
   voTr = cosTheta * voTr + sinTheta * voBr;
-  // BRDF.ush:120-134: the shifted L feeds the usual N.H / V.H build.
+  // Evaluate (N.H, V.H) from the shifted disc-rim light direction.
   let shiftedNoL = nDotL * cosAlpha + noTr;
   let shiftedVoL = vDotL * cosAlpha + voTr;
   return halfVectorTerms(shiftedNoL, nDotV, shiftedVoL);
 }
 
-// Unreal New_a2, UE 5.8.1 ShadingModels.ush:122-126 (the 3 * sqrt(a2) variant).
-// `alpha` is the engine's roughness^2, so Unreal's a2 = Pow4(Roughness) is
-// alpha * alpha and sqrtFast(a2) is alpha.
+// Effective squared GGX roughness broadened by a spherical/disc light of angular sine
+// `sinAlpha` (Karis 2013 spherical area-light energy conservation, refined with the
+// V.H foreshortening denominator for half-angle broadening). Here `alpha = roughness^2`.
 fn sphereNewA2(alpha : f32, sinAlpha : f32, vDotH : f32) -> f32 {
   return alpha * alpha + 0.25 * sinAlpha * (3.0 * alpha + sinAlpha) / (vDotH + 0.001);
 }
 
-// Unreal EnergyNormalization sphere branch, ShadingModels.ush:142-147:
-// Energy = a2 / New_a2(a2, SphereSinAlpha, VoH). The soft-radius branch
-// (ShadingModels.ush:134-137) is not ported; the engine light has no soft source.
+// Area-light GGX NDF energy normalization factor `alpha^2 / sphereNewA2(...)` (Karis 2013).
 fn sphereEnergy(alpha : f32, sinAlpha : f32, vDotH : f32) -> f32 {
   if (!(sinAlpha > 0.0)) { return 1.0; }
   return alpha * alpha / sphereNewA2(alpha, sinAlpha, vDotH);
 }
 
-// Directional sun disc: UE CapsuleLightIntegrate.ush:98 shrinks the disc with
-// roughness, SphereSinAlpha = saturate(R * (1 - a)) where a = Roughness^2 (the
-// engine's alpha). Returns (N.H, V.H, Energy); sunSinAlpha = sin(half angle).
+// Directional sun disc representative-point terms: effective angular radius attenuates
+// with roughness via `sinAlpha = saturate(sunSinAlpha * (1 - alpha))` where `alpha = roughness^2`.
+// Returns (N.H, V.H, Energy); `sunSinAlpha = sin(half angle)`.
 fn sunDiscSpecularTerms(nDotL : f32, nDotV : f32, vDotL : f32, sunSinAlpha : f32, alpha : f32) -> vec3<f32> {
   let sinAlpha = saturate(sunSinAlpha * (1.0 - alpha));
   let terms = sphereMaxNoH(nDotL, nDotV, vDotL, sinAlpha);
@@ -523,8 +514,8 @@ fn eyeDirectLobes(l: vec3f, corneaNoL: f32, diffuse: vec3f, specular: vec3f, flu
 #endif
 
 #ifdef HAIR_SHADING_MODEL
-// UE conventional hair-card lobes: separable R, legacy pigment absorption,
-// and material-controlled backlighting. The strand axis runs from tip to root.
+// Separable Marschner-style hair fiber lobes (R, TT, TRT; Marschner et al. 2003 /
+// d'Eon et al. 2011) with pigment absorption and backlighting. Strand axis runs tip to root.
 struct HairFiber {
   axis: vec3f,
   pigment: vec3f,

@@ -43,6 +43,7 @@ import type {
   KernelGraphDepthAttachmentInfo,
   KernelGraphImportedTextureDesc,
   KernelGraphLoadOp,
+  KernelGraphMipGenFilter,
   KernelGraphNativeUiPassDesc,
   KernelGraphPassInfo,
   KernelGraphPassKind,
@@ -268,6 +269,10 @@ type DeclaredPass<Frame> =
       readonly name: string;
       readonly target: KernelGraphTextureHandle;
       readonly when?: (frame: Frame) => boolean;
+      readonly filter?: (
+        frame: Frame,
+        format: GPUTextureFormat,
+      ) => KernelGraphMipGenFilter | undefined;
     }
   | {
       readonly kind: 'readback';
@@ -760,10 +765,17 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     name: string,
     target: KernelGraphTextureHandle,
     when?: (frame: Frame) => boolean,
+    filter?: (frame: Frame, format: GPUTextureFormat) => KernelGraphMipGenFilter | undefined,
   ): Result<void, KernelError> {
     const check = this.registerPassName(name);
     if (!check.ok) return check;
-    this.passes.push({ kind: 'mipgen', name, target, ...(when === undefined ? {} : { when }) });
+    this.passes.push({
+      kind: 'mipgen',
+      name,
+      target,
+      ...(when === undefined ? {} : { when }),
+      ...(filter === undefined ? {} : { filter }),
+    });
     return ok(undefined);
   }
 
@@ -1529,8 +1541,10 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       return {
         kind: 'mipgen',
         name: p.name,
+        labelId: index + 1,
         target: p.target,
         ...(p.when === undefined ? {} : { when: p.when }),
+        ...(p.filter === undefined ? {} : { filter: p.filter }),
       };
     }
     return { kind: 'readback', name: p.name, desc: p.desc };

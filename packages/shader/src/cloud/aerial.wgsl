@@ -1,5 +1,5 @@
 #ifdef CLOUD_AP_ONLY
-// SkyAtmosphere.usf: sample the cloud depth after its material integration.
+//sample the cloud depth after its material integration.
 // The atmosphere light maps are independent of cloud self-shadow settings.
 @group(0) @binding(4) var air_noise: texture_2d<f32>;
 @group(0) @binding(1) var air_cloud: texture_2d<f32>;
@@ -32,7 +32,7 @@ fn atmosphere_map_visibility(m: AtmosphereMedium, p: vec3f, tex: texture_2d<f32>
   return visibility;
 }
 
-// The primary and closest color lanes share one depth witness (SkyAtmosphere.usf:958).
+// The primary and closest color lanes share one depth witness.
 // Integrate the air once and apply the resulting transport to each lane separately.
 fn cloud_integrate_air(ray: CloudRay, depth: f32,pixel:vec2u) -> vec4f {
   var offset=0.3;
@@ -48,10 +48,9 @@ fn cloud_integrate_air(ray: CloudRay, depth: f32,pixel:vec2u) -> vec4f {
   let count = mix(params.x,params.y,saturate((interval.y-interval.x)/params.z));
   let sun = cloud_light.suns[0];
   let second = cloud_light.suns[1];
-  let factor = cloud_light.skyFactor.rgb;
   let air = atmosphere_integrate_lights(m,origin,ray.direction,depth,
-    AtmosphereIncident(sun.direction.xyz,sun.outer.rgb * factor),
-    AtmosphereIncident(second.direction.xyz,second.outer.rgb * factor),
+    AtmosphereIncident(sun.direction.xyz,sun.outer.rgb),
+    AtmosphereIncident(second.direction.xyz,second.outer.rgb),
     cloud_transmittance,cloud_multiple,cloud_linear,count,m.geometry.w,true,true,offset).combined;
   return vec4f(air.luminance,dot(air.transmittance,vec3f(1.0/3.0)));
 }
@@ -80,7 +79,7 @@ fn cloud_apply_air(value: vec4f, air: vec4f, relative: vec3f) -> vec4f {
 @group(0) @binding(22) var cloud_multiple: texture_2d<f32>;
 #endif
 
-// SkyAtmosphereCommon.ush, GetAerialPerspectiveLuminanceTransmittance.
+//GetAerialPerspectiveLuminanceTransmittance.
 fn cloud_ap_coord(uv: vec2f, depth: f32, start: f32, fade: f32, slices: f32) -> vec4f {
   let t = max(depth-start,0.0);
   let w = sqrt(t / 96.0);

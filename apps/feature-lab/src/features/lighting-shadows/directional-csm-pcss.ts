@@ -25,7 +25,7 @@ export default defineFeature({
       intensity: 3,
       cascadeCount: 4,
       shadowFilter: DirectionalShadowFilterValue.pcssHigh,
-      shadowAngularRadius: 0.02,
+      sourceAngle: (2 * 0.02 * 180) / Math.PI,
     } as never);
     world
       .spawn({ component: Skylight, data: { color: [0.5, 0.6, 0.8], intensity: 0.2 } as never })

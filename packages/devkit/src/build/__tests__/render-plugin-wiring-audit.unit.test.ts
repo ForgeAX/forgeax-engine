@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { resolveProjectBuildClosure } from '../closure.js';
+import { nativeGameSource } from '../native-game-source.js';
 import { selectDemandedRenderPlugins } from '../render-plugin-selection.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
@@ -117,6 +119,19 @@ describe('render plugin wiring audit (Step 1 repro & permanent static gate)', ()
     );
   });
 
+  it('selects both clusterLodPlugin and clusterLodStreamingPlugin for clusterLodStreaming', () => {
+    const root = makeTempProject({
+      'assets/lod.pack.ts': 'export const cfg = { clusterLodStreaming: true };\n',
+    });
+    const sel = selectDemandedRenderPlugins(root, { target: 'browser' });
+    expect(sel.plugins).toContain('cluster-lod');
+    expect(sel.plugins).toContain('cluster-lod-streaming');
+    expect(sel.importBlock).toContain(
+      "import { clusterLodStreamingPlugin } from '@forgeax/engine/render/cluster-lod';",
+    );
+    expect(sel.listExpr).toContain('clusterLodStreamingPlugin');
+  });
+
   it('selects waterSlwPlugin and hzbPlugin for Single-Layer Water authoring symbols and hasWater', () => {
     const root = makeTempProject({
       'assets/ocean.pack.ts':
@@ -179,7 +194,10 @@ describe('render plugin wiring audit (Step 1 repro & permanent static gate)', ()
       ['export const c = { v: cloudAmbientOcclusion };\n', ['clouds', 'cloud-sync']],
       ['export const c = { v: lensEffects };\n', ['bloom']],
       ['export const c = { v: bloomGaussianTier };\n', ['bloom']],
-      ['export const c = { v: tsrQuality };\n', ['tsr', 'scene-velocity']],
+      [
+        'export const c = { v: temporalUpscalerQuality };\n',
+        ['temporal-upscaler', 'scene-velocity'],
+      ],
       ['export const c = { v: atmosphereSunLight };\n', ['atmosphere-sky']],
       ['export const c = { v: realTimeCapture };\n', ['atmosphere-sky']],
     ];
@@ -203,10 +221,10 @@ describe('render plugin wiring audit (Step 1 repro & permanent static gate)', ()
     const corpus = [
       'AmbientOcclusion ScreenSpaceReflection VolumetricFog Atmosphere VolumetricCloudLayer',
       'single-layer-medium GlyphText SingleLayerWater PlanarReflection DepthOfField MotionBlur',
-      'ANTIALIAS_TSR ANTIALIAS_TAA ANTIALIAS_SMAA BLOOM_ENABLED CAMERA_EXPOSURE_MODE_AUTO',
+      'ANTIALIAS_TEMPORAL_UPSCALER ANTIALIAS_TAA ANTIALIAS_SMAA BLOOM_ENABLED CAMERA_EXPOSURE_MODE_AUTO',
       "Outline ProjectedDecal CapsuleShadow 'subsurface' lightShafts TRANSPARENCY_WEIGHTED_BLENDED",
       'BakedField MorphWeights Points virtualShadowMap clusterLod visibilityBuffer',
-      'gpuOcclusion: true ssgi lumenHwrt ParticleEffectPlayer stereoXr DirectionalLight Skylight',
+      'gpuOcclusion: true ssgi dynamicGi ParticleEffectPlayer stereoXr DirectionalLight Skylight',
       'clearcoat',
     ].join('\n');
     const root = makeTempProject({ 'assets/all.pack.ts': corpus });
@@ -320,7 +338,10 @@ describe('render plugin wiring audit (Step 1 repro & permanent static gate)', ()
     const EXPLICIT_NON_DEMAND_ALLOWLIST = new Map<string, string>([
       ['debug-draw', 'injected by selectDemandedRenderPlugins when options.devMode === true'],
       ['hzb', 'injected transitively via dependsOn from ssao, ssr, occlusion-cull, and ssgi'],
-      ['scene-velocity', 'injected transitively via dependsOn from motion-blur, tsr, and taa'],
+      [
+        'scene-velocity',
+        'injected transitively via dependsOn from motion-blur, temporalUpscaler, and taa',
+      ],
       ['vfx', 'injected by ParticleEffectPlayer rule or when options.hasVfx === true'],
     ]);
     const orphans: string[] = [];
@@ -338,5 +359,73 @@ describe('render plugin wiring audit (Step 1 repro & permanent static gate)', ()
       }
     }
     expect(orphans).toEqual([]);
+  });
+
+  it('detects expanded terrain identifiers in build closure and keeps empty builds zero-tax across browser and native', () => {
+    for (const token of ['terrainSampleWorld', 'terrainAssetPlugin', 'scatterOnTerrain']) {
+      const root = makeTempProject({
+        'assets/terrain.ts': `export const use = ${token};`,
+      });
+      const closure = resolveProjectBuildClosure({
+        projectRoot: root,
+        target: 'browser',
+        serving: false,
+        appOptions: {},
+        facts: {
+          roots: {},
+          assetRoots: ['assets'],
+          packageJson: { name: 'terrain-test', version: '0.0.1' },
+        },
+        sourceInventory: {
+          assets: new Map(),
+          sourceInputs: new Map([[join(root, 'assets/terrain.ts'), '1']]),
+          sourceSnapshot: {} as never,
+        },
+      });
+      expect(closure.terrain, token).toBe(true);
+    }
+
+    const emptyRoot = makeTempProject({ 'assets/empty.ts': 'export const ok = true;' });
+    const emptyClosure = resolveProjectBuildClosure({
+      projectRoot: emptyRoot,
+      target: 'browser',
+      serving: false,
+      appOptions: {},
+      facts: {
+        roots: {},
+        assetRoots: ['assets'],
+        packageJson: { name: 'empty-test', version: '0.0.1' },
+      },
+      sourceInventory: {
+        assets: new Map(),
+        sourceInputs: new Map([[join(emptyRoot, 'assets/empty.ts'), '1']]),
+        sourceSnapshot: {} as never,
+      },
+    });
+    expect(emptyClosure.terrain).toBe(false);
+    expect(emptyClosure.water).toBe(false);
+
+    const sampleFacts = {
+      root: emptyRoot,
+      id: 'empty-native',
+      name: 'Empty Native',
+      roots: {},
+      assetRoots: ['assets'],
+      assetLibraries: [],
+      packageJson: { name: 'empty-native', version: '0.0.1' },
+    } as unknown as Parameters<typeof nativeGameSource>[2];
+
+    const emptyNative = nativeGameSource('desktop', [], sampleFacts, emptyClosure);
+    expect(emptyNative).not.toContain('terrainAssetPlugin');
+    expect(emptyNative).not.toContain('waterScenePlugin');
+
+    const terrainWaterNative = nativeGameSource('desktop', [], sampleFacts, {
+      terrain: true,
+      water: true,
+    });
+    expect(terrainWaterNative).toContain('terrainCorePlugin()');
+    expect(terrainWaterNative).toContain('terrainAssetPlugin()');
+    expect(terrainWaterNative).toContain('terrainRenderPlugin()');
+    expect(terrainWaterNative).toContain('waterScenePlugin()');
   });
 });

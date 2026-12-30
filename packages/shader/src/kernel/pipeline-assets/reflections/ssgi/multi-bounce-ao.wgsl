@@ -1,5 +1,4 @@
 
-__FX_TPL_0__
 struct SsgiApplyUniforms {
   // x: aoStrength, y: giStrength, z: multiBounce (0|1), w: hasDiffuse (0|1)
   params: vec4<f32>,

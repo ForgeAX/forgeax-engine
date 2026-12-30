@@ -281,6 +281,84 @@ interface FrozenSubmittedGeometryFrame {
   cachedInventory?: SceneGeometryInventory | undefined;
 }
 
+function freezeClusterLodInventorySnapshot(
+  liveCl: StandardRendererInventoryOwner['clusterLod'],
+  objectsById: ReadonlyMap<
+    number,
+    NonNullable<ReturnType<StandardRendererInventoryOwner['resolveDirectRowObject']>>
+  >,
+  meshesById: ReadonlyMap<number, unknown>,
+  materialsLookup: ReadonlyMap<number, unknown>,
+): NonNullable<StandardRendererInventoryOwner['clusterLod']> {
+  const clController = liveCl?.controller;
+  type ClAdmission = ReturnType<
+    NonNullable<StandardRendererInventoryOwner['clusterLod']>['controller']['checkObjectAdmission']
+  >;
+  const clAssets = new Map<
+    number,
+    { readonly generation: number; readonly staticBufferBytes: number }
+  >();
+  const clAdmissions = new Map<number, ClAdmission>();
+  if (clController !== undefined) {
+    for (const [objId, frozenObj] of objectsById) {
+      const liveClAsset = clController.getAsset(frozenObj.meshId);
+      if (liveClAsset === undefined) continue;
+      if (!clAssets.has(frozenObj.meshId)) {
+        clAssets.set(frozenObj.meshId, {
+          generation: liveClAsset.generation,
+          staticBufferBytes: liveClAsset.staticBufferBytes,
+        });
+      }
+      const meshRec = meshesById.get(frozenObj.meshId);
+      if (meshRec !== undefined) {
+        clAdmissions.set(
+          objId,
+          clController.checkObjectAdmission(
+            frozenObj,
+            meshRec as Parameters<typeof clController.checkObjectAdmission>[1],
+            materialsLookup.get(frozenObj.materialId) as Parameters<
+              typeof clController.checkObjectAdmission
+            >[2],
+          ),
+        );
+      }
+    }
+  }
+  const m = liveCl?.lastFrameMeta;
+  const frozenMeta =
+    m !== undefined ? { ...m, cameraViewProj: m.cameraViewProj.slice() } : undefined;
+  const livePlan = clController?.currentMainPlan;
+  const frozenPlan =
+    livePlan !== undefined
+      ? {
+          ...livePlan,
+          draws: [...livePlan.draws],
+          dispatches: [...livePlan.dispatches],
+          failedObjectIds: [...livePlan.failedObjectIds],
+        }
+      : undefined;
+  const frozenController = {
+    currentMainPlan: frozenPlan,
+    hasAsset: (meshId: number) => clAssets.has(meshId),
+    getAsset: (meshId: number) => clAssets.get(meshId),
+    checkObjectAdmission: (obj: { readonly meshId: number }) => {
+      for (const [oid, fo] of objectsById) {
+        if (fo === obj) return clAdmissions.get(oid) ?? { eligible: true };
+      }
+      return { eligible: clAssets.has(obj.meshId), reason: 'missing-cluster-artifact' };
+    },
+  } as unknown as NonNullable<StandardRendererInventoryOwner['clusterLod']>['controller'];
+  return {
+    lastFrameMeta: frozenMeta,
+    buildMaterialsLookup: () =>
+      materialsLookup as ReturnType<
+        NonNullable<StandardRendererInventoryOwner['clusterLod']>['buildMaterialsLookup']
+      >,
+    controller: frozenController,
+    diagnostics: liveCl?.diagnostics,
+  };
+}
+
 function freezeRendererInventoryOwner(
   world: World | undefined,
   ecsSource: EcsSceneSource,
@@ -298,18 +376,13 @@ function freezeRendererInventoryOwner(
   >();
   const provenanceByObjectId = new Map<number, SceneGeometryObjectProvenanceInput>();
   const resolveProv = createEcsObjectProvenanceResolver(world, ecsSource);
-  const materialsLookup = new Map(owner.clusterLod.buildMaterialsLookup());
+  const liveCl = owner.clusterLod ?? owner.slotSubs?.clusterLod;
+  const materialsLookup = new Map(liveCl?.buildMaterialsLookup() ?? []);
   const meshesById = new Map();
   for (const [k, m] of owner.meshesById) {
     meshesById.set(k, { ...m, submeshes: [...m.submeshes] });
   }
   const materialMetaById = new Map(owner.materialMetaById);
-  const clController = owner.clusterLod.controller;
-  const clAssets = new Map<
-    number,
-    { readonly generation: number; readonly staticBufferBytes: number }
-  >();
-  const clAdmissions = new Map<number, ReturnType<typeof clController.checkObjectAdmission>>();
 
   if (rowCopy !== undefined) {
     for (let i = 0; i < rowCopy.length; i++) {
@@ -328,40 +401,15 @@ function freezeRendererInventoryOwner(
       objectsById.set(objId, frozenObj);
       const prov = resolveProv?.(objId, frozenObj);
       if (prov !== undefined) provenanceByObjectId.set(objId, prov);
-      const liveClAsset = clController.getAsset(frozenObj.meshId);
-      if (liveClAsset !== undefined && !clAssets.has(frozenObj.meshId)) {
-        clAssets.set(frozenObj.meshId, {
-          generation: liveClAsset.generation,
-          staticBufferBytes: liveClAsset.staticBufferBytes,
-        });
-      }
-      const meshRec = meshesById.get(frozenObj.meshId);
-      if (liveClAsset !== undefined && meshRec !== undefined) {
-        clAdmissions.set(
-          objId,
-          clController.checkObjectAdmission(
-            frozenObj,
-            meshRec,
-            materialsLookup.get(frozenObj.materialId),
-          ),
-        );
-      }
     }
   }
 
-  const m = owner.clusterLod.lastFrameMeta;
-  const frozenMeta =
-    m !== undefined ? { ...m, cameraViewProj: m.cameraViewProj.slice() } : undefined;
-  const livePlan = clController.currentMainPlan;
-  const frozenPlan =
-    livePlan !== undefined
-      ? {
-          ...livePlan,
-          draws: [...livePlan.draws],
-          dispatches: [...livePlan.dispatches],
-          failedObjectIds: [...livePlan.failedObjectIds],
-        }
-      : undefined;
+  const frozenClusterLod = freezeClusterLodInventorySnapshot(
+    liveCl,
+    objectsById,
+    meshesById,
+    materialsLookup,
+  );
   const liveDirectDraws = owner.directRowIndirect?.getLastMainDrawsBySceneRow();
   const frozenDirectDraws = liveDirectDraws !== undefined ? new Map(liveDirectDraws) : new Map();
   const liveVb = owner.visibilityBuffer ?? owner.slotSubs?.vis;
@@ -370,22 +418,7 @@ function freezeRendererInventoryOwner(
     liveVbPlan !== undefined
       ? { ...liveVbPlan, rasterDraws: [...liveVbPlan.rasterDraws] }
       : undefined;
-  const frozenClDiag = owner.clusterLod.diagnostics;
   const frozenVbDiag = liveVb?.diagnostics;
-
-  const frozenController = {
-    currentMainPlan: frozenPlan,
-    hasAsset: (meshId: number) => clAssets.has(meshId),
-    getAsset: (meshId: number) => clAssets.get(meshId),
-    checkObjectAdmission: (obj: { readonly meshId: number }) => {
-      for (const [oid, fo] of objectsById) {
-        if (fo === obj) {
-          return clAdmissions.get(oid) ?? { eligible: true };
-        }
-      }
-      return { eligible: clAssets.has(obj.meshId), reason: 'missing-cluster-artifact' };
-    },
-  } as unknown as StandardRendererInventoryOwner['clusterLod']['controller'];
 
   const frozenOwner: StandardRendererInventoryOwner = {
     assets: { getSceneRowToObjectId: () => rowCopy },
@@ -393,12 +426,7 @@ function freezeRendererInventoryOwner(
     meshesById,
     materialMetaById,
     directRowIndirect: { getLastMainDrawsBySceneRow: () => frozenDirectDraws },
-    clusterLod: {
-      lastFrameMeta: frozenMeta,
-      buildMaterialsLookup: () => materialsLookup,
-      controller: frozenController,
-      diagnostics: frozenClDiag,
-    },
+    clusterLod: frozenClusterLod,
     ...(frozenVbDiag !== undefined
       ? {
           visibilityBuffer: {

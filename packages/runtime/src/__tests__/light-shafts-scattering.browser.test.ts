@@ -210,7 +210,6 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
           density: 0.14,
           heightFalloff: 0,
           color: [0, 0, 0],
-          skyOpacity: 1,
         },
       })
       .unwrap();
@@ -227,23 +226,24 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
     const cone: Rect = [60, 20, 68, 26];
     const side: Rect = [116, 20, 124, 26];
     const sky: Rect = [60, 3, 68, 7];
-    const probe = async (material: typeof black, sunScatter: number) => {
+    const probe = async (material: typeof black, luminance: number) => {
       world.set(wall, MeshRenderer, { materials: [material] }).unwrap();
-      world.set(fog, Fog, { sunScatter }).unwrap();
+      world
+        .set(fog, Fog, { directionalInscatteringLuminance: [luminance, luminance, luminance] })
+        .unwrap();
       return read();
     };
-    // HeightFogCommon.ush integrates the directional term only beyond
-    // DirectionalInscatteringStartDistance. The default is 100 m, so the
-    // 5 m receiver must not gain directional scatter even with the lobe on.
+    // Directional inscattering integrates only beyond
+    // directionalInscatteringStartDistance (default 100 m), so the 5 m receiver
+    // must not gain directional scatter even with non-zero luminance.
     const atDefaultStart = await probe(black, 0);
     const beforeStart = await probe(black, 1);
     expect(beforeStart.mean(cone)).toBe(atDefaultStart.mean(cone));
-    // Exercise occlusion with the original from-eye, cosine-to-the-eighth lobe.
     world
       .set(fog, Fog, {
         directionalInscatteringStartDistance: 0,
         directionalInscatteringExponent: 8,
-        sunScatter: 0,
+        directionalInscatteringLuminance: [0, 0, 0],
       })
       .unwrap();
     let previous = Infinity;
@@ -276,11 +276,6 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
         expect(gain(cone)).toBeGreaterThan(0.2);
         expect(gain(cone)).toBeGreaterThan(5 * Math.abs(gain(side)));
         expect(gain(sky)).toBeGreaterThan(0.1);
-        world.set(fog, Fog, { skyOpacity: 0 }).unwrap();
-        const clear = await probe(black, 0);
-        const lit = await probe(black, 1);
-        expect(lit.mean(sky)).toBe(clear.mean(sky));
-        world.set(fog, Fog, { skyOpacity: 1 }).unwrap();
       } else {
         expectOrder(dark.passes, 'light-shaft-occlusion-blur-2', consumers.atmosphere);
       }
@@ -303,7 +298,8 @@ for (const backend of ['webgpu', 'webgl2'] as const) {
           ? {
               exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
               compensationEv: 0,
-              rangeEv: [-18, Math.log2(daylightGain)],
+              minBrightness: -Math.log2(daylightGain),
+              maxBrightness: 18,
             }
           : {}),
       })

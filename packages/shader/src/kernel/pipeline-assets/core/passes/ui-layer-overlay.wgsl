@@ -8,7 +8,7 @@ struct UiLayerUniform {
 @group(0) @binding(0) var t_layer: texture_2d<f32>;
 @group(0) @binding(1) var s_layer: sampler;
 @group(0) @binding(2) var<uniform> u_layer: UiLayerUniform;
-__FX_TPL_0__
+
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
   let r = u_layer.rect_norm;

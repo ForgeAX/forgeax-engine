@@ -1,4 +1,4 @@
-import type { SrpPassRecord } from '@forgeax/engine-render-kernel';
+import type { RenderPathPassRecord } from '@forgeax/engine-render-kernel';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js';
 import { ao } from 'three/examples/jsm/tsl/display/GTAONode.js';
@@ -269,7 +269,7 @@ describe('Stage 3 packages/three thin-adapter architecture', () => {
     expect(unlitRes.kernelPlan?.gbufferWgsl).toBeUndefined();
   });
 
-  it('compiles PostProcessing / RenderPipeline graphs and installs isolated SRP passes via PostFeatureAdapter', () => {
+  it('compiles PostProcessing / RenderPipeline graphs and installs isolated RenderPath passes via PostFeatureAdapter', () => {
     const mainScene = new Scene();
     const isoScene = new Scene();
     const cam = new PerspectiveCamera(60, 1, 0.1, 100);
@@ -309,19 +309,19 @@ describe('Stage 3 packages/three thin-adapter architecture', () => {
     const syncOn = adapter.sync(plan, cam, NoToneMapping, 1.2);
     expect(syncOn).toEqual({ enabled: true, topologyChanged: true });
 
-    const srpPasses: SrpPassRecord[] = [];
-    adapter.srpFeature.setup({
+    const renderPathPasses: RenderPathPassRecord[] = [];
+    adapter.renderPathFeature.setup({
       pipelineKind: 'desktop-forward',
       width: 64,
       height: 64,
       frameIndex: 1,
       elapsedSeconds: 0.1,
       resources: {},
-      graph: { addPass: (p) => srpPasses.push(p) },
+      graph: { addPass: (p) => renderPathPasses.push(p) },
     });
-    expect(srpPasses.length).toBe(plan?.passes.length);
-    expect(srpPasses.at(-1)?.writes).toEqual(['outputColor']);
-    for (const p of srpPasses) p.execute?.();
+    expect(renderPathPasses.length).toBe(plan?.passes.length);
+    expect(renderPathPasses.at(-1)?.writes).toEqual(['outputColor']);
+    for (const p of renderPathPasses) p.execute?.();
 
     let capturedPost: ThreePostProcessing | undefined;
     let disposed = false;
@@ -357,7 +357,7 @@ describe('Stage 3 packages/three thin-adapter architecture', () => {
     expect(adapter.kernelFeature.enabled).toBe(false);
   });
 
-  it('ThinRendererFacade binds matrixWorld to NativeSlab, detaches on free, skips static subtrees, and runs 1-Pass TBDR SRP', () => {
+  it('ThinRendererFacade binds matrixWorld to NativeSlab, detaches on free, skips static subtrees, and runs 1-Pass TBDR RenderPath', () => {
     const backend = makeMockBackend();
     let flushedCount = 0;
     const facade = new ThinRendererFacade({
@@ -377,7 +377,7 @@ describe('Stage 3 packages/three thin-adapter architecture', () => {
     const root = makeObject(0, 0, [staticGroup, dynamicLeaf]);
     facade.sceneSync.setStaticSubtree(staticGroup, true);
 
-    const passes: SrpPassRecord[] = [];
+    const passes: RenderPathPassRecord[] = [];
     const r1 = facade.renderFrame(root, { addPass: (p) => passes.push(p) }, 0.016);
     expect(r1.syncStats.registeredRenderables).toBe(2);
     expect(flushedCount).toBe(2);

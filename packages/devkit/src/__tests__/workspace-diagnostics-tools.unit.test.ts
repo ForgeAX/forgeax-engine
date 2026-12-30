@@ -335,6 +335,26 @@ describe('workspace diagnostics tools', () => {
     const aborted = await slowRun;
     expect(aborted).toMatchObject({ ok: false, error: { code: 'analyze-aborted' } });
 
+    // Lock is released after abort so a subsequent run can acquire it again.
+    const secondAbort = new AbortController();
+    const secondRun = requireTool(slowHost, 'engine.diagnostics.analyze.run').execute(
+      { target: 'browser' },
+      {
+        caller: { clientId: 'view-test' },
+        signal: secondAbort.signal,
+      } as unknown as ToolExecutionContext,
+    );
+    const busy = await requireTool(slowHost, 'engine.diagnostics.analyze.run').execute(
+      { target: 'wechat' },
+      fakeContext(),
+    );
+    expect(busy).toMatchObject({
+      ok: false,
+      error: { code: 'analyze-busy', detail: { busy: true, activeOperation: 'analyze' } },
+    });
+    secondAbort.abort();
+    expect(await secondRun).toMatchObject({ ok: false, error: { code: 'analyze-aborted' } });
+
     const badCli = await writeStubAnalyzeCli(dir, `process.stdout.write('not-json');\n`);
     const badHost = createWorkspaceDiagnosticsTools(() => dir, { analyzeCliPath: badCli });
     cleanup.push(() => badHost.dispose());
@@ -356,5 +376,218 @@ describe('workspace diagnostics tools', () => {
       fakeContext(),
     );
     expect(tooLarge).toMatchObject({ ok: false, error: { code: 'analyze-report-too-large' } });
+  });
+
+  it('routes diagnostics through View Play when live-dev is stopped, prefers live-dev when ready, and guards concurrency', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forgeax-diag-view-play-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const tapePath = join(dir, 'view-play.rhitape');
+    const tapePayload = new Uint8Array([0x52, 0x48, 0x49, 0x54, 0x41, 0x50, 0x45, 0x37]);
+    await writeFile(tapePath, tapePayload);
+    const sampleCapture = {
+      schemaVersion: '1.0',
+      captureId: 'vp-cap-1',
+      timeUnit: 'microseconds',
+      records: [],
+    };
+
+    let releaseRhi!: () => void;
+    let rhiStarted!: () => void;
+    const rhiGate = new Promise<void>((resolve) => {
+      releaseRhi = resolve;
+    });
+    const rhiStartedPromise = new Promise<void>((resolve) => {
+      rhiStarted = resolve;
+    });
+
+    const play = {
+      phase: 'running' as const,
+      rhiCapture: true,
+      target: {
+        targetId: 't1',
+        sessionId: 's1',
+        worldId: 'w1',
+        headed: true,
+        width: 800,
+        height: 600,
+        frameId: 9,
+      },
+      captureProfile: vi.fn(async () => ({ captureId: 'vp-cap-1', capture: sampleCapture })),
+      captureRhi: vi.fn(async ({ runId }: { runId?: string } = {}) => {
+        rhiStarted();
+        await rhiGate;
+        return {
+          path: tapePath,
+          digest: 'sha256:viewplay',
+          bytes: tapePayload.byteLength,
+          runId: runId ?? 'run-vp',
+          frameId: 9,
+        };
+      }),
+      ready: async () => {},
+      getCamera: () => ({}),
+    };
+
+    let currentTarget: { root: string; play?: typeof play; canStartPlay?: boolean } | undefined = {
+      root: dir,
+      canStartPlay: true,
+    };
+    const host = createWorkspaceDiagnosticsTools(() => currentTarget);
+    cleanup.push(() => host.dispose());
+    const statusTool = requireTool(host, 'engine.diagnostics.status');
+    const profTool = requireTool(host, 'engine.diagnostics.profile.capture');
+    const rhiTool = requireTool(host, 'engine.diagnostics.rhi.capture');
+
+    // 1. Neither live-dev nor View Play running.
+    liveDevMocks.status.mockResolvedValue({
+      ok: true,
+      value: { phase: 'stopped', rhiCapture: false },
+    });
+    liveDevMocks.control.mockResolvedValue({
+      ok: false,
+      error: { code: 'live-not-running', hint: 'Start dev first.' },
+    });
+    expect(await statusTool.execute({}, fakeContext())).toMatchObject({
+      ok: true,
+      value: { source: 'none', phase: 'stopped', canStartPlay: true, canArmPlayRhi: true },
+    });
+    expect(await profTool.execute({}, fakeContext())).toMatchObject({
+      ok: false,
+      error: { code: 'live-not-running', detail: { canStartPlay: true } },
+    });
+    expect(await rhiTool.execute({}, fakeContext())).toMatchObject({
+      ok: false,
+      error: { code: 'live-not-running', detail: { canArmPlayRhi: true } },
+    });
+
+    // 2. View Play running unarmed -> profile works, RHI returns play-rhi-capture-disabled.
+    currentTarget = { root: dir, play: { ...play, rhiCapture: false }, canStartPlay: true };
+    expect(await statusTool.execute({}, fakeContext())).toMatchObject({
+      ok: true,
+      value: {
+        source: 'view-play',
+        phase: 'ready',
+        rhiCapture: false,
+        canCaptureProfile: true,
+        canCaptureRhi: false,
+        playRunning: true,
+        canArmPlayRhi: true,
+      },
+    });
+    const profResult = (await profTool.execute({ frameLimit: 12 }, fakeContext())) as {
+      ok: true;
+      value: { path: string; source: string; captureId: string; capture: unknown };
+    };
+    expect(profResult.ok).toBe(true);
+    expect(profResult.value.source).toBe('view-play');
+    expect(profResult.value.captureId).toBe('vp-cap-1');
+    expect(JSON.parse(await readFile(profResult.value.path, 'utf8'))).toEqual(sampleCapture);
+    expect(await rhiTool.execute({}, fakeContext())).toMatchObject({
+      ok: false,
+      error: {
+        code: 'play-rhi-capture-disabled',
+        detail: { playRunning: true, canArmPlayRhi: true },
+      },
+    });
+
+    // 3. View Play armed -> RHI streams with CORP header & rejects concurrent capture with capture-busy.
+    currentTarget = { root: dir, play, canStartPlay: true };
+    const firstRhi = rhiTool.execute({}, fakeContext());
+    await rhiStartedPromise;
+    expect(await profTool.execute({}, fakeContext())).toMatchObject({
+      ok: false,
+      error: {
+        code: 'capture-busy',
+        detail: { busy: true, activeOperation: 'rhi-capture' },
+      },
+    });
+    releaseRhi();
+    const rhiResult = (await firstRhi) as {
+      ok: true;
+      value: { url: string; source: string; bytes: number; frameId: number };
+    };
+    expect(rhiResult.ok).toBe(true);
+    expect(rhiResult.value.source).toBe('view-play');
+    expect(rhiResult.value.frameId).toBe(9);
+    const fetched = await fetch(rhiResult.value.url);
+    expect(fetched.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+    expect(new Uint8Array(await fetched.arrayBuffer())).toEqual(tapePayload);
+
+    // 4. live-dev takes precedence when ready.
+    liveDevMocks.status.mockResolvedValue({
+      ok: true,
+      value: { phase: 'ready', rhiCapture: true, frameId: 99 },
+    });
+    expect(await statusTool.execute({}, fakeContext())).toMatchObject({
+      ok: true,
+      value: { source: 'live-dev', phase: 'ready', rhiCapture: true, frameId: 99 },
+    });
+    liveDevMocks.control.mockResolvedValueOnce({
+      ok: true,
+      value: { path: tapePath, frameId: 99, digest: 'sha256:livedev' },
+    });
+    expect(await rhiTool.execute({}, fakeContext())).toMatchObject({
+      ok: true,
+      value: { source: 'live-dev', frameId: 99 },
+    });
+  });
+
+  it('holds the capture lock across restart even when Play is stopped, returning capture-busy to concurrent profile.capture', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forgeax-diag-lock-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const tapePath = join(dir, 'frame.rhitape');
+    await writeFile(tapePath, new Uint8Array([0x52, 0x48, 0x49, 0x54, 0x41, 0x50, 0x45, 0x37]));
+
+    let playPhase: 'running' | 'stopped' = 'stopped';
+    const host = createWorkspaceDiagnosticsTools(() => ({
+      root: dir,
+      canStartPlay: true,
+      play:
+        playPhase === 'stopped'
+          ? undefined
+          : ({
+              phase: 'running',
+              rhiCapture: true,
+              target: { frameId: 12 },
+              captureRhi: async () => ({
+                path: tapePath,
+                digest: 'sha256:lock',
+                runId: 'run-lock',
+                frameId: 12,
+              }),
+            } as never),
+    }));
+    cleanup.push(() => host.dispose());
+
+    const acquireTool = requireTool(host, 'engine.diagnostics.capture.acquire');
+    const releaseTool = requireTool(host, 'engine.diagnostics.capture.release');
+    const profileTool = requireTool(host, 'engine.diagnostics.profile.capture');
+    const rhiTool = requireTool(host, 'engine.diagnostics.rhi.capture');
+
+    const acquired = (await acquireTool.execute({ operation: 'rhi-capture' }, fakeContext())) as {
+      ok: true;
+      value: { token: string };
+    };
+    expect(acquired.ok).toBe(true);
+
+    // Mid-restart gap: Play is stopped, lock is held by RHI restart -> MUST return capture-busy, not live-not-running.
+    const concurrentProfile = await profileTool.execute({}, fakeContext());
+    expect(concurrentProfile).toMatchObject({
+      ok: false,
+      error: {
+        code: 'capture-busy',
+        detail: { busy: true, activeOperation: 'rhi-capture' },
+      },
+    });
+    expect(liveDevMocks.control).not.toHaveBeenCalled();
+
+    // Once Play restarts with RHI armed, holder with matching lockToken proceeds cleanly.
+    playPhase = 'running';
+    liveDevMocks.status.mockResolvedValue({ ok: true, value: { phase: 'stopped' } });
+    const captured = await rhiTool.execute({ lockToken: acquired.value.token }, fakeContext());
+    expect(captured).toMatchObject({ ok: true, value: { source: 'view-play', frameId: 12 } });
+
+    const released = await releaseTool.execute({ token: acquired.value.token }, fakeContext());
+    expect(released).toMatchObject({ ok: true, value: { released: true } });
   });
 });

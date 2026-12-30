@@ -13,7 +13,7 @@ import {
   type TextureId,
   textureFormatBlockLayout,
   textureFormatCodeToGPUTextureFormat,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   type PendingMipGenItem,
   type PendingMipGenLayerRange,

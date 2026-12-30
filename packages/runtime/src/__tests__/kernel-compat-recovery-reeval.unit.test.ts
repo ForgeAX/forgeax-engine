@@ -162,6 +162,8 @@ describe('createKernelCompatRenderer recovery re-evaluation and stale callback f
     const assets = new AssetRegistry();
     const first = makeFakeKernelRenderer('webgpu', assets);
     const second = makeFakeKernelRenderer('wgpu-webgl2', assets);
+    Object.assign(first.renderer.kernelDeviceCaps, { textureCompressionBc: true });
+    Object.assign(second.renderer.kernelDeviceCaps, { textureCompressionEtc2: true });
     const createdCanvases: unknown[] = [];
 
     mocks.createKernelRenderer
@@ -201,6 +203,11 @@ describe('createKernelCompatRenderer recovery re-evaluation and stale callback f
     });
 
     try {
+      expect(renderer.inspect().capabilities).toMatchObject({
+        textureCompressionBc: true,
+        textureCompressionAstc: false,
+        textureCompressionEtc2: false,
+      });
       expect(renderer.inspect().capabilities.backendKind).toBe('webgpu');
       expect(renderer.inspect().cloudLayer).toBeUndefined();
       expect(renderer.inspect().ssrDependencies?.status).toBe('admitted');
@@ -223,6 +230,11 @@ describe('createKernelCompatRenderer recovery re-evaluation and stale callback f
       expect(created.value.kernelRenderer).toBe(second.renderer);
       expect(created.value.host).toBe(second.renderer.host);
       const afterInspect = renderer.inspect();
+      expect(afterInspect.capabilities).toMatchObject({
+        textureCompressionBc: false,
+        textureCompressionAstc: false,
+        textureCompressionEtc2: true,
+      });
       expect(afterInspect.capabilities.backendKind).toBe('wgpu-webgl2');
       expect(afterInspect.cloudLayer).toBeUndefined();
       expect(afterInspect.capabilities.compute).toBe(false);

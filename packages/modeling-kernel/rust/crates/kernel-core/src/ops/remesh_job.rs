@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
-use crate::error::KernelError;
+use crate::error::{KernelError, KernelErrorCode};
 use crate::mesh::geom::{cross, dot, length, sub, Vec3};
 use crate::mesh::rewrite::{merge_flags, triangulate_loop};
 use crate::mesh::{CornerChannelKind, EditMesh, EDGE_SEAM, EDGE_SHARP, NONE};
@@ -138,6 +138,60 @@ pub struct RemeshJobParams {
     pub direction: Option<RemeshJobDirection>,
 }
 
+/// Closed reason explaining why a simplify/remesh/tiling job did not meet its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UnmetTargetReason {
+    None = 0,
+    MaxError = 1,
+    FeatureConstraints = 2,
+    Clearance = 3,
+    QualityGuards = 4,
+    NoCollapsibleEdges = 5,
+    IterationCap = 6,
+}
+
+impl UnmetTargetReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MaxError => "max-error",
+            Self::FeatureConstraints => "feature-constraints",
+            Self::Clearance => "clearance",
+            Self::QualityGuards => "quality-guards",
+            Self::NoCollapsibleEdges => "no-collapsible-edges",
+            Self::IterationCap => "iteration-cap",
+        }
+    }
+}
+
+/// Breakdown of edges/collapses blocked during simplification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockedCollapseBreakdown {
+    pub boundary: usize,
+    pub sharp: usize,
+    pub seam: usize,
+    pub material: usize,
+    pub label: usize,
+    pub border: usize,
+    pub link_condition: usize,
+    pub foldover: usize,
+    pub max_aspect: usize,
+    pub max_valence: usize,
+    pub clearance: usize,
+}
+
+impl BlockedCollapseBreakdown {
+    pub fn has_any_constraint(&self) -> bool {
+        self.boundary > 0
+            || self.sharp > 0
+            || self.seam > 0
+            || self.material > 0
+            || self.label > 0
+            || self.border > 0
+    }
+}
+
 pub struct RemeshJobMetrics {
     pub triangles_before: usize,
     pub triangles_after: usize,
@@ -146,6 +200,9 @@ pub struct RemeshJobMetrics {
     pub clearance_blocked: Option<usize>,
     pub last_collapse_error: Option<f64>,
     pub stopped_by_max_error: Option<bool>,
+    pub target_met: bool,
+    pub unmet_reason: UnmetTargetReason,
+    pub blocked_breakdown: Option<BlockedCollapseBreakdown>,
     pub splits: Option<usize>,
     pub flips: Option<usize>,
     pub iterations: Option<usize>,
@@ -212,22 +269,34 @@ fn triangle_aspect(a: Vec3, b: Vec3, c: Vec3) -> f64 {
     dot(ab, ab).max(dot(ac, ac)).max(dot(bc, bc)) / area2
 }
 
-struct WorkBudget {
+struct WorkBudget<'a> {
     budget: f64,
     spent: f64,
     failed: bool,
+    cancelled: bool,
+    cancel: Option<&'a dyn Fn() -> bool>,
 }
 
-impl WorkBudget {
-    fn new(budget: f64) -> Self {
+impl<'a> WorkBudget<'a> {
+    fn new(budget: f64, cancel: Option<&'a dyn Fn() -> bool>) -> Self {
         Self {
             budget,
             spent: 0.0,
             failed: false,
+            cancelled: false,
+            cancel,
         }
     }
 
     fn spend(&mut self, units: usize) -> Result<(), KernelError> {
+        if self.cancel.is_some_and(|f| f()) {
+            self.cancelled = true;
+            return Err(KernelError::new(
+                KernelErrorCode::Cancelled,
+                "cancelled",
+                "operation cancelled",
+            ));
+        }
         self.spent += units as f64;
         if self.spent > self.budget {
             self.failed = true;
@@ -240,6 +309,9 @@ impl WorkBudget {
     }
 
     fn add_unchecked(&mut self, units: usize) {
+        if self.cancel.is_some_and(|f| f()) {
+            self.cancelled = true;
+        }
         self.spent += units as f64;
         if self.spent > self.budget {
             self.failed = true;
@@ -247,6 +319,13 @@ impl WorkBudget {
     }
 
     fn check(&self) -> Result<(), KernelError> {
+        if self.cancelled || self.cancel.is_some_and(|f| f()) {
+            return Err(KernelError::new(
+                KernelErrorCode::Cancelled,
+                "cancelled",
+                "operation cancelled",
+            ));
+        }
         if self.failed || self.spent > self.budget {
             Err(KernelError::precondition(
                 "work-budget",
@@ -859,17 +938,88 @@ fn plan_collapse(w: &Work, feature_mask: u32, pin_mask: u32, a: usize, b: usize)
     })
 }
 
-fn collapse_allowed(
+enum CollapseReject {
+    LinkCondition,
+    Foldover,
+}
+
+fn record_constraint_bits(bits: u32, out: &mut BlockedCollapseBreakdown) {
+    if (bits & F_BOUNDARY) != 0 {
+        out.boundary += 1;
+    }
+    if (bits & F_SHARP) != 0 {
+        out.sharp += 1;
+    }
+    if (bits & (F_SEAM | F_UV)) != 0 {
+        out.seam += 1;
+    }
+    if (bits & F_MATERIAL) != 0 {
+        out.material += 1;
+    }
+    if (bits & F_LABEL) != 0 {
+        out.label += 1;
+    }
+    if (bits & F_BORDER) != 0 {
+        out.border += 1;
+    }
+}
+
+fn classify_plan_blocker(
+    w: &Work,
+    feature_mask: u32,
+    pin_mask: u32,
+    a: usize,
+    b: usize,
+    out: &mut BlockedCollapseBreakdown,
+) {
+    let bits = w.flag(a, b);
+    let pinned = bits & pin_mask;
+    if pinned != 0 {
+        record_constraint_bits(pinned, out);
+        return;
+    }
+    let ca = w.vclass[a];
+    let cb = w.vclass[b];
+    if ca == 2 && cb == 2 {
+        let feat = (w.vfeat[a] | w.vfeat[b]) & feature_mask;
+        if feat != 0 {
+            record_constraint_bits(feat, out);
+        } else {
+            out.border += 1;
+        }
+        return;
+    }
+    if ca == 0 && cb == 0 {
+        if (bits & F_BOUNDARY) == 0
+            && w.edge_tris(a, b).len() == 2
+            && w.boundary[a]
+            && w.boundary[b]
+        {
+            out.boundary += 1;
+        }
+        return;
+    }
+    if ca != 0 && cb != 0 && (bits & feature_mask) == 0 {
+        let feat = (w.vfeat[a] | w.vfeat[b]) & feature_mask;
+        if feat != 0 {
+            record_constraint_bits(feat, out);
+        } else {
+            out.border += 1;
+        }
+    }
+}
+
+fn collapse_allowed_detailed(
     w: &Work,
     scale: f64,
     p: CollapsePlan,
     position: Vec3,
     max_length: f64,
     min_dot: f64,
-) -> bool {
+) -> Option<CollapseReject> {
     let ring = w.edge_tris(p.keep, p.remove);
     if ring.is_empty() {
-        return false;
+        return Some(CollapseReject::LinkCondition);
     }
     let opposite: HashSet<usize> = ring
         .iter()
@@ -879,16 +1029,16 @@ fn collapse_allowed(
     let nb = w.neighbour_set(p.remove);
     for &x in &na {
         if nb.contains(&x) && !opposite.contains(&x) {
-            return false;
+            return Some(CollapseReject::LinkCondition);
         }
     }
     for &c in &opposite {
         if w.valence(c) <= 3 && ring.len() == 2 {
-            return false;
+            return Some(CollapseReject::LinkCondition);
         }
     }
     if na.len() + nb.len() < 5 + opposite.len() {
-        return false;
+        return Some(CollapseReject::LinkCondition);
     }
     if max_length.is_finite() {
         for &x in &nb {
@@ -896,7 +1046,7 @@ fn collapse_allowed(
                 continue;
             }
             if length(sub(w.p(x), position)) > max_length {
-                return false;
+                return Some(CollapseReject::Foldover);
             }
         }
     }
@@ -914,14 +1064,25 @@ fn collapse_allowed(
             let lb = length(before);
             let la = length(after);
             if la * la <= tiny {
-                return false;
+                return Some(CollapseReject::Foldover);
             }
             if lb > 0.0 && dot(before, after) < min_dot * la * lb {
-                return false;
+                return Some(CollapseReject::Foldover);
             }
         }
     }
-    true
+    None
+}
+
+fn collapse_allowed(
+    w: &Work,
+    scale: f64,
+    p: CollapsePlan,
+    position: Vec3,
+    max_length: f64,
+    min_dot: f64,
+) -> bool {
+    collapse_allowed_detailed(w, scale, p, position, max_length, min_dot).is_none()
 }
 
 // ---- Generalized N-dim Quadric & Min-Heap --------------------------------------------------
@@ -1280,6 +1441,7 @@ struct SimplifyStats {
     clearance_blocked: usize,
     last_error: f64,
     stopped_by_max_error: bool,
+    breakdown: BlockedCollapseBreakdown,
 }
 
 fn run_simplify(
@@ -1534,6 +1696,7 @@ fn run_simplify(
     let mut clearance_blocked = 0usize;
     let mut last_error = 0.0;
     let mut stopped_by_max_error = false;
+    let mut breakdown = BlockedCollapseBreakdown::default();
 
     while let Some(entry) = heap.pop() {
         if s.work.triangles <= target {
@@ -1570,8 +1733,14 @@ fn run_simplify(
             continue;
         }
         let position = [best_x[0], best_x[1], best_x[2]];
-        if !collapse_allowed(&s.work, scale, p, position, f64::INFINITY, MIN_NORMAL_DOT) {
+        if let Some(reject) =
+            collapse_allowed_detailed(&s.work, scale, p, position, f64::INFINITY, MIN_NORMAL_DOT)
+        {
             blocked += 1;
+            match reject {
+                CollapseReject::LinkCondition => breakdown.link_condition += 1,
+                CollapseReject::Foldover => breakdown.foldover += 1,
+            }
             continue;
         }
         let mut star_set: BTreeSet<usize> = BTreeSet::new();
@@ -1609,6 +1778,7 @@ fn run_simplify(
             }
             if next_max > max_aspect && next_max > old_max {
                 blocked += 1;
+                breakdown.max_aspect += 1;
                 continue;
             }
         }
@@ -1621,6 +1791,7 @@ fn run_simplify(
             around.remove(&p.remove);
             if around.len() > max_valence {
                 blocked += 1;
+                breakdown.max_valence += 1;
                 continue;
             }
         }
@@ -1650,6 +1821,7 @@ fn run_simplify(
             if !g.allows(&s.work, &before_ids, &after) {
                 blocked += 1;
                 clearance_blocked += 1;
+                breakdown.clearance += 1;
                 continue;
             }
         }
@@ -1721,12 +1893,22 @@ fn run_simplify(
         }
     }
 
+    if s.work.triangles > target && !stopped_by_max_error {
+        for key in s.work.edges_around(0..s.work.alive.len()) {
+            let (a, b) = edge_ends(key);
+            if plan_collapse(&s.work, feature_mask, pin_mask, a, b).is_none() {
+                classify_plan_blocker(&s.work, feature_mask, pin_mask, a, b, &mut breakdown);
+            }
+        }
+    }
+
     Ok(SimplifyStats {
         collapses,
         blocked,
         clearance_blocked,
         last_error,
         stopped_by_max_error,
+        breakdown,
     })
 }
 
@@ -2998,7 +3180,77 @@ pub fn run_remesh_job(
     params: &RemeshJobParams,
     work_budget: f64,
 ) -> Result<RemeshJobOutput, KernelError> {
-    let mut work = WorkBudget::new(work_budget);
+    run_remesh_job_with_cancel(mesh, params, work_budget, None)
+}
+
+pub fn run_remesh_job_with_cancel(
+    mesh: &EditMesh,
+    params: &RemeshJobParams,
+    work_budget: f64,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<RemeshJobOutput, KernelError> {
+    if cancel.is_some_and(|f| f()) {
+        return Err(KernelError::new(
+            KernelErrorCode::Cancelled,
+            "cancelled",
+            "operation cancelled",
+        ));
+    }
+    if work_budget.is_nan() {
+        return Err(KernelError::invalid_value(
+            "workBudget",
+            "workBudget must be > 0 (finite or Infinity)",
+        ));
+    }
+    if work_budget <= 0.0 {
+        return Err(KernelError::precondition(
+            "work-budget",
+            format!("work:0:budget:{work_budget}"),
+        ));
+    }
+    if let Some(me) = params.max_error {
+        if me.is_nan() || me < 0.0 {
+            return Err(KernelError::invalid_value(
+                "maxError",
+                "maxError must be >= 0 (or Infinity)",
+            ));
+        }
+    }
+    if let Some(cl) = params.clearance {
+        if !cl.is_finite() || cl <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "clearance",
+                "clearance must be finite and > 0",
+            ));
+        }
+    }
+    if let Some(ma) = params.max_aspect {
+        if !ma.is_finite() || ma <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "maxAspect",
+                "maxAspect must be finite and > 0",
+            ));
+        }
+    }
+    if params.operation == RemeshJobOp::Isotropic {
+        if let Some(el) = params.target_edge_length {
+            if !el.is_finite() || el <= 0.0 {
+                return Err(KernelError::invalid_value(
+                    "targetEdgeLength",
+                    "targetEdgeLength must be finite and > 0",
+                ));
+            }
+        }
+        if let Some(sm) = params.smoothing {
+            if !sm.is_finite() || !(0.0..=1.0).contains(&sm) {
+                return Err(KernelError::invalid_value(
+                    "smoothing",
+                    "smoothing must be within [0, 1]",
+                ));
+            }
+        }
+    }
+    let mut work = WorkBudget::new(work_budget, cancel);
     let mut s = setup(mesh, params);
     let triangles_before = s.work.triangles;
 
@@ -3007,6 +3259,7 @@ pub fn run_remesh_job(
     let mut clearance_blocked = None;
     let mut last_collapse_error = None;
     let mut stopped_by_max_error = None;
+    let mut blocked_breakdown = None;
     let mut splits = None;
     let mut flips = None;
     let mut iterations = None;
@@ -3026,6 +3279,7 @@ pub fn run_remesh_job(
             }
             last_collapse_error = Some(r.last_error);
             stopped_by_max_error = Some(r.stopped_by_max_error);
+            blocked_breakdown = Some(r.breakdown);
         }
         RemeshJobOp::Tiling => {
             let r = run_tiling(&mut s, params, &mut work)?;
@@ -3255,6 +3509,51 @@ pub fn run_remesh_job(
         provenance.push(source.get(f as usize).copied().unwrap_or(-1));
     }
 
+    let (target_met, unmet_reason) = match params.operation {
+        RemeshJobOp::Simplify => match params.target_faces {
+            None => (true, UnmetTargetReason::None),
+            Some(target) if triangles_after <= target => (true, UnmetTargetReason::None),
+            Some(_) if stopped_by_max_error == Some(true) => (false, UnmetTargetReason::MaxError),
+            Some(_) if clearance_blocked.unwrap_or(0) > 0 => (false, UnmetTargetReason::Clearance),
+            Some(_) if blocked_breakdown.is_some_and(|b| b.has_any_constraint()) => {
+                (false, UnmetTargetReason::FeatureConstraints)
+            }
+            Some(_)
+                if blocked_breakdown.is_some_and(|b| {
+                    b.max_aspect > 0 || b.max_valence > 0 || b.foldover > 0 || b.link_condition > 0
+                }) =>
+            {
+                (false, UnmetTargetReason::QualityGuards)
+            }
+            Some(_) => (false, UnmetTargetReason::NoCollapsibleEdges),
+        },
+        RemeshJobOp::Isotropic => {
+            let met = edges_in_range.is_none_or(|r| r >= 0.999);
+            let reason = if met {
+                UnmetTargetReason::None
+            } else if clearance_blocked.unwrap_or(0) > 0 {
+                UnmetTargetReason::Clearance
+            } else if normal_flips_prevented.unwrap_or(0) > 0 {
+                UnmetTargetReason::QualityGuards
+            } else if iterations.unwrap_or(0) >= params.iterations.unwrap_or(1) {
+                UnmetTargetReason::IterationCap
+            } else {
+                UnmetTargetReason::FeatureConstraints
+            };
+            (met, reason)
+        }
+        RemeshJobOp::Tiling => {
+            if clearance_blocked.unwrap_or(0) > 0
+                && flips.unwrap_or(0) == 0
+                && collapses.unwrap_or(0) == 0
+            {
+                (false, UnmetTargetReason::Clearance)
+            } else {
+                (true, UnmetTargetReason::None)
+            }
+        }
+    };
+
     Ok(RemeshJobOutput {
         mesh: out,
         provenance,
@@ -3267,6 +3566,9 @@ pub fn run_remesh_job(
             clearance_blocked,
             last_collapse_error,
             stopped_by_max_error,
+            target_met,
+            unmet_reason,
+            blocked_breakdown,
             splits,
             flips,
             iterations,

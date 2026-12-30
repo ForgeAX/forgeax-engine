@@ -37,7 +37,7 @@ function groupsForTier(tier: RenderQualityLevel): RenderQualityGroups {
   };
 }
 
-it('activates tier-driven default AA (high->TSR, medium Forward->MSAA+FXAA, low->NONE) when Camera omits antialias', async () => {
+it('activates tier-driven default AA (high->TemporalUpscaler, medium Forward->MSAA+FXAA, low->NONE) when Camera omits antialias', async () => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const width = 64;
   const height = 64;
@@ -126,19 +126,19 @@ it('activates tier-driven default AA (high->TSR, medium Forward->MSAA+FXAA, low-
       return { extracted, passes, features, graph };
     }
 
-    // 1. High tier -> automatically activates kernel.tsr
+    // 1. High tier -> automatically activates kernel.temporalUpscaler
     const high = await renderWithProfile('high', 'forward');
     expect(high.extracted?.sampleCount).toBeUndefined();
     expect(high.extracted?.fxaa).toBe(false);
-    expect(high.features.find((f) => f.name === 'kernel.tsr')?.enabled).toBe(true);
-    expect(high.passes.some((p) => p.includes('tsr'))).toBe(true);
+    expect(high.features.find((f) => f.name === 'kernel.temporalUpscaler')?.enabled).toBe(true);
+    expect(high.passes.some((p) => p.includes('temporal-upscaler'))).toBe(true);
 
     // 2. Medium Forward -> automatically activates 4x MSAA + FXAA (sampleCount === 4 && fxaa === true)
     const medium = await renderWithProfile('medium', 'forward');
     expect(medium.extracted?.sampleCount).toBe(4);
     expect(medium.extracted?.fxaa).toBe(true);
-    expect(medium.features.find((f) => f.name === 'kernel.tsr')?.enabled).toBe(false);
-    expect(medium.passes.some((p) => p.includes('tsr'))).toBe(false);
+    expect(medium.features.find((f) => f.name === 'kernel.temporalUpscaler')?.enabled).toBe(false);
+    expect(medium.passes.some((p) => p.includes('temporal-upscaler'))).toBe(false);
     expect(medium.passes).toContain('standard-grade');
     expect(medium.passes).toContain('standard-final');
     expect(medium.graph?.resources?.some((r) => r.sampleCount === 4)).toBe(true);
@@ -147,10 +147,12 @@ it('activates tier-driven default AA (high->TSR, medium Forward->MSAA+FXAA, low-
     const low = await renderWithProfile('low', 'forward');
     expect(low.extracted?.sampleCount).toBeUndefined();
     expect(low.extracted?.fxaa).toBe(false);
-    expect(low.features.find((f) => f.name === 'kernel.tsr')?.enabled).toBe(false);
+    expect(low.features.find((f) => f.name === 'kernel.temporalUpscaler')?.enabled).toBe(false);
     expect(low.passes).not.toContain('standard-final');
     expect(
-      low.passes.some((p) => p.includes('tsr') || p.includes('taa') || p.includes('fxaa')),
+      low.passes.some(
+        (p) => p.includes('temporal-upscaler') || p.includes('taa') || p.includes('fxaa'),
+      ),
     ).toBe(false);
     expect(low.graph?.resources?.some((r) => r.sampleCount === 4)).toBe(false);
 
@@ -159,8 +161,10 @@ it('activates tier-driven default AA (high->TSR, medium Forward->MSAA+FXAA, low-
     const override = await renderWithProfile('high', 'forward');
     expect(override.extracted?.sampleCount).toBeUndefined();
     expect(override.extracted?.fxaa).toBe(false);
-    expect(override.features.find((f) => f.name === 'kernel.tsr')?.enabled).toBe(false);
-    expect(override.passes.some((p) => p.includes('tsr'))).toBe(false);
+    expect(override.features.find((f) => f.name === 'kernel.temporalUpscaler')?.enabled).toBe(
+      false,
+    );
+    expect(override.passes.some((p) => p.includes('temporal-upscaler'))).toBe(false);
 
     expect(await native.popErrorScope()).toBeNull();
   } finally {

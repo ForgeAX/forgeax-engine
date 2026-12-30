@@ -1,20 +1,20 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { registerPhysicalMaterialWgsl } from '@forgeax/engine-shader/physical-material-registry';
-import { PHYSICAL_ANISOTROPY_WGSL } from '@forgeax/engine-shader/srp-physical-anisotropy';
-import { PHYSICAL_CLEARCOAT_WGSL } from '@forgeax/engine-shader/srp-physical-clearcoat';
+import { PHYSICAL_ANISOTROPY_WGSL } from '@forgeax/engine-shader/feature-physical-anisotropy';
+import { PHYSICAL_CLEARCOAT_WGSL } from '@forgeax/engine-shader/feature-physical-clearcoat';
 import {
   EYE_SHADING_WGSL,
   HAIR_SHADING_WGSL,
   PHYSICAL_CLOTH_WGSL,
   PREINTEGRATED_SKIN_WGSL,
   SUBSURFACE_SHADING_WGSL,
-} from '@forgeax/engine-shader/srp-physical-hair-eye-cloth';
-import { PHYSICAL_IRIDESCENCE_WGSL } from '@forgeax/engine-shader/srp-physical-iridescence';
-import { PHYSICAL_SHEEN_WGSL } from '@forgeax/engine-shader/srp-physical-sheen';
+} from '@forgeax/engine-shader/feature-physical-hair-eye-cloth';
+import { PHYSICAL_IRIDESCENCE_WGSL } from '@forgeax/engine-shader/feature-physical-iridescence';
+import { PHYSICAL_SHEEN_WGSL } from '@forgeax/engine-shader/feature-physical-sheen';
 import {
   STANDARD_TRANSMISSION_WGSL,
   THIN_TRANSLUCENT_WGSL,
-} from '@forgeax/engine-shader/srp-physical-transmission';
+} from '@forgeax/engine-shader/feature-physical-transmission';
+import { registerPhysicalMaterialWgsl } from '@forgeax/engine-shader/physical-material-registry';
 import type {} from '../graph/render-plugin-host.js';
 
 export const clearcoatMaterialPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

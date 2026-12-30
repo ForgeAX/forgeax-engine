@@ -80,7 +80,7 @@ it('binds only the stock Surface textures in both Deferred GBuffer formats and d
       { rhi: recorder.backend.rhi },
       {
         shaderManifestUrl: shaderPublicationUrl(
-          await buildEngineShaderTemplateManifest({ hdrpSsao: false }),
+          await buildEngineShaderTemplateManifest({ screenSsao: false }),
         ),
       },
     ),

@@ -10,7 +10,7 @@ use crate::ops::bevel_full::BevelError;
 use crate::uv::fxem::{decode_fxem, encode_corner_uvs};
 use crate::uv::sparse_full::WorkBudget;
 use crate::uv::unwrap_full::{
-    bounds_of, channel_islands, density_dispersion, metrics_of, orientation, rotate_into,
+    bounds_of, channel_islands_faces, density_dispersion, metrics_of, orientation, rotate_into,
     samples_of, straight_orientation, world_up, Island, TriangleSample, Uv, UP_STRENGTH,
 };
 
@@ -149,6 +149,23 @@ pub struct PackJobOutput {
     pub metrics_json: String,
     pub texels_per_meter: f64,
     pub work_spent: f64,
+}
+
+pub struct PackMeshOutput {
+    pub face_island: Vec<i32>,
+    pub placements: Vec<UvPlacement>,
+    pub metrics_json: String,
+    pub texels_per_meter: f64,
+    pub work_spent: f64,
+}
+
+struct PackCoreResult {
+    writes: Vec<Vec<(i32, Uv)>>,
+    face_island: Vec<i32>,
+    placements: Vec<UvPlacement>,
+    metrics_json: String,
+    texels_per_meter: f64,
+    work_spent: f64,
 }
 
 // ---- Mirror pairing (mirror-pairing.ts) ----------------------------------------------------
@@ -662,7 +679,6 @@ struct PackIsland {
     id: usize,
     input: usize,
     island: Island,
-    face_island: usize,
     uv: Vec<Uv>,
     size: Uv,
     group: usize,
@@ -1599,18 +1615,20 @@ fn plan_tiles(params: &PackJobParams, all: &mut [PackIsland]) -> Result<Option<T
     }))
 }
 
-pub fn run_pack_job_full(
-    fxem_inputs: &[&[u8]],
+fn pack_with_optional_tight(
+    meshes: &[&EditMesh],
+    faces_opt: Option<&[i32]>,
+    channel: CornerChannelKind,
     params: &PackJobParams,
     work: &mut WorkBudget,
-) -> Result<PackJobOutput, BevelError> {
-    check_pack_params(params, fxem_inputs.len())?;
-    let base = pack_core(fxem_inputs, params, work, false)?;
+) -> Result<PackCoreResult, BevelError> {
+    check_pack_params(params, meshes.len())?;
+    let base = pack_core(meshes, faces_opt, channel, params, work, false)?;
     if params.fill != Some(PackFill::Tight) {
         return Ok(base);
     }
     let mut part = work.slice((work.budget - work.units) * TIGHT_SHARE);
-    let tight = pack_core(fxem_inputs, params, &mut part, true);
+    let tight = pack_core(meshes, faces_opt, channel, params, &mut part, true);
     work.absorb(&part);
     if let Some(ref e) = work.failed {
         return Err(e.clone());
@@ -1629,6 +1647,73 @@ pub fn run_pack_job_full(
     }
 }
 
+/// Pack UV islands of one or more meshes directly in-place on `channel` (zero FXEM round-trip).
+pub fn run_pack_meshes_full(
+    meshes: &mut [&mut EditMesh],
+    faces_opt: Option<&[i32]>,
+    channel: CornerChannelKind,
+    params: &PackJobParams,
+    work: &mut WorkBudget,
+) -> Result<PackMeshOutput, BevelError> {
+    let result = {
+        let refs: Vec<&EditMesh> = meshes.iter().map(|m| &**m).collect();
+        pack_with_optional_tight(&refs, faces_opt, channel, params, work)?
+    };
+    for (mesh, writes) in meshes.iter_mut().zip(result.writes.into_iter()) {
+        for (h, uv) in writes {
+            mesh.set_corner(channel, h, &[uv[0] as f32, uv[1] as f32]);
+        }
+    }
+    Ok(PackMeshOutput {
+        face_island: result.face_island,
+        placements: result.placements,
+        metrics_json: result.metrics_json,
+        texels_per_meter: result.texels_per_meter,
+        work_spent: result.work_spent,
+    })
+}
+
+/// Pack UV islands of a single mesh directly in-place on `channel` (zero FXEM round-trip).
+pub fn run_pack_mesh_full(
+    mesh: &mut EditMesh,
+    faces: Option<&[i32]>,
+    channel: CornerChannelKind,
+    params: &PackJobParams,
+    work: &mut WorkBudget,
+) -> Result<PackMeshOutput, BevelError> {
+    run_pack_meshes_full(&mut [mesh], faces, channel, params, work)
+}
+
+pub fn run_pack_job_full(
+    fxem_inputs: &[&[u8]],
+    params: &PackJobParams,
+    work: &mut WorkBudget,
+) -> Result<PackJobOutput, BevelError> {
+    check_pack_params(params, fxem_inputs.len())?;
+    let mut meshes = Vec::with_capacity(fxem_inputs.len());
+    for &bytes in fxem_inputs {
+        meshes.push(decode_fxem(bytes)?);
+    }
+    let refs: Vec<&EditMesh> = meshes.iter().collect();
+    let result = pack_with_optional_tight(&refs, None, CornerChannelKind::Uv0, params, work)?;
+    let mut outputs = Vec::with_capacity(meshes.len());
+    for (mesh, writes) in meshes.iter().zip(result.writes.iter()) {
+        let mut by_half: HashMap<i32, Uv> = HashMap::with_capacity(writes.len());
+        for &(h, uv) in writes {
+            by_half.insert(h, uv);
+        }
+        outputs.push(encode_corner_uvs(mesh, |h| by_half[&h]));
+    }
+    Ok(PackJobOutput {
+        outputs,
+        face_island: result.face_island,
+        placements: result.placements,
+        metrics_json: result.metrics_json,
+        texels_per_meter: result.texels_per_meter,
+        work_spent: result.work_spent,
+    })
+}
+
 fn format_precision(v: f64, sig: usize) -> String {
     if !v.is_finite() || v == 0.0 {
         return format!("{v}");
@@ -1643,23 +1728,23 @@ fn format_precision(v: f64, sig: usize) -> String {
 }
 
 fn pack_core(
-    fxem_inputs: &[&[u8]],
+    meshes: &[&EditMesh],
+    faces_opt: Option<&[i32]>,
+    channel: CornerChannelKind,
     params: &PackJobParams,
     work: &mut WorkBudget,
     tight: bool,
-) -> Result<PackJobOutput, BevelError> {
+) -> Result<PackCoreResult, BevelError> {
     let resolution = params.resolution;
     let padding = params.padding;
     let rotate = params.rotate;
     let normalize = params.normalize;
     let method = params.method;
 
-    let mut meshes: Vec<EditMesh> = Vec::with_capacity(fxem_inputs.len());
-    let mut face_islands: Vec<Vec<i32>> = Vec::with_capacity(fxem_inputs.len());
+    let mut face_islands: Vec<Vec<i32>> = Vec::with_capacity(meshes.len());
     struct RawItem {
         input: usize,
         island: Island,
-        index: usize,
         uv: Vec<Uv>,
         multiplier: f64,
     }
@@ -1680,35 +1765,33 @@ fn pack_core(
         .as_ref()
         .map(|p| p.iter().map(|(t, _)| t.clone()).collect());
 
-    for (input, &bytes) in fxem_inputs.iter().enumerate() {
-        let mesh = decode_fxem(bytes)?;
-        let found = channel_islands(&mesh, CornerChannelKind::Uv0, work)?;
+    for (input, &mesh) in meshes.iter().enumerate() {
+        let local_faces = if meshes.len() == 1 { faces_opt } else { None };
+        let found = channel_islands_faces(mesh, channel, local_faces, work)?;
         let part_ids: Vec<i32> = parts.map_or_else(Vec::new, |ps| {
-            ps.iter().map(|(t, _)| tag_index_of(&mesh, t)).collect()
+            ps.iter().map(|(t, _)| tag_index_of(mesh, t)).collect()
         });
-        for (index, island) in found.islands.into_iter().enumerate() {
+        for island in found.islands.into_iter() {
             let mut uv = vec![[0.0, 0.0]; island.vertex_of.len()];
             for (&h, &k) in &island.element {
-                let v = mesh.corner(CornerChannelKind::Uv0, h).unwrap();
+                let v = mesh.corner(channel, h).unwrap();
                 uv[k] = [v[0] as f64, v[1] as f64];
             }
             let multiplier = match parts {
                 None => 1.0,
                 Some(ps) => {
-                    let p_idx = part_of_faces(&mesh, &island.faces, &part_ids);
+                    let p_idx = part_of_faces(mesh, &island.faces, &part_ids);
                     ps.get(p_idx).map_or(1.0, |x| x.1)
                 }
             };
             raw.push(RawItem {
                 input,
                 island,
-                index,
                 uv,
                 multiplier,
             });
         }
         face_islands.push(found.face_island);
-        meshes.push(mesh);
     }
 
     let mut mean = 1.0;
@@ -1783,7 +1866,6 @@ fn pack_core(
             id,
             input: r.input,
             island: r.island,
-            face_island: r.index,
             uv: r.uv,
             size: [x1, y1],
             group,
@@ -2256,27 +2338,23 @@ fn pack_core(
         final_uv[i] = Some(copied);
     }
 
-    let mut outputs: Vec<Vec<u8>> = Vec::with_capacity(meshes.len());
+    let mut writes: Vec<Vec<(i32, Uv)>> = Vec::with_capacity(meshes.len());
     let mut samples: Vec<TriangleSample> = Vec::new();
-    for (input, mesh) in meshes.iter().enumerate() {
-        let mut by_index: HashMap<usize, usize> = HashMap::new();
+    for (input, &mesh) in meshes.iter().enumerate() {
+        let mut mesh_writes = Vec::new();
         for (i, x) in all.iter().enumerate() {
-            if x.input == input {
-                by_index.insert(x.face_island, i);
+            if x.input != input {
+                continue;
+            }
+            let uv = final_uv[i].as_ref().unwrap();
+            for (&h, &k) in &x.island.element {
+                mesh_writes.push((h, uv[k]));
+            }
+            if x.leader.is_none() {
+                samples.extend(samples_of(mesh, &x.island, uv));
             }
         }
-        let fi = &face_islands[input];
-        let bytes = encode_corner_uvs(mesh, |h| {
-            let f = mesh.h_face[h as usize] as usize;
-            let ai = by_index[&(fi[f] as usize)];
-            final_uv[ai].as_ref().unwrap()[all[ai].island.element[&h]]
-        });
-        outputs.push(bytes);
-        for (i, x) in all.iter().enumerate() {
-            if x.input == input && x.leader.is_none() {
-                samples.extend(samples_of(mesh, &x.island, final_uv[i].as_ref().unwrap()));
-            }
-        }
+        writes.push(mesh_writes);
     }
 
     let mut coverage = 0.0;
@@ -2374,8 +2452,8 @@ fn pack_core(
     }
     let metrics_json = format!("{{{}}}", m_entries.join(","));
 
-    Ok(PackJobOutput {
-        outputs,
+    Ok(PackCoreResult {
+        writes,
         face_island: face_islands.into_iter().next().unwrap_or_default(),
         placements: all_placements,
         metrics_json,

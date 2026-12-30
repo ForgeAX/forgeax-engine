@@ -1,5 +1,5 @@
 // Standard output 3D LUT sampling. The sampler is fixed to clamp and linear.
-// Matches UE PostProcessCombineLUTs.usf: encode linear LDR to sRGB, apply
+// Standard 3D color-grading LUT transform: encode linear LDR to sRGB, apply
 // half-texel inset `(N - 1) / N + 0.5 / N`, sample, and decode back to linear.
 
 struct ColorLutParams {

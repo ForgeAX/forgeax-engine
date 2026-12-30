@@ -8,7 +8,7 @@ export const BASINS = ['ripple', 'shallow'] as const;
 export type Basin = (typeof BASINS)[number];
 export const BASIN_CENTERS = { ripple: -14, shallow: 14 } as const;
 
-/** UE 5.8 WaterAdvanced shallow-water simulation recipe (migrated from retired V2 7-RT recipe). */
+/** Shallow-water simulation recipe (migrated from retired V2 7-RT recipe). */
 export function fluidRecipe(
   _mode?: Basin,
   _resolution = 128,

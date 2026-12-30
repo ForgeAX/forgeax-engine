@@ -46,7 +46,7 @@ struct VolumeParams {
 
 const DIRECT_LIGHT_METADATA_SENTINEL : u32 = 0xffffffffu;
 const DIRECT_LIGHT_TILE_MASK : u32 = 0x3fffffffu;
-// Near-weighted froxel Z distribution (UE 5.9 FroxelGrid.ush spirit): concentrates
+// Near-weighted froxel Z distribution (spirit): concentrates
 // depth slices closer to the camera so near/mid architectural sunbeams do not alias
 // or cut off prematurely while keeping the exact [ray_near, ray_limit] interval.
 const VOLUME_SLICE_EXPONENT : f32 = 1.5;

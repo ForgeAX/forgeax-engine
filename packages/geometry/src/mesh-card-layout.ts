@@ -45,9 +45,8 @@ export function meshCardFailure(reason: string, value: unknown): Result<never, A
 }
 
 /**
- * Offline six-axis, multiple-depth card fitting. UE MeshCardRepresentationUtilities
- * motivates the near-plane visibility constraint and global coverage budget;
- * this bounded implementation does not copy its world-unit defaults.
+ * Offline six-axis, multiple-depth card fitting using near-plane visibility
+ * constraints and a bounded global surface coverage budget.
  */
 export async function buildMeshCardLayout(
   positions: ArrayLike<number>,
@@ -90,7 +89,7 @@ export async function buildMeshCardLayout(
   )
     return meshCardFailure('triangleSidedness must contain one 0 or 1 per indexed triangle', null);
   const sidedness = flags === undefined ? new Uint8Array(triangleCount) : Uint8Array.from(flags);
-  // UE MeshRepresentationCommon derives the foliage fitting hint at one quarter.
+  // Derive the two-sided foliage fitting hint when at least one quarter of triangles are two-sided.
   // Individual hits still use the originating triangle, never this aggregate hint.
   const mostlyTwoSided = sidedness.reduce((sum, value) => sum + value, 0) * 4 >= triangleCount;
   const points: FieldVec3[] = [];

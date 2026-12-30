@@ -283,4 +283,94 @@ describe('P1-01 cause and rootCause preservation across View boundaries', () => 
     assert.equal(command.code, 'spawn-data-unknown-field');
     assert.match(command.detailsText ?? '', /coverageBias/);
   });
+
+  test('R6-1 P1-01 surfaces deepest user exception and source location past plugin wrapper errors', () => {
+    const userError = new Error('R6A_INJECTED_PLAY_FAILURE: simulated startup boom');
+    userError.stack = [
+      'Error: R6A_INJECTED_PLAY_FAILURE: simulated startup boom',
+      '    at http://127.0.0.1:52302/assets/game.ts:18:8',
+      '    at http://127.0.0.1:52302/@vite/client:100:2',
+    ].join('\n');
+    const wrapped = {
+      code: 'view-workspace-provider-failed',
+      expected: 'the root and all required startup descendants to become ACTIVE',
+      hint: 'inspect native dependencies and domain residuals, repair the owner, then start a new session',
+      detail: {
+        cause: {
+          code: 'plugin-module-invalid',
+          hint: 'repair the referenced module and rebuild',
+          detail: {
+            cause: userError,
+          },
+        },
+      },
+    };
+
+    const command = formatWorkspaceCommandError(wrapped);
+    assert.equal(command.code, 'plugin-module-invalid');
+    assert.match(command.description ?? '', /R6A_INJECTED_PLAY_FAILURE/);
+    assert.match(command.description ?? '', /assets\/game\.ts:18:8/);
+    assert.match(command.hint ?? '', /repair the referenced module and rebuild/);
+
+    const alert = formatPlayFailureAlert(wrapped);
+    assert.equal(alert.code, 'plugin-module-invalid');
+    assert.match(alert.reason, /R6A_INJECTED_PLAY_FAILURE/);
+    assert.match(alert.reason, /assets\/game\.ts:18:8/);
+    assert.match(alert.hint ?? '', /repair the referenced module and rebuild/);
+
+    const startupWrapped = {
+      code: 'plugin-startup-failed',
+      hint: 'inspect startup diagnostics',
+      detail: { cause: { code: 'plugin-effect-failed', hint: 'check effect cleanup', detail: { cause: userError } } },
+    };
+    const startupCommand = formatWorkspaceCommandError(startupWrapped);
+    assert.match(startupCommand.description ?? '', /R6A_INJECTED_PLAY_FAILURE/);
+    assert.match(startupCommand.description ?? '', /assets\/game\.ts:18:8/);
+    const startupAlert = formatPlayFailureAlert(startupWrapped);
+    assert.match(startupAlert.reason, /R6A_INJECTED_PLAY_FAILURE/);
+    assert.match(startupAlert.reason, /assets\/game\.ts:18:8/);
+
+    // Real R6-A wire shape: plugin-module-invalid carries a stub `cause` AND the real user error in `detail.cause` with `?forgeax-program-session=...`.
+    const realWireLeaf = {
+      name: 'Error',
+      message: 'R6A_INJECTED_PLAY_FAILURE: simulated startup boom',
+      stack: 'Error: R6A_INJECTED_PLAY_FAILURE: simulated startup boom\n    at http://127.0.0.1:47389/@fs/proj/vc-ue5/assets/game.ts?forgeax-program-session=99b4:18:8',
+    };
+    const realWirePluginErr = {
+      name: 'Error',
+      message: 'Root PluginAsset mount failed: plugin-module-invalid',
+      code: 'plugin-module-invalid',
+      expected: 'a loadable native Cordis export',
+      hint: 'repair the referenced module and rebuild',
+      detail: { cause: realWireLeaf },
+      cause: {
+        code: 'plugin-module-invalid',
+        expected: 'a loadable native Cordis export',
+        hint: 'repair the referenced module and rebuild',
+      },
+    };
+    const realWire = {
+      code: 'view-workspace-provider-failed',
+      expected: 'the root and all required startup descendants to become ACTIVE',
+      detail: {
+        cause: {
+          code: 'plugin-startup-failed',
+          expected: 'the root and all required startup descendants to become ACTIVE',
+          hint: 'inspect native dependencies and domain residuals, repair the owner, then start a new session',
+          detail: { guid: 'forgeax:project-root', reason: 'failed', cleanup: 'completed', cause: realWirePluginErr },
+          cause: realWirePluginErr,
+        },
+      },
+    };
+    const realAlert = formatPlayFailureAlert(realWire);
+    assert.equal(realAlert.code, 'plugin-module-invalid');
+    assert.match(realAlert.reason, /R6A_INJECTED_PLAY_FAILURE: simulated startup boom/);
+    assert.match(realAlert.reason, /assets\/game\.ts:18:8/);
+    assert.match(realAlert.hint ?? '', /repair the referenced module and rebuild/);
+
+    const realCommand = formatWorkspaceCommandError(realWire);
+    assert.equal(realCommand.code, 'plugin-module-invalid');
+    assert.match(realCommand.description ?? '', /R6A_INJECTED_PLAY_FAILURE: simulated startup boom/);
+    assert.match(realCommand.description ?? '', /assets\/game\.ts:18:8/);
+  });
 });

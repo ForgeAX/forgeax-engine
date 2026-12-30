@@ -15,7 +15,7 @@ export function clampAmbientOcclusionIntensity(intensity: number): number {
 
 /**
  * Resolves effective AO quality percentage (`0..100`) from authored quality and scalability ceiling
- * (aligned with UE 5.9.0 `FSSAOHelper::GetAmbientOcclusionQualityRT`).
+ * (aligned with `FSSAOHelper:GetAmbientOcclusionQualityRT`).
  * Negative `maxQuality` enforces `clamp(-maxQuality, 0, 100)`; non-negative caps `quality`.
  */
 export function resolveAmbientOcclusionEffectiveQuality(
@@ -37,7 +37,7 @@ export function resolveAmbientOcclusionEffectiveQuality(
 
 /**
  * Maps effective AO quality (`0..100`) to shader quality permutation `0..4`
- * (aligned with UE 5.9.0 `FSSAOHelper::GetAmbientOcclusionShaderLevel`).
+ * (aligned with `FSSAOHelper:GetAmbientOcclusionShaderLevel`).
  * Default `50` maps to level `2` (2 steps + normal-aware quad blur).
  */
 export function resolveAmbientOcclusionShaderLevel(effectiveQuality: number): 0 | 1 | 2 | 3 | 4 {
@@ -52,7 +52,7 @@ export function resolveAmbientOcclusionShaderLevel(effectiveQuality: number): 0 
 
 /**
  * Computes multi-mip SSAO pass count `0..3` from effective quality and optional level override
- * (aligned with UE 5.9.0 `FSSAOHelper::ComputeAmbientOcclusionPassCount`).
+ * (aligned with `FSSAOHelper:ComputeAmbientOcclusionPassCount`).
  */
 export function resolveAmbientOcclusionPassCount(
   effectiveQuality: number,

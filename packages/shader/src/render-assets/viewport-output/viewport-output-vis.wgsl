@@ -49,23 +49,27 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 
 @group(0) @binding(0) var<uniform> u_vis: VisUniforms;
 @group(0) @binding(1) var t_scene: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: __FX_RTPL_0__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(2) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(2) var t_depth: texture_depth_2d;
+#endif
 @group(0) @binding(3) var t_gbuf_normal: texture_2d<f32>;
 @group(0) @binding(4) var t_gbuf_diffuse: texture_2d<f32>;
 @group(0) @binding(5) var t_gbuf_mr: texture_2d<f32>;
-@group(0) @binding(6) var t_lumen_gi: texture_2d<f32>;
-@group(0) @binding(7) var t_lumen_refl: texture_2d<f32>;
-@group(0) @binding(8) var t_lumen_rough_spec: texture_2d<f32>;
-@group(0) @binding(9) var t_lumen_sp_oct: texture_2d<f32>;
-@group(0) @binding(10) var t_lumen_rc_sh: texture_2d<f32>;
+@group(0) @binding(6) var t_dynamic_gi_gi: texture_2d<f32>;
+@group(0) @binding(7) var t_dynamic_gi_refl: texture_2d<f32>;
+@group(0) @binding(8) var t_dynamic_gi_rough_spec: texture_2d<f32>;
+@group(0) @binding(9) var t_dynamic_gi_sp_oct: texture_2d<f32>;
+@group(0) @binding(10) var t_dynamic_gi_rc_sh: texture_2d<f32>;
 @group(0) @binding(11) var t_scene_velocity: texture_2d<u32>;
-@group(0) @binding(12) var t_lumen_gi_geom: texture_2d<f32>;
+@group(0) @binding(12) var t_dynamic_gi_gi_geom: texture_2d<f32>;
 @group(0) @binding(13) var t_screen_ao: texture_2d<f32>;
 @group(0) @binding(14) var<uniform> u_ae: vec4<f32>;
 @group(0) @binding(15) var<uniform> u_rc: RcParamsUniform;
 @group(0) @binding(16) var<storage, read> rc_indir: array<u32>;
 @group(0) @binding(17) var<storage, read> rc_meta: array<RcProbeMeta>;
-@group(0) @binding(18) var t_lumen_rc_occ: texture_2d<f32>;
+@group(0) @binding(18) var t_dynamic_gi_rc_occ: texture_2d<f32>;
 @group(0) @binding(19) var t_gbuf_emissive: texture_2d<f32>;
 
 fn srgb_ch_to_linear(c: f32) -> f32 {
@@ -206,7 +210,7 @@ fn vis_rc_probe_irr(probe_idx: u32, eval_n: vec3<f32>) -> vec3<f32> {
   let border_res = u_rc.params3.x;
   let oct_uv = vis_equi_area_encode(eval_n);
   let px_center = pc * border_res + vec2<f32>(1.0) + oct_uv * irr_int;
-  return max(vis_load_tile_bilinear(t_lumen_rc_sh, px_center).rgb, vec3<f32>(0.0));
+  return max(vis_load_tile_bilinear(t_dynamic_gi_rc_sh, px_center).rgb, vec3<f32>(0.0));
 }
 
 fn vis_rc_probe_visibility(
@@ -225,7 +229,7 @@ fn vis_rc_probe_visibility(
   let oct_res = f32(u_rc.params0.w);
   let border_res = u_rc.params3.z;
   let oct_uv = vis_equi_area_encode(dir_fp);
-  let occ = vis_load_tile_bilinear(t_lumen_rc_occ, pc * border_res + vec2<f32>(1.0) + oct_uv * oct_res);
+  let occ = vis_load_tile_bilinear(t_dynamic_gi_rc_occ, pc * border_res + vec2<f32>(1.0) + oct_uv * oct_res);
   if (occ.z <= 0.05) {
     return 0.0;
   }
@@ -401,7 +405,7 @@ fn tile_label_char(tile_idx: u32, char_idx: i32) -> u32 {
   }
 }
 
-fn lumen_overview_label_char(tile_idx: u32, char_idx: i32, has_rc: bool) -> u32 {
+fn dynamic_gi_overview_label_char(tile_idx: u32, char_idx: i32, has_rc: bool) -> u32 {
   switch (tile_idx) {
     case 0u: {
       if (char_idx == 0) { return 76u; }
@@ -434,7 +438,7 @@ fn lumen_overview_label_char(tile_idx: u32, char_idx: i32, has_rc: bool) -> u32 
   }
 }
 
-fn lumen_perf_cost_ramp(cost_in: f32) -> vec3<f32> {
+fn dynamic_gi_perf_cost_ramp(cost_in: f32) -> vec3<f32> {
   let t = saturate(cost_in);
   let c0 = vec3<f32>(0.08, 0.56, 0.32); // Low cost: rough Screen Probe reuse
   let c1 = vec3<f32>(0.94, 0.78, 0.14); // Medium cost: glossy transition / adaptive probes
@@ -461,11 +465,11 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     return aces_preview(lit_col * exp_mul);
   }
   if (mode == 14u) {
-    // t_lumen_sp_oct stores uniform screen probes in the top (grid_h * oct_res) rows
+    // t_dynamic_gi_sp_oct stores uniform screen probes in the top (grid_h * oct_res) rows
     // and adaptive overflow probes below them (atlas_h = grid_h + ceil(grid_h / 2)).
     // Map full-screen sample_uv into the screen-aligned uniform probe region so probes
     // fill 100% of the viewport at 1:1 aspect ratio without vertical squashing.
-    let sp_dims = vec2<i32>(textureDimensions(t_lumen_sp_oct, 0));
+    let sp_dims = vec2<i32>(textureDimensions(t_dynamic_gi_sp_oct, 0));
     let scene_dims = vec2<i32>(textureDimensions(t_scene, 0));
     let sp_ds_f = select(16.0, u_vis.cam_z_pad.z, u_vis.cam_z_pad.z > 0.5);
     let sp_ds = max(1, i32(round(sp_ds_f)));
@@ -476,7 +480,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       let uniform_px = sample_uv * vec2<f32>(scene_dims) * (oct_res / f32(sp_ds));
       sp_px = clamp(vec2<i32>(floor(uniform_px)), vec2<i32>(0), sp_dims - vec2<i32>(1));
     }
-    let sp = textureLoad(t_lumen_sp_oct, sp_px, 0);
+    let sp = textureLoad(t_dynamic_gi_sp_oct, sp_px, 0);
     return aces_preview(sp.rgb * inv_pre_exp * exp_mul);
   }
   if (mode == 19u) {
@@ -507,11 +511,15 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     let irr_int = u_rc.params3.w;
     let border_res = u_rc.params3.x;
     let px_center = vec2<f32>(cell) * border_res + vec2<f32>(1.0) + local_uv * irr_int;
-    let irr = max(vis_load_tile_bilinear(t_lumen_rc_sh, px_center).rgb, vec3<f32>(0.0));
+    let irr = max(vis_load_tile_bilinear(t_dynamic_gi_rc_sh, px_center).rgb, vec3<f32>(0.0));
     return aces_preview(irr * 0.18 * exp_mul);
   }
 
-  let d_dims = __FX_RTPL_1__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let d_px = clamp(vec2<i32>(floor(sample_uv * vec2<f32>(d_dims))), vec2<i32>(0), d_dims - vec2<i32>(1));
   let depth = textureLoad(t_depth, d_px, 0);
 
@@ -613,19 +621,19 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
     }
     case 12u: {
       // Preview pre-exposed E / pi on a neutral 18% receiver before the material response.
-      let gi = load_f32_uv(t_lumen_gi, sample_uv);
+      let gi = load_f32_uv(t_dynamic_gi_gi, sample_uv);
       return aces_preview(gi.rgb * inv_pre_exp * 0.18 * exp_mul);
     }
     case 13u: {
       // Display incoming specular radiance at 25% preview reflectance so HDR sky/courtyard highlights do not clip.
-      let refl = load_f32_uv(t_lumen_refl, sample_uv);
-      let rough_spec = load_f32_uv(t_lumen_rough_spec, sample_uv);
+      let refl = load_f32_uv(t_dynamic_gi_refl, sample_uv);
+      let rough_spec = load_f32_uv(t_dynamic_gi_rough_spec, sample_uv);
       let refl_alpha = saturate((0.40 - roughness) / 0.12);
       let combined_refl = mix(rough_spec.rgb, refl.rgb, refl_alpha) * inv_pre_exp;
       return aces_preview(combined_refl * 0.25 * exp_mul);
     }
     case 16u: {
-      let gi_geom = load_f32_uv(t_lumen_gi_geom, sample_uv);
+      let gi_geom = load_f32_uv(t_dynamic_gi_gi_geom, sample_uv);
       let num_frames = floor(max(gi_geom.w, 0.0) / 32.0) * 0.25;
       return gi_history_heatmap(num_frames / 10.0);
     }
@@ -687,11 +695,11 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       return aces_preview(rc_irr.rgb * 0.18 * exp_mul);
     }
     case 21u: {
-      // Mode 21 (lumen-performance-overview): UE 5.9.0 LumenVisualize Performance Overview
+      // Mode 21 (dynamic-gi-performance-overview): DynamicGiVisualize Performance Overview
       // visualizing dedicated reflection ray tier (roughness/metallic) + Screen Probe adaptive/fast-update cost.
       let refl_tier = saturate((0.40 - roughness) / 0.28);
       let mirror_boost = select(0.0, 0.18, roughness <= 0.15 || metallic > 0.75);
-      let gi_geom = load_f32_uv(t_lumen_gi_geom, sample_uv);
+      let gi_geom = load_f32_uv(t_dynamic_gi_gi_geom, sample_uv);
       let num_frames = floor(max(gi_geom.w, 0.0) / 32.0) * 0.25;
       let history_churn = saturate(1.0 - num_frames / 8.0);
       let d_rx = textureLoad(t_depth, clamp(d_px + vec2<i32>(1, 0), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
@@ -699,7 +707,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       let depth_grad = max(abs(depth - d_rx), abs(depth - d_ry)) / max(depth, 1e-4);
       let adaptive_cost = saturate(depth_grad * 12.0) * 0.35 + history_churn * 0.25;
       let total_cost = saturate(refl_tier * 0.62 + mirror_boost + adaptive_cost);
-      let heat = lumen_perf_cost_ramp(total_cost);
+      let heat = dynamic_gi_perf_cost_ramp(total_cost);
       let backdrop = aces_preview(lit_col * exp_mul) * 0.25;
       return mix(backdrop, heat, 0.78);
     }
@@ -715,7 +723,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let screen_px = vec2<i32>(floor(in.pos.xy));
 
   if (mode == 20u) {
-    // Mode 20 (lumen-overview): UE 5.9.0-style 2x2 composite overview
+    // Mode 20 (dynamic-gi-overview): 2x2 composite overview
     // (TL: Lit Scene, TR: Indirect GI, BL: Reflections, BR: Radiance Cache Surface / Screen Probes).
     let grid = vec2<f32>(2.0, 2.0);
     let scaled = in.uv * grid;
@@ -749,7 +757,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let char_idx = tx / 4;
         let gx = tx % 4;
         if (char_idx >= 0 && char_idx < 4 && gx < 3) {
-          let ch = lumen_overview_label_char(tile_idx, char_idx, has_rc);
+          let ch = dynamic_gi_overview_label_char(tile_idx, char_idx, has_rc);
           if (ch != 0u && glyph_pixel(ch, gx, ty)) {
             color = data_to_linear(vec3<f32>(0.96, 0.92, 0.55));
           }

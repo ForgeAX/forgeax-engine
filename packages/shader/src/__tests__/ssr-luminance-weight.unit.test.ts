@@ -38,7 +38,7 @@ function body(source: string, name: string): string {
   return source.slice(start, source.indexOf('\n}\n', start) + 2);
 }
 
-describe('SSR luminance weighting (Unreal SSRTReflections)', () => {
+describe('SSR luminance weighting (standard SSRTReflections)', () => {
   it('weights each ray hit by 1 / (1 + Rec. 709 luminance) before any SSR filter', () => {
     expect(body(trace, 'ssrLuminance')).toContain(`dot(rgb, ${REC709})`);
     expect(taa).toContain(`dot(rgb, ${REC709})`);

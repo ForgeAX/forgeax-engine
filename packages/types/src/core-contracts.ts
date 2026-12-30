@@ -160,7 +160,7 @@ export interface ClothAsset extends DeformableTopologyAnnotations {
   readonly bendEdges?: readonly number[];
   readonly bindings: readonly number[];
   /**
-   * Number of control-triangle influences per display vertex (1..5, UE `ClothNumInfluencesPerVertex`).
+   * Number of control-triangle influences per display vertex (1..5).
    * Omit (or 1) for single-influence bindings (10 floats per vertex).
    * When > 1, `bindings` stores `influencesPerVertex` packed 10-float entries per vertex weighted by `bindingWeights`.
    */

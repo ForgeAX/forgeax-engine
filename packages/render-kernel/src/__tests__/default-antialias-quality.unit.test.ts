@@ -7,7 +7,7 @@ import {
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   applyAmbientOcclusionQuality,
   applyPostProcessQualityBudget,
   CAMERA_EXPOSURE_MODE_AUTO,
@@ -63,8 +63,8 @@ describe('tier-driven default antialiasing (ANTIALIAS_INHERIT)', () => {
     const highFwd = renderProfileForQuality(forward, groupsForTier('high'));
     const highDef = renderProfileForQuality(deferred, groupsForTier('high'));
     const highDirect = renderProfileForQuality(forwardDirect, groupsForTier('high'));
-    expect(highFwd.defaultAntialias).toBe(ANTIALIAS_TSR);
-    expect(highDef.defaultAntialias).toBe(ANTIALIAS_TSR);
+    expect(highFwd.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
+    expect(highDef.defaultAntialias).toBe(ANTIALIAS_TEMPORAL_UPSCALER);
     expect(highDirect.defaultAntialias).toBe(ANTIALIAS_MSAA);
 
     // Medium tier
@@ -84,10 +84,10 @@ describe('tier-driven default antialiasing (ANTIALIAS_INHERIT)', () => {
     expect(lowDirect.defaultAntialias).toBe(ANTIALIAS_NONE);
 
     expect(renderProfileForQuality(deferred, groupsForTier('epic')).defaultAntialias).toBe(
-      ANTIALIAS_TSR,
+      ANTIALIAS_TEMPORAL_UPSCALER,
     );
     expect(renderProfileForQuality(deferred, groupsForTier('cinematic')).defaultAntialias).toBe(
-      ANTIALIAS_TSR,
+      ANTIALIAS_TEMPORAL_UPSCALER,
     );
 
     // Every derived profile passes validateRenderProfile
@@ -161,7 +161,7 @@ describe('tier-driven default antialiasing (ANTIALIAS_INHERIT)', () => {
     const lowProfile = renderProfileForQuality(undefined, groupsForTier('low'));
 
     expect(resolveCameraAntialias(ANTIALIAS_INHERIT, highProfile.defaultAntialias)).toBe(
-      ANTIALIAS_TSR,
+      ANTIALIAS_TEMPORAL_UPSCALER,
     );
     expect(resolveCameraAntialias(ANTIALIAS_INHERIT, mediumForward.defaultAntialias)).toBe(
       ANTIALIAS_MSAA_FXAA,
@@ -533,7 +533,8 @@ describe('5-tier PostProcessQuality scalability & unified auto-exposure calibrat
     const autoDefault = cameraExposureColumns({
       kind: 'auto',
       fallback: 1,
-      rangeEv: [-8, 8],
+      minBrightness: -8,
+      maxBrightness: 8,
       rates: [3, 1],
     });
     expect(autoDefault.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO);
@@ -543,11 +544,32 @@ describe('5-tier PostProcessQuality scalability & unified auto-exposure calibrat
       kind: 'auto',
       fallback: 1,
       compensationEv: 0,
-      rangeEv: [-8, 8],
+      minBrightness: -8,
+      maxBrightness: 8,
       rates: [3, 1],
     });
     expect(autoExplicitZero.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO);
     expect(autoExplicitZero.compensationEv).toBe(0);
+
+    const equalBounds = cameraExposureColumns({
+      kind: 'auto',
+      fallback: 1,
+      minBrightness: 2,
+      maxBrightness: 2,
+      rates: [3, 1],
+    });
+    expect(equalBounds.minBrightness).toBe(2);
+    expect(equalBounds.maxBrightness).toBe(2);
+
+    expect(() =>
+      cameraExposureColumns({
+        kind: 'auto',
+        fallback: 1,
+        minBrightness: 5,
+        maxBrightness: -5,
+        rates: [3, 1],
+      }),
+    ).toThrow(/camera-exposure-invalid/);
   });
 });
 

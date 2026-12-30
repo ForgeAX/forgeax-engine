@@ -303,7 +303,7 @@ export class CloudViewGraph {
     });
   }
 
-  /** SkyAtmosphere.usf uses the original depth witness for both cloud colors.
+  /** uses the original depth witness for both cloud colors.
    * The direct path blends only after AP. VRT reconstruction receives new
    * colors and retains the original depth texture without an extra copy. */
   private aerialPerspective(
@@ -535,7 +535,7 @@ export class CloudViewGraph {
       );
     }
     const mainDepth = builder.view(scene, { aspect: 'depth-only' });
-    // VolumetricCloudRendering.cpp:2738,2952. The per-pixel path runs
+    //. The per-pixel path runs
     // alongside scene composition, using the current scene depth including SLW.
     const aerial = this.lighting.prepareAerial(targets);
     if (plan.layout.mode === 'direct')

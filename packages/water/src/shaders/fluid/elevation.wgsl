@@ -1,5 +1,4 @@
-// SimStage[11]: ExtrapolateRenderHeight (shallow-water body solver:2658-2769; HalfWidth = 2, SmoothingHeightCutoff = 0.50 m, BorderWidth = 2).
-__FX_RTPL_0__
+// Post-simulation render height extrapolation (5x5 wet-neighbor smoothing, cutoff = 0.50 m, border width = 2 cells).
 
 struct FluidCellRenderSample {
   etaM: f32,
@@ -147,7 +146,7 @@ fn fluid_elevation_eval(pRaw: vec2<i32>, dims: vec2<i32>) -> FluidElevationEval 
   let center = fluid_raw_cell_sample(p, dims);
   let cutoffM = max(u.postSim.y, 1.0e-3);
   let isColliderCell = center.isCollider > 1.0 - 1.0e-5;
-  //  shallow-water body solver:2661: IsExtrapCell = !IsBorder && (IsCollider > 1 - 1e-5 || WaterDepth < 1e-5)
+  // Extrapolate collider cells and dry boundary cells from wet neighbors.
   let isExtrapCell = isColliderCell || (center.depthM <= 1.0e-5);
 
   var weightedEtaSum = 0.0;
@@ -159,7 +158,7 @@ fn fluid_elevation_eval(pRaw: vec2<i32>, dims: vec2<i32>) -> FluidElevationEval 
       }
       let np = clamp(p + vec2<i32>(dx, dy), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
       let ns = fluid_raw_cell_sample(np, dims);
-      //  shallow-water body solver:2706: only consider non-collision and wet cells
+      // Only include non-collider wet neighbor cells in the height kernel.
       if (ns.isCollider < 1.0 - 1.0e-5 && ns.depthM > 1.0e-5) {
         let dh = abs(ns.etaM - center.etaM);
         if (isExtrapCell || dh <= cutoffM) {

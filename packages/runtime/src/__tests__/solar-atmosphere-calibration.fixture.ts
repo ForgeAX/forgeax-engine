@@ -312,14 +312,12 @@ export function setAtmosphere(
   entity: EntityHandle,
   strength: number,
   width: number,
-  sunAngularRadius = DISC_RADIUS,
 ): void {
   world
     .set(entity, Atmosphere, {
       ...WAVE1_ATMOSPHERE_PRESET,
       mieScattering: strength * 3.996e-6,
       mieAnisotropy: 1 - width * 0.2,
-      sunAngularRadius,
     })
     .unwrap();
 }

@@ -1,4 +1,9 @@
 
+#ifndef MOTION_BLUR_CONSTANTS
+const MOTION_BLUR_MAX_OBJECTS: u32 = 32u;
+const MOTION_BLUR_TILE_MASK_VEC4_COUNT: u32 = 64u;
+#endif
+
 struct MotionBlurUniform {
   inv_curr_vp: mat4x4<f32>,
   prev_vp: mat4x4<f32>,
@@ -7,11 +12,11 @@ struct MotionBlurUniform {
   // xy: size, zw: invSize
   screen: vec4<f32>,
   // (minU, minV, maxU, maxV) in [0..1] screen UV
-  obj_bounds: array<vec4<f32>, __FX_TPL_0__>,
+  obj_bounds: array<vec4<f32>, MOTION_BLUR_MAX_OBJECTS>,
   // (velU, velV, depthMin, depthMax)
-  obj_vel_depth: array<vec4<f32>, __FX_TPL_1__>,
+  obj_vel_depth: array<vec4<f32>, MOTION_BLUR_MAX_OBJECTS>,
   // 16x16 screen tile classification bitmasks (1 bit per dynamic object, 64 x vec4<u32> = 256 tiles)
-  tile_masks: array<vec4<u32>, __FX_TPL_2__>,
+  tile_masks: array<vec4<u32>, MOTION_BLUR_TILE_MASK_VEC4_COUNT>,
   // Perspective Reverse-Z (finite & infinite): x = p14, y = p10, z = 0.0
   // Orthographic Reverse-Z: x = near, y = far, z = 1.0
   depth_params: vec4<f32>,

@@ -3,7 +3,7 @@ import {
   WGSL_KERNEL_4BGL_PBR_OIT,
   WGSL_KERNEL_UNIFORM_PBR_OIT,
 } from '@forgeax/engine-shader';
-import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '@forgeax/engine-shader/kernel-srp';
+import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync } from '../graph/render-plugin-host.js';
 import {

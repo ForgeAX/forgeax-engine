@@ -10,7 +10,7 @@ import { worldRead } from '@forgeax/engine-ecs/world-read';
 import type { Plugin, TargetCapability } from '@forgeax/engine-plugin/core';
 import {
   ANTIALIAS_NONE,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   appliedOutputColorSpace,
   Camera,
   DEFAULT_STANDARD_PROFILE,
@@ -157,7 +157,7 @@ import {
   readCommittedCameraFacts,
   resolveCameraAntialiasLabel,
   resolveCompatForwardPassState,
-  resolveCompatRasterTsr,
+  resolveCompatRasterTemporalUpscaler,
   type SsrFormatProbeState,
 } from './kernel-compat-inspection';
 import { KernelCompatPublicationReceiver } from './kernel-compat-publication';
@@ -509,6 +509,22 @@ async function prepareBootShaders(
   return compilerReady.ok ? ok(undefined) : err(compilerReady.error as unknown as Error);
 }
 
+async function resolveCompatDecoderContributions(
+  options: Pick<
+    CreateKernelCompatRendererOptions,
+    'assetDecoderContributions' | 'assetDecoderMode'
+  >,
+  hasExternalAssets: boolean,
+): Promise<readonly AssetDecoderContributionRef[] | undefined> {
+  const supplied = options.assetDecoderContributions;
+  if (hasExternalAssets) return supplied;
+  if (supplied !== undefined && options.assetDecoderMode !== 'extend') return supplied;
+  const { defaultAssetDecoderContributions } = await import('./asset-contributions');
+  return supplied === undefined || supplied.length === 0
+    ? defaultAssetDecoderContributions
+    : [...defaultAssetDecoderContributions, ...supplied];
+}
+
 export async function createKernelCompatRenderer(
   canvas: RhiCanvasTarget | null | undefined,
   options: CreateKernelCompatRendererOptions = {},
@@ -537,12 +553,10 @@ export async function createKernelCompatRenderer(
   let publicationReady: Promise<unknown> | undefined;
   const deferPublication = options.bundler?.readShaderManifest !== undefined;
   let publicationSucceeded = !deferPublication;
-  let resolvedDecoderContributions: readonly AssetDecoderContributionRef[] | undefined =
-    options.assetDecoderContributions;
-  if (resolvedDecoderContributions === undefined && effectiveAssets === undefined) {
-    const { defaultAssetDecoderContributions } = await import('./asset-contributions');
-    resolvedDecoderContributions = defaultAssetDecoderContributions;
-  }
+  const resolvedDecoderContributions = await resolveCompatDecoderContributions(
+    options,
+    effectiveAssets !== undefined,
+  );
   if (
     effectiveAssets === undefined &&
     (options.bundler !== undefined || options.publicationSource !== undefined)
@@ -666,10 +680,11 @@ export async function createKernelCompatRenderer(
     );
   const installedFeatures: RenderFeature<unknown>[] = [];
   // On CPU software/fallback WebGPU adapters (SwiftShader, llvmpipe), full multi-pass
-  // TSR compute shaders take seconds per frame; degrade inherited TSR to NONE while
+  // TemporalUpscaler compute shaders take seconds per frame; degrade inherited TemporalUpscaler to NONE while
   // still honoring explicit Camera.antialias choices and full hardware GPU tier defaults.
   const effectiveDefaultAntialias = (): number | undefined =>
-    kernelRenderer.isSoftwareAdapter === true && currentProfile.defaultAntialias === ANTIALIAS_TSR
+    kernelRenderer.isSoftwareAdapter === true &&
+    currentProfile.defaultAntialias === ANTIALIAS_TEMPORAL_UPSCALER
       ? ANTIALIAS_NONE
       : currentProfile.defaultAntialias;
   // Device recovery and live profile changes must publish the same inputs as startup.
@@ -1077,7 +1092,7 @@ export async function createKernelCompatRenderer(
     if (name === 'scene-depth') {
       return [
         'standard-scene-surface-center',
-        'hdrp-depth',
+        'deferred-depth',
         'standard-scene-depth',
         'standard-gbuf-depth',
       ];
@@ -1729,7 +1744,7 @@ export async function createKernelCompatRenderer(
     committedPerFramePassNames = collectExecutedCompatPassNames(committedRaw, {
       gpuDriven: committedGpuDriven,
     });
-    const committedRasterTsr = resolveCompatRasterTsr(
+    const committedRasterTemporalUpscaler = resolveCompatRasterTemporalUpscaler(
       kernelRenderer.kernelDeviceCaps,
       kernelRenderer.backendKind,
     );
@@ -1745,7 +1760,7 @@ export async function createKernelCompatRenderer(
       deviceGeneration,
       committedPassesWithShadow,
       countExplicitlyHiddenEntities(world),
-      committedRasterTsr,
+      committedRasterTemporalUpscaler,
       publicationReceiver?.resolveCameraEntityKey,
     );
   };

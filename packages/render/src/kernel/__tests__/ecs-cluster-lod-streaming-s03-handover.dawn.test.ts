@@ -20,6 +20,7 @@ import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/s
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import { clusterLodStreamingPlugin } from '../../cluster-lod/plugin';
 import { Camera, perspective } from '../../components/camera';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { DirectionalLight, Materials, MeshFilter, MeshRenderer } from '../../index';
@@ -199,7 +200,7 @@ describe.skipIf(SKIP_DAWN)(
     it('keeps 2 in-flight reader frames intact across B eviction, reclaims mesh & physical slot strictly after last reader completes, reuses slot for Asset 2, rejects late C / same-gen old token / late completion callbacks, preserves drawable state on failed replacement & tight GPU budget, and renders Root R first on device recovery', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
-        renderPlugins: [standard3dBrowserPlugin()],
+        renderPlugins: [standard3dBrowserPlugin(), clusterLodStreamingPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,

@@ -19,7 +19,3 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
-
-[profile.wasm-core]
-inherits = "wasm-release"
-opt-level = "z"

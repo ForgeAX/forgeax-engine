@@ -1,5 +1,6 @@
+import { composeWgslModules } from '@forgeax/engine-shader';
 import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import type { KernelAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA32_UINT } from '../dynamic-texture.js';
 import type { KernelError } from '../errors.js';
@@ -59,92 +60,47 @@ export function deformationRasterBindings(bindings: Float32Array, stride = 12) {
   }
   return rows;
 }
-function nodePalette(binding: number, texture: boolean, volume: boolean) {
-  const source = texture
-    ? RENDER_WGSL_ASSETS['deformation/load-vector']
-        .replaceAll('__FX_RTPL_0__', String(binding))
-        .replaceAll(
-          '__FX_RTPL_1__',
-          String(volume ? 'loadVector(i),vec3f(0)' : 'loadVector(i*2u),loadVector(i*2u+1u)'),
-        )
-    : `@group(0) @binding(${binding}) var<storage, read> palette: array<f32>;
-fn loadVector(i:u32) -> vec3f {return vec3f(palette[i],palette[i+1u],palette[i+2u]);}
-fn loadNode(i:u32) -> ControlNode {return ControlNode(${volume ? 'loadVector(i*3u),vec3f(0)' : 'loadVector(i*6u),loadVector(i*6u+3u)'});}`;
-  return RENDER_WGSL_ASSETS['deformation/endpoint']
-    .replaceAll('__FX_RTPL_0__', String(source))
-    .replaceAll(
-      '__FX_RTPL_1__',
-      String(
-        volume
-          ? `
-  let origin = loadNode(ids.x).position;
-  let edges = mat3x3f(loadNode(ids.y).position-origin,loadNode(ids.z).position-origin,loadNode(fourth).position-origin);
-  let t = edges * normalWeights;
-  let n = handedness * cross(t, edges * tangentWeights);
-  var normal = fallbackNormal; var tangent = fallbackTangent;
-  if (dot(n,n)>1e-12 && dot(t,t)>1e-12) {normal=normalize(n); tangent=normalize(t);}
-  return DeformedFrame(origin+edges*positionWeights,normal,tangent);`
-          : `
-  let a = loadNode(ids.x); let b = loadNode(ids.y); let c = loadNode(ids.z);
-  let wb = positionWeights.x; let wc = positionWeights.y; let lift = positionWeights.z;
-  let wa = 1.0 - wb - wc;
-  let nBar = wa * a.normal + wb * b.normal + wc * c.normal;
-  let p = wa * a.position + wb * b.position + wc * c.position + lift * nBar;
-  let e1 = (b.position - a.position) + lift * (b.normal - a.normal);
-  let e2 = (c.position - a.position) + lift * (c.normal - a.normal);
-  let dn = normalWeights - positionWeights;
-  let normal = dn.x * e1 + dn.y * e2 + dn.z * nBar;
-  var n = fallbackNormal;
-  var t = fallbackTangent;
-  if (dot(normal, normal) > 1e-12) {
-    n = normalize(normal);
-    let dt = tangentWeights - positionWeights;
-    let tangent = dt.x * e1 + dt.y * e2 + dt.z * nBar;
-    let projected = tangent - n*dot(n, tangent);
-    if (dot(projected, projected) > 1e-12) { t = normalize(projected); }
-  }
-  return DeformedFrame(p, n, t);`,
-      ),
-    );
-}
 export function deformationComputeShader(volume: boolean, influences = 1) {
   const multi = !volume && influences > 1;
   const stride = multi ? influences * 13 : volume ? 13 : 12;
-  const body = multi
-    ? `
-  var posSum = vec3f(0.0);
-  var nrmSum = vec3f(0.0);
-  var tanSum = vec3f(0.0);
-  let fallbackNormal = current(out+3u);
-  let fallbackTangent = current(out+8u);
-  for (var j: u32 = 0u; j < ${influences}u; j = j + 1u) {
-    let base = i + j * 13u;
-    let w = bindingRows[base + 12u];
-    if (w <= 0.0) { continue; }
-    let frame = reconstruct(vec3u(row(base)), row(base+3u), row(base+6u), row(base+9u), fallbackNormal, fallbackTangent, vertices[out+11u], 0u);
-    posSum = posSum + w * frame.position;
-    nrmSum = nrmSum + w * frame.normal;
-    tanSum = tanSum + w * frame.tangent;
-  }
-  var n = fallbackNormal;
-  var t = fallbackTangent;
-  if (dot(nrmSum, nrmSum) > 1e-12) {
-    n = normalize(nrmSum);
-    let projected = tanSum - n * dot(n, tanSum);
-    if (dot(projected, projected) > 1e-12) { t = normalize(projected); }
-  }
-  store3(out, posSum); store3(out+3u, n); store3(out+8u, t);`
-    : `let frame = reconstruct(vec3u(row(i)), row(i+3u), row(i+6u), row(i+9u), current(out+3u), current(out+8u), vertices[out+11u], ${volume ? 'u32(bindingRows[i+12u])' : '0u'});
-  store3(out, frame.position); store3(out+3u, frame.normal); store3(out+8u, frame.tangent);`;
-  return RENDER_WGSL_ASSETS['deformation/projected']
-    .replaceAll('__FX_RTPL_0__', String(nodePalette(1, false, volume)))
-    .replaceAll('__FX_RTPL_1__', String(stride))
-    .replaceAll('__FX_RTPL_2__', body);
+  return composeWgslModules(
+    [
+      RENDER_WGSL_ASSETS['deformation/load-vector'],
+      RENDER_WGSL_ASSETS['deformation/endpoint'],
+      RENDER_WGSL_ASSETS['deformation/projected'],
+    ],
+    {
+      defines: {
+        DEFORM_PALETTE_TEXTURE: false,
+        DEFORM_VOLUME: volume,
+        DEFORM_MULTI_INFLUENCE: multi,
+      },
+      constants: {
+        DEFORM_BINDING_STRIDE: `${stride}u`,
+        ...(multi ? { DEFORM_INFLUENCE_COUNT: `${influences}u` } : {}),
+      },
+      macros: {
+        DEFORM_PALETTE_BINDING: 1,
+      },
+    },
+  );
 }
 export function deformationRasterShader(volume: boolean) {
-  return RENDER_WGSL_ASSETS['deformation/deform'].replaceAll(
-    '__FX_RTPL_0__',
-    String(nodePalette(0, true, volume)),
+  return composeWgslModules(
+    [
+      RENDER_WGSL_ASSETS['deformation/load-vector'],
+      RENDER_WGSL_ASSETS['deformation/endpoint'],
+      RENDER_WGSL_ASSETS['deformation/deform'],
+    ],
+    {
+      defines: {
+        DEFORM_PALETTE_TEXTURE: true,
+        DEFORM_VOLUME: volume,
+      },
+      macros: {
+        DEFORM_PALETTE_BINDING: 0,
+      },
+    },
   );
 }
 const GPU_TEX_COPY_DST = 0x02,
@@ -977,7 +933,7 @@ export class KernelEcsDeformationSync {
     return rec ? { key: rec.key, hasVertexColors: rec.packedColorSlots !== undefined } : undefined;
   }
 
-  clear(source?: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource): void {
+  clear(source?: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource): void {
     if (source) {
       const rm = (source as { removeMesh?: (k: string) => void }).removeMesh;
       for (const rec of this.records.values()) rm?.call(source, rec.key);
@@ -988,7 +944,7 @@ export class KernelEcsDeformationSync {
 
   private releaseEntity(
     eNum: number,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     setOverride: (eNum: number, key: string | undefined) => void,
     changed: number[],
   ): void {
@@ -1037,7 +993,7 @@ export class KernelEcsDeformationSync {
     meshHandle: number,
     meshRevision: number,
     reg: DeformRegistryLike,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     hooks: KernelDeformationSyncHooks,
   ): DeformedEntityRecord | import('./contracts/inspection-types.js').DeformationRejection {
     if (bindingRevision < 0) return 'binding-asset-unavailable';
@@ -1087,7 +1043,7 @@ export class KernelEcsDeformationSync {
     comp: unknown,
     read: DeformWorldReadLike,
     rec: DeformedEntityRecord,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
   ): boolean {
     const poseRev = read.getFieldValue(entity, comp, 'poseRevision') ?? 0;
     const seq = read.getFieldValue(entity, comp, 'sequence') ?? 0;
@@ -1131,7 +1087,7 @@ export class KernelEcsDeformationSync {
     readonly mRev: number;
     readonly hasConflict: boolean;
     readonly reg: DeformRegistryLike;
-    readonly source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource;
+    readonly source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource;
     readonly hooks: KernelDeformationSyncHooks;
     readonly setOverride: (eNum: number, key: string | undefined) => void;
     readonly changed: number[];
@@ -1183,7 +1139,7 @@ export class KernelEcsDeformationSync {
     world: DeformWorldLike,
     read: DeformWorldReadLike,
     reg: DeformRegistryLike,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     hooks: KernelDeformationSyncHooks,
     kind: 'cloth' | 'flesh',
     comp: unknown,
@@ -1226,7 +1182,7 @@ export class KernelEcsDeformationSync {
 
   private releaseStaleEntities(
     activeSeen: ReadonlySet<number> | undefined,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     setOverride: (eNum: number, key: string | undefined) => void,
     changed: number[] | undefined,
   ): number[] | undefined {
@@ -1257,7 +1213,7 @@ export class KernelEcsDeformationSync {
     world: DeformWorldLike,
     read: DeformWorldReadLike,
     reg: DeformRegistryLike,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     hooks: KernelDeformationSyncHooks,
     kind: 'cloth' | 'flesh',
     comp: unknown,
@@ -1291,7 +1247,7 @@ export class KernelEcsDeformationSync {
   syncDirect(
     rawWorld: unknown,
     rawRead: unknown,
-    source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource,
+    source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource,
     hooks: KernelDeformationSyncHooks,
     hasExternalOverride: (eNum: number) => boolean,
     setOverride: (eNum: number, key: string | undefined) => void,
@@ -1355,7 +1311,7 @@ export class KernelEcsDeformationSync {
   sync(params: {
     readonly world: unknown;
     readonly read: unknown;
-    readonly source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource;
+    readonly source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource;
     readonly hooks: KernelDeformationSyncHooks;
     readonly hasExternalOverride: (eNum: number) => boolean;
     readonly setOverride: (eNum: number, key: string | undefined) => void;

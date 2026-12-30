@@ -1,15 +1,10 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
-__FX_TPL_2__
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
 @group(1) @binding(2) var s_albedo: sampler;
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-__FX_TPL_3__
-__FX_TPL_4__
 
 struct VsOut {
   @invariant @builtin(position) pos: vec4<f32>,

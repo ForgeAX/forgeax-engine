@@ -507,10 +507,10 @@
     "dist",
     "!dist/**/*.map",
     "README.md",
-    "COMPATIBILITY.md",
     "migrations",
     "LICENSE",
-    "LICENSE-THREE"
+    "LICENSE-THREE",
+    "NOTICE"
   ],
   "scripts": {
     "build": "tsup",

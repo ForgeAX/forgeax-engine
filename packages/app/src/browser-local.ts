@@ -10,7 +10,6 @@ import type { Renderer } from '@forgeax/engine-render';
 import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import type { CaptureFrameOptions, RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as engineRuntimeModule from '@forgeax/engine-runtime';
 import { createDevImportTransport, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
@@ -986,7 +985,6 @@ function browserRemoteBridgePlugin(
         world: ctx.world,
         renderer: ctx.renderer,
         assets: ctx.assets,
-        runtimeModule: engineRuntimeModule,
         ...(rhiCapture !== undefined ? { rhiCapture } : {}),
         plugins: pluginProjection,
         simulation: app,

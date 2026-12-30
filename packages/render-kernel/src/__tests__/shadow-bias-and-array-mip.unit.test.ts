@@ -1,4 +1,4 @@
-import { resolveTextureUploadConfig } from '@forgeax/engine-shader/kernel-srp';
+import { resolveTextureUploadConfig } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM_SRGB } from '../dynamic-texture.js';
@@ -136,7 +136,7 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
     expect(s2.shadowIntensity).toBeCloseTo(0.5, 5);
   });
 
-  it('removes receiver-slope shared_overlap compensation and enforces Reverse-Z positive bias + UE 5.8.1 orthonormal aniso TBN + visible-hemisphere normal guard', () => {
+  it('removes receiver-slope shared_overlap compensation and enforces Reverse-Z positive bias + orthonormal aniso TBN + visible-hemisphere normal guard', () => {
     const lightingWgsl = kernelPbrLighting('textureSampleCompareLevel');
     expect(lightingWgsl).toContain('fn decode_light_shadow_params(');
     expect(lightingWgsl).not.toContain('shared_overlap');

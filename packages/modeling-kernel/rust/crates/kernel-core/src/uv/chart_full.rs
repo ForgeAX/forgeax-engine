@@ -398,6 +398,16 @@ pub fn run_chart_job_full(
     params: &ChartJobParams,
     work: &mut WorkBudget,
 ) -> Result<ChartJobOutput, BevelError> {
+    let mesh = decode_fxem(fxem_bytes)?;
+    run_chart_mesh_full(&mesh, params, work)
+}
+
+/// Partition `mesh` into developable UV charts directly without FXEM round-trip.
+pub fn run_chart_mesh_full(
+    mesh: &EditMesh,
+    params: &ChartJobParams,
+    work: &mut WorkBudget,
+) -> Result<ChartJobOutput, BevelError> {
     if params.max_charts < 1 || params.max_charts > 65536 {
         return Err(BevelError {
             code: "model-invalid-argument",
@@ -425,7 +435,6 @@ pub fn run_chart_job_full(
             hint: None,
         });
     }
-    let mesh = decode_fxem(fxem_bytes)?;
     if mesh.face_count() == 0 {
         return Err(BevelError {
             code: "model-precondition",

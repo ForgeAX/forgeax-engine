@@ -11,12 +11,11 @@ pub const SCENE_OBJECT_STRIDE_BYTES: usize = 96; // mat4x4<f32> (64B) + params0 
 pub const SCENE_LIGHT_STRIDE_BYTES: usize = LIGHT_GPU_BYTES;
 /// Single-source-of-truth Group 2 (`bgl_mesh_scene`) descriptor set and canonical WGSL binding tables.
 /// Shared by `Scene4BglState::new` and `spirv_cache::compile_wgsl_to_separate_spirv` so Vulkan
-/// `PASSTHROUGH_SHADERS` SPIR-V `OpDecorate Binding` always matches `wgpu-hal/vulkan` slot packing:
-/// Layouts differ by lighting features. The raw shadow sampler is last in
-/// every family, preserving the existing dense Vulkan descriptor indices.
+/// `PASSTHROUGH_SHADERS` SPIR-V `OpDecorate Binding` always matches `wgpu-hal/vulkan` slot packing.
+/// `wgpu-core::device::bgl::EntryMap::from_entries` sorts all layout entries by ascending WGSL
+/// `binding` before handing them to `wgpu-hal/vulkan`, which assigns dense Vulkan bindings `0..len`
+/// in that sorted order. Every table below MUST stay strictly ascending by binding index.
 pub const MESH_SCENE_GROUP_INDEX: u32 = 2;
-// Appending this sampler keeps all previous Vulkan descriptor indices stable.
-pub const MESH_SCENE_RAW_SHADOW_BINDING: u32 = 28;
 pub const MESH_SCENE_LIGHT_TREE_BINDING: u32 = 14;
 pub const MESH_SCENE_CLUSTER_DATA_BINDING: u32 = 16;
 pub const MESH_SCENE_HZB_BINDING: u32 = 17;
@@ -30,9 +29,10 @@ pub const MESH_SCENE_LTC_LAMBERT_BINDING: u32 = 24;
 pub const MESH_SCENE_LTC_GGX_BINDING: u32 = 25;
 pub const MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING: u32 = 26;
 pub const MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING: u32 = 27;
-/// UE 5.9 `FInstanceSceneData` / `InstancePayloadData` read-only storage buffer (`RandomID` + `PerInstanceCustomData`).
+pub const MESH_SCENE_RAW_SHADOW_BINDING: u32 = 28;
+/// Per-instance payload read-only storage buffer (`random_id` + per-instance custom floats).
 pub const MESH_SCENE_INSTANCE_PAYLOAD_BINDING: u32 = 29;
-/// UE 5.9 3D `IntegratedLightScattering` volumetric fog texture (`forward_extras`, `texture_3d<f32>`).
+/// 3D integrated light-scattering volumetric fog texture (`forward_extras`, `texture_3d<f32>`).
 pub const MESH_SCENE_VOLUMETRIC_FOG_BINDING: u32 = 30;
 pub const REFLECTION_PROBE_TABLE_UNIFORM_BYTES: u64 = 800;
 /// Byte size of `PlanarReflectionUniform` (`mat4x4<f32>` 64B + 3 × `vec4<f32>` 48B = 112B).
@@ -61,8 +61,8 @@ pub const SKY_SH_UNIFORM_BYTES: usize = 112;
 pub const SKYLIGHT_UNIFORM_BYTES: usize = 80;
 pub const MESH_SCENE_BGL_BINDINGS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, MESH_SCENE_INSTANCE_PAYLOAD_BINDING, MESH_SCENE_VOLUMETRIC_FOG_BINDING,
-    MESH_SCENE_RAW_SHADOW_BINDING,
+    26, 27, MESH_SCENE_RAW_SHADOW_BINDING, MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
+    MESH_SCENE_VOLUMETRIC_FOG_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -86,9 +86,9 @@ pub const MESH_SCENE_GROUP2_WGSL_BINDINGS: &[u32] = &[
     MESH_SCENE_LTC_GGX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
+    MESH_SCENE_RAW_SHADOW_BINDING,
     MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
     MESH_SCENE_VOLUMETRIC_FOG_BINDING,
-    MESH_SCENE_RAW_SHADOW_BINDING,
 ];
 pub const MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS: &[u32] = &[
     0,
@@ -107,12 +107,13 @@ pub const MESH_SCENE_GROUP2_BASE_WGSL_BINDINGS: &[u32] = &[
     MESH_SCENE_LTC_GGX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
     MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
-    MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
     MESH_SCENE_RAW_SHADOW_BINDING,
+    MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
 ];
 
-/// Returns the ordered list of Group 2 (`bgl_mesh_scene`) WGSL binding indices active for the
-/// given capability tiers. Shared as SSOT between `mesh_scene_layout_entries` and `spirv_cache`.
+/// Returns the strictly ascending list of Group 2 (`bgl_mesh_scene`) WGSL binding indices active
+/// for the given capability tiers, matching `wgpu-core::device::bgl::EntryMap`'s sorted key order.
+/// Shared as SSOT between `mesh_scene_layout_entries` and `spirv_cache`.
 pub fn mesh_scene_group2_bindings(
     extended_lighting: bool,
     forward_extras: bool,
@@ -146,12 +147,12 @@ pub fn mesh_scene_group2_bindings(
         MESH_SCENE_LTC_GGX_BINDING,
         MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING,
         MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING,
+        MESH_SCENE_RAW_SHADOW_BINDING,
         MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
     ]);
     if forward_extras {
         out.push(MESH_SCENE_VOLUMETRIC_FOG_BINDING);
     }
-    out.push(MESH_SCENE_RAW_SHADOW_BINDING);
     out
 }
 
@@ -441,6 +442,12 @@ pub(crate) fn mesh_scene_layout_entries(
             count: None,
         },
         wgpu::BindGroupLayoutEntry {
+            binding: MESH_SCENE_RAW_SHADOW_BINDING,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
             binding: MESH_SCENE_INSTANCE_PAYLOAD_BINDING,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer {
@@ -463,12 +470,6 @@ pub(crate) fn mesh_scene_layout_entries(
             count: None,
         });
     }
-    entries.push(wgpu::BindGroupLayoutEntry {
-        binding: MESH_SCENE_RAW_SHADOW_BINDING,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-        count: None,
-    });
     entries
 }
 
@@ -1729,15 +1730,25 @@ mod tests {
     }
 
     #[test]
-    fn raw_shadow_slot_follows_every_mesh_scene_layout() {
+    fn mesh_scene_group2_bindings_are_strictly_ascending_for_wgpu_bgl_sorting() {
         for extended in [false, true] {
             for extras in [false, true] {
                 for point in [false, true] {
                     let entries = mesh_scene_layout_entries(extended, extras, point, true);
                     let ids: Vec<_> = entries.iter().map(|entry| entry.binding).collect();
                     assert_eq!(ids, mesh_scene_group2_bindings(extended, extras, point));
-                    assert_eq!(ids.last(), Some(&MESH_SCENE_RAW_SHADOW_BINDING));
-                    assert_eq!(entries.last().unwrap().ty, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering));
+                    assert!(
+                        ids.windows(2).all(|w| w[0] < w[1]),
+                        "Group 2 bindings must be strictly ascending to match wgpu-core EntryMap sorting: {ids:?}"
+                    );
+                    let raw_shadow = entries
+                        .iter()
+                        .find(|entry| entry.binding == MESH_SCENE_RAW_SHADOW_BINDING)
+                        .expect("raw shadow sampler binding must be present");
+                    assert_eq!(
+                        raw_shadow.ty,
+                        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering)
+                    );
                 }
             }
         }

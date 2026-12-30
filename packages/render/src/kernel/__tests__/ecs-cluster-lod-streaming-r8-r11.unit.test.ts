@@ -17,7 +17,7 @@ import {
   type MeshId,
   ok,
 } from '@forgeax/engine-render-kernel';
-import type { BufferId } from '@forgeax/engine-shader/kernel-srp';
+import type { BufferId } from '@forgeax/engine-shader/kernel-frame';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { EcsClusterLodStreamingController } from '../ecs-cluster-lod-streaming';

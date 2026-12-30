@@ -1,5 +1,4 @@
-// SI-metric (m, m/s) & ForgeaX RH Y-up implementation of WaterInfo shaders:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.cpp:136-153, 287-339
+// SI-metric (m, m/s) & ForgeaX RH Y-up WaterInfo orthographic capture, merge, and velocity-blur shaders.
 
 #ifdef WATER_INFO_CAPTURE
 const WATER_INFO_TWO_PI: f32 = 6.283185307179586;
@@ -25,9 +24,8 @@ struct WaterInfoCaptureVsOut {
   @location(1) normalized_flow: vec2<f32>,
 };
 
-//  DrawWaterInfo (VertexColor + VertexInterpolator + Normalize Flow, 0x10fb-0x33f9):
-// Polar PackFlowData (Flow.x = speed / MaxVelocity, Flow.y = heading / TWO_PI) is converted to
-// Cartesian [0, 1]^2 in the vertex shader so triangles straddling 0 / 2*PI never wrap-interpolate.
+// Decodes polar vertex flow (R = speed / maxVelocity, G = heading / TWO_PI) into Cartesian [0, 1]^2
+// in the vertex shader so triangles straddling the 0 / 2*PI seam interpolate linearly without wrap artifacts.
 @vertex
 fn vs_main(input: WaterInfoCaptureVertexInput) -> WaterInfoCaptureVsOut {
   var out: WaterInfoCaptureVsOut;
@@ -76,7 +74,7 @@ struct WaterInfoPassUniforms {
 #ifdef WATER_INFO_FINALIZE
 @group(0) @binding(1) var merged_tex: texture_2d<f32>;
 
-//  WaterInfoFinalize:31-77 (VelocityBlur + Main):
+// Velocity box-blur finalize pass:
 // Dual strict gate: sample_info.z > 0.0 AND decoded water_z > ground_z so dry zero-flow terrain
 // and underground-squashed dilation pixels never dilute shoreline river flow velocity.
 fn eval_water_info_finalize(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
@@ -126,9 +124,8 @@ fn eval_water_info_finalize(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
 @group(0) @binding(2) var water_tex: texture_2d<f32>;
 @group(0) @binding(3) var dilation_tex: texture_2d<f32>;
 
-//  WaterInfoMerge:34-44 (NormalizeHeight):
-// When min_height == max_height (e.g. flat zero-channelDepth lake), values >= min_height map to 1.0
-// while squashed underground dilation heights (< min_height) map to 0.0.
+// Normalizes elevation into [0, 1]. When min_height == max_height (e.g. flat zero-channelDepth lake),
+// values >= min_height map to 1.0 while squashed underground dilation heights (< min_height) map to 0.0.
 fn normalize_height(height: f32, min_height: f32, max_height: f32) -> f32 {
   if (min_height == max_height) {
     return select(0.0, 1.0, height >= min_height);
@@ -136,7 +133,7 @@ fn normalize_height(height: f32, min_height: f32, max_height: f32) -> f32 {
   return clamp((height - min_height) / (max_height - min_height), 0.0, 1.0);
 }
 
-//  WaterInfoMerge:46-109 & WaterInfoRendering.cpp:136-153 (Main):
+// Merges orthographic ground, water-surface, and shoreline-dilation captures into the WaterInfo map.
 fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
   let max_coord = max(size - vec2<i32>(1), vec2<i32>(0));
   let coord = clamp(p, vec2<i32>(0), max_coord);
@@ -154,13 +151,13 @@ fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
   let base_y = u.c.z;
   let capture_span = max(u.c.w, 1.0e-3);
 
-  // WaterInfoMerge:57-58: uncovered pixels map to FarPlane depth -> clamped to GroundZMin.
+  // Uncovered terrain pixels clamp to ground_z_min.
   var ground_z = ground_z_min;
   if (ground_sample.a >= 0.5) {
     ground_z = max(base_y + ground_sample.r * capture_span, ground_z_min);
   }
 
-  // Normalized [0, 1] elevation comparison prevents rgba16float half-ULP lake wipeout (V8-401).
+  // Normalized [0, 1] elevation comparison prevents rgba16float half-ULP precision loss on flat lakes.
   let norm_water_min = (water_z_min - base_y) / capture_span;
   let norm_water_max = (water_z_max - base_y) / capture_span;
 
@@ -176,7 +173,7 @@ fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     (water_sample.a >= 0.5) &&
     (water_sample.r >= norm_water_min - norm_eps);
 
-  // WaterInfoMerge:77-81 & WaterInfoRendering.cpp:152 (DilationOverwriteMinimumDistance = 1.28 m).
+  // Suppress buried water samples when shoreline dilation is present more than dilation_overwrite_minimum_distance (1.28 m) under ground.
   if (has_dilation_data && (raw_water_z + dilation_overwrite_minimum_distance < ground_z)) {
     has_valid_water_data = false;
   }
@@ -190,8 +187,8 @@ fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
   }
 
   if (has_dilation_data) {
-    // WaterInfoMerge:93-96: unconditionally squash dilated water below GroundZ (even when
-    // uncovered terrain defaulted to GroundZMin) so ashore dilation never becomes ghost deep water.
+    // Unconditionally push dilated shoreline water below ground_z (even when uncovered terrain
+    // defaulted to ground_z_min) so ashore dilation never reads as above-ground standing water.
     if (dilated_z > ground_z) {
       dilated_z = ground_z - underground_dilation_depth_offset;
     }
@@ -199,7 +196,7 @@ fn eval_water_info_merge(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, normalized_water_z, normalized_ground_z);
   }
 
-  // WaterInfoMerge:103-108: neither water nor dilation data -> write 0s to RGB and GroundZ to A.
+  // Neither water nor dilation coverage: emit zero velocity/water height and normalized ground elevation.
   return vec4<f32>(0.0, 0.0, 0.0, normalized_ground_z);
 }
 #endif

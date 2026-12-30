@@ -34,7 +34,6 @@ Check out:
 2. Run one of our examples:
     - The Browser UI: `cargo run -rp browser`
     - The Markdown viewer: `cargo run -rp rdme ./README.md`
-    - TodoMVC app: `cargo run -rp todomvc`
     - WGPU texture integration example: `cargo run -rp wgpu_texture`
 
 Other examples are available in the [examples/](./examples/) folder.

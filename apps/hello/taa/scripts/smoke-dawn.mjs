@@ -35,9 +35,16 @@ import { createFeatureEvidence } from './required-evidence.mjs';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
-const temporalMode = process.argv.includes('--tsr') ? 'tsr' : (process.env.SMOKE_TEMPORAL_MODE ?? 'taa');
-if (!['taa', 'tsr'].includes(temporalMode)) throw new Error('SMOKE_TEMPORAL_MODE must be taa or tsr');
-const temporalPasses = temporalMode === 'tsr' ? ['tsr-measure-opaque', 'tsr-analyze', 'tsr-reconstruct'] : ['taa-resolve'];
+const temporalMode = process.argv.includes('--temporal-upscaler')
+  ? 'temporal-upscaler'
+  : (process.env.SMOKE_TEMPORAL_MODE ?? 'taa');
+if (!['taa', 'temporal-upscaler'].includes(temporalMode)) {
+  throw new Error('SMOKE_TEMPORAL_MODE must be taa or temporal-upscaler');
+}
+const temporalPasses =
+  temporalMode === 'temporal-upscaler'
+    ? ['temporal-upscaler-measure-opaque', 'temporal-upscaler-analyze', 'temporal-upscaler-reconstruct']
+    : ['taa-resolve'];
 const here = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(here, '..');
 const timingMode = ['1', 'manual'].includes(process.env.SMOKE_TIMING_MODE ?? '');
@@ -100,7 +107,7 @@ if (!Number.isInteger(requestedFrames) || requestedFrames < 1) {
 // hello-* contract window. Keep shorter fleet hints from silently weakening
 // this carrier's temporal proof.
 const frames = Math.max(requestedFrames, 60);
-const rerunCmd = `pnpm --filter @forgeax/hello-taa ${temporalMode === 'tsr' ? 'smoke:tsr' : 'smoke'}`;
+const rerunCmd = `pnpm --filter @forgeax/hello-taa ${temporalMode === 'temporal-upscaler' ? 'smoke:temporal-upscaler' : 'smoke'}`;
 const sha256File = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const hashVitePayload = (root) => {
   const hash = createHash('sha256');
@@ -385,7 +392,7 @@ async function loadAuthoritativeLut(assetRegistry, lutSidecar) {
 
 function featureExposure(kind) {
   return kind === 'auto'
-    ? { kind: 'auto', fallback: 1, compensationEv: 0, rangeEv: [-8, 8], rates: [3, 1] }
+    ? { kind: 'auto', fallback: 1, compensationEv: 0, minBrightness: -8, maxBrightness: 8, rates: [3, 1] }
     : { kind: 'manual', multiplier: 1 };
 }
 
@@ -448,7 +455,7 @@ function spawnFeatureCamera(world, kind, exposure, lutHandle) {
             colorLutStrength: kind === 'positive-lut' ? 0.75 : 0,
             ...(lutHandle === undefined ? {} : { colorLut: lutHandle }),
           }),
-          antialias: temporalMode === 'tsr' ? render.ANTIALIAS_TSR : render.ANTIALIAS_TAA,
+          antialias: temporalMode === 'temporal-upscaler' ? render.ANTIALIAS_TEMPORAL_UPSCALER : render.ANTIALIAS_TAA,
         },
       },
       { component: render.MotionBlur, data: { shutterAngle: 180, maxRadiusPixels: motionBlurMaxRadiusPixels, sampleCount: motionBlurSampleCount } },
@@ -920,7 +927,7 @@ const camera = world
       component: render.Camera,
       data: {
         ...render.perspective({ fov: Math.PI / 3, aspect: width / height }),
-        antialias: temporalMode === 'tsr' ? render.ANTIALIAS_TSR : render.ANTIALIAS_TAA,
+        antialias: temporalMode === 'temporal-upscaler' ? render.ANTIALIAS_TEMPORAL_UPSCALER : render.ANTIALIAS_TAA,
         ...(visualCase === 'taa-motion-blur-bloom'
           ? {
               tonemap: render.TONEMAP_ACES_FILMIC,
@@ -1560,4 +1567,4 @@ if (failed) {
   process.exit(1);
 }
 console.log(`[smoke] PASS Dawn ${temporalMode.toUpperCase()} + MotionBlur, frames=${framesObserved}, roiEnergy=${centerEnergy.toFixed(6)}`);
-emitSmokeReceipt(temporalMode === 'tsr' ? 'hello-taa/smoke:tsr' : 'hello-taa/smoke', framesObserved);
+emitSmokeReceipt(temporalMode === 'temporal-upscaler' ? 'hello-taa/smoke:temporal-upscaler' : 'hello-taa/smoke', framesObserved);

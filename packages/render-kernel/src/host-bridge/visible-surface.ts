@@ -1,4 +1,4 @@
-import { projectionFar } from '@forgeax/engine-shader/kernel-srp';
+import { projectionFar } from '@forgeax/engine-shader/kernel-frame';
 import { unpackGen, unpackSlot } from '@forgeax/engine-types';
 import {
   type KernelStandardCameraInput,

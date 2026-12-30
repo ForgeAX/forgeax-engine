@@ -3,7 +3,7 @@ export {
   computeMaterialRenderStateBits,
   packMaterialParams,
   packStandardViewTailUniforms,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 import {
   buildCustomShaderAttachments,
@@ -12,6 +12,7 @@ import {
   type CachedMeshRecord,
   computeRectShadowMatrixReverseZ,
   computeSpotShadowMatrixReverseZ,
+  type DynamicGiCustomHitMaterialEntry,
   getCompiledCustomShaderId,
   isDirectionalShadowCaster,
   isSceneShadowCaster,
@@ -30,14 +31,13 @@ import {
   type KernelStandardRenderObjectInput,
   type KernelStandardSceneStats,
   type KernelStandardSubmeshInput,
-  type LumenCustomHitMaterialEntry,
   type PlanarPrefilterMipGenDesc,
   SINGLE_WEIGHT_VERTEX_BYTES,
   type StandardRendererPassHost,
   stripUnsupportedForwardExtrasWgsl,
   stripUnsupportedPointShadowCubeArrayWgsl,
   supportsSplitUpload,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type {
   FrameSubmitReceipt,
   KernelAssetApi,
@@ -250,14 +250,14 @@ export function requiresSynchronousReadback(input: KernelStandardCompositeFrameI
   );
 }
 
-export function resolveWaterSlwLumenPrepassKey(
+export function resolveWaterSlwDynamicGiPrepassKey(
   customShaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
 ): KernelResourceKey | undefined {
-  if (customShaders.has('ecs.water:slw-lumen-prepass-4bgl')) {
-    return 'ecs.water:slw-lumen-prepass-4bgl';
+  if (customShaders.has('ecs.water:slw-dynamic-gi-prepass-4bgl')) {
+    return 'ecs.water:slw-dynamic-gi-prepass-4bgl';
   }
-  return customShaders.has('ecs.water:slw-lumen-prepass-4bgl-compact')
-    ? 'ecs.water:slw-lumen-prepass-4bgl-compact'
+  return customShaders.has('ecs.water:slw-dynamic-gi-prepass-4bgl-compact')
+    ? 'ecs.water:slw-dynamic-gi-prepass-4bgl-compact'
     : undefined;
 }
 
@@ -269,8 +269,8 @@ export function assignCustomPassFrameFields(
     customGBufferQueues: KernelStandardPipelineFrame['customGBufferQueues'];
     customCardCaptureQueues: KernelStandardPipelineFrame['customCardCaptureQueues'];
     customHitEvalMaterials: KernelStandardPipelineFrame['customHitEvalMaterials'];
-    waterSlwLumenPrepassShaderKey: KernelResourceKey | undefined;
-    waterSlwLumenPrepassShaderId: ShaderProgramId | undefined;
+    waterSlwDynamicGiPrepassShaderKey: KernelResourceKey | undefined;
+    waterSlwDynamicGiPrepassShaderId: ShaderProgramId | undefined;
   },
   host: Pick<
     StandardRendererPassHost,
@@ -280,8 +280,8 @@ export function assignCustomPassFrameFields(
     | 'customGBufferQueueList'
     | 'customCardCaptureQueueList'
     | 'customHitEvalMaterials'
-    | 'waterSlwLumenPrepassShaderKey'
-    | 'waterSlwLumenPrepassShaderId'
+    | 'waterSlwDynamicGiPrepassShaderKey'
+    | 'waterSlwDynamicGiPrepassShaderId'
   >,
 ): void {
   out.resolveShaderForPass = host.resolveShaderForPass;
@@ -290,8 +290,8 @@ export function assignCustomPassFrameFields(
   out.customGBufferQueues = host.customGBufferQueueList;
   out.customCardCaptureQueues = host.customCardCaptureQueueList;
   out.customHitEvalMaterials = host.customHitEvalMaterials;
-  out.waterSlwLumenPrepassShaderKey = host.waterSlwLumenPrepassShaderKey;
-  out.waterSlwLumenPrepassShaderId = host.waterSlwLumenPrepassShaderId;
+  out.waterSlwDynamicGiPrepassShaderKey = host.waterSlwDynamicGiPrepassShaderKey;
+  out.waterSlwDynamicGiPrepassShaderId = host.waterSlwDynamicGiPrepassShaderId;
 }
 
 export function removeDerivedCustomShaders(
@@ -342,8 +342,8 @@ export function upsertCustomSlwDeferredQueue(
 export function buildCustomHitEvalMaterials(
   materials: ReadonlyMap<KernelResourceKey, CachedMaterialRecord>,
   shaders: ReadonlyMap<KernelResourceKey, CachedCustomShaderRecord>,
-): readonly LumenCustomHitMaterialEntry[] {
-  const out: LumenCustomHitMaterialEntry[] = [];
+): readonly DynamicGiCustomHitMaterialEntry[] {
+  const out: DynamicGiCustomHitMaterialEntry[] = [];
   const emptyExtra = [] as const;
   for (const mat of materials.values()) {
     const hitKey = mat.input.customRtHitEvalShaderKey;
@@ -817,10 +817,10 @@ export class StandardShadowBoundsCoordinator {
   private readonly rootObjects: KernelSceneObjects;
   private readonly sceneSources: ReadonlyMap<
     KernelResourceKey,
-    import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
+    import('@forgeax/engine-shader/kernel-frame').KernelSceneSource
   >;
   private readonly getVsm: () =>
-    | import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState
+    | import('@forgeax/engine-shader/feature-vsm').RendererVirtualShadowMapState
     | undefined;
 
   private readonly handleSceneObjectsCleared = (objects: KernelSceneObjects): void => {
@@ -836,10 +836,10 @@ export class StandardShadowBoundsCoordinator {
     rootObjects: KernelSceneObjects,
     sceneSources: ReadonlyMap<
       KernelResourceKey,
-      import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
+      import('@forgeax/engine-shader/kernel-frame').KernelSceneSource
     >,
     getVsm: () =>
-      | import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState
+      | import('@forgeax/engine-shader/feature-vsm').RendererVirtualShadowMapState
       | undefined,
   ) {
     this.rootObjects = rootObjects;
@@ -858,7 +858,7 @@ export class StandardShadowBoundsCoordinator {
     return undefined;
   }
 
-  attachSceneSource(source: import('@forgeax/engine-shader/kernel-srp').KernelSceneSource): void {
+  attachSceneSource(source: import('@forgeax/engine-shader/kernel-frame').KernelSceneSource): void {
     source.internalObjects.setBeforeClearShadowCastersHook(this.handleSceneObjectsCleared);
   }
 
@@ -898,23 +898,34 @@ export class StandardShadowBoundsCoordinator {
 export function bindStandardSlotSubsystems(
   slots: import('../graph/render-plugin-host.js').RenderPluginSlotRegistry,
   host: Parameters<
-    import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState['bindHost']
-  >[0] & {
-    readonly sceneSources: ReadonlyMap<
-      string,
-      import('@forgeax/engine-shader/kernel-srp').KernelSceneSource
-    >;
-  },
+    import('@forgeax/engine-shader/feature-vsm').RendererVirtualShadowMapState['bindHost']
+  >[0] &
+    Parameters<
+      import('@forgeax/engine-shader/feature-cluster-lod').RendererClusterLodState['bindHost']
+    >[0] & {
+      readonly sceneSources: ReadonlyMap<
+        string,
+        import('@forgeax/engine-shader/kernel-frame').KernelSceneSource
+      >;
+    },
   kernel: import('../contract.js').RenderKernelExecutionTarget,
   assets: KernelAssetApi,
 ): {
-  vis?: import('@forgeax/engine-shader/srp-vis-buffer').VisibilityBufferController | undefined;
-  vsm?: import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState | undefined;
+  clusterLod?:
+    | import('@forgeax/engine-shader/feature-cluster-lod').RendererClusterLodState
+    | undefined;
+  vis?: import('@forgeax/engine-shader/feature-vis-buffer').VisibilityBufferController | undefined;
+  vsm?: import('@forgeax/engine-shader/feature-vsm').RendererVirtualShadowMapState | undefined;
   readonly shadowBounds: StandardShadowBoundsCoordinator;
 } {
   const subs: {
-    vis?: import('@forgeax/engine-shader/srp-vis-buffer').VisibilityBufferController | undefined;
-    vsm?: import('@forgeax/engine-shader/srp-vsm').RendererVirtualShadowMapState | undefined;
+    clusterLod?:
+      | import('@forgeax/engine-shader/feature-cluster-lod').RendererClusterLodState
+      | undefined;
+    vis?:
+      | import('@forgeax/engine-shader/feature-vis-buffer').VisibilityBufferController
+      | undefined;
+    vsm?: import('@forgeax/engine-shader/feature-vsm').RendererVirtualShadowMapState | undefined;
     shadowBounds: StandardShadowBoundsCoordinator;
   } = {
     shadowBounds: undefined as unknown as StandardShadowBoundsCoordinator,
@@ -924,6 +935,13 @@ export function bindStandardSlotSubsystems(
     host.sceneSources,
     () => subs.vsm,
   );
+  slots.onSlotRegistered('cluster-lod', () => {
+    if (subs.clusterLod !== undefined) return;
+    const s = slots.get('cluster-lod')?.createRendererState?.(kernel, assets, host.supportsGpu);
+    if (s === undefined) return;
+    s.bindHost(host);
+    subs.clusterLod = s;
+  });
   slots.onSlotRegistered('vis-buffer', () => {
     subs.vis ??= slots.get('vis-buffer')?.createController?.(kernel, assets);
   });
@@ -970,7 +988,13 @@ export function hasTemporalNamedFeature(
 ): boolean {
   for (let i = 0; i < features.length; i++) {
     const name = features[i]?.name;
-    if (name !== undefined && (name.includes('taa') || name.includes('tsr'))) return true;
+    if (
+      name !== undefined &&
+      (name.includes('taa') ||
+        name.includes('temporalUpscaler') ||
+        name.includes('temporal-upscaler'))
+    )
+      return true;
   }
   return false;
 }

@@ -52,7 +52,7 @@ function halfToFloat(bits: number): number {
 }
 
 /**
- * Stage-2 `SampleFluidSimulation` `NormalRT` (`rgba16float`) layout:
+ * Stage-2 shallow-water `NormalRT` (`rgba16float`) layout:
  *   R (+0) = Normal.x, G (+1) = Normal.z, B (+2) = Height_m, A (+3) = Foam.
  */
 function measure(pixels: Uint8Array) {
@@ -594,7 +594,7 @@ describe('water fluid shallow-water simulation [dawn]', () => {
       const report = JSON.stringify({ wave, moved, dry });
       expect(wave, report).toBeGreaterThan(0.01);
       expect(moved, report).toBeGreaterThan(0.01);
-      //  SimStage[11] 5x5 wet-to-dry edge extrapolation permits a small bounded apron (< 5% of moved wave).
+      // Post-simulation 5x5 wet-to-dry edge extrapolation permits a small bounded apron (< 5% of moved wave).
       expect(dry, report).toBeLessThan(0.05);
       expect(dry, report).toBeLessThan(moved * 0.1);
     } finally {

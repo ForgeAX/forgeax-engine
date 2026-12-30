@@ -1,9 +1,6 @@
-// SI-metric (m) & ForgeaX RH Y-up implementation of Grid2D_OceanPatch Stage 3:
-//   (OceanSurfaceEmitter_2, GPUComputeScript_7 Shader #6 @ 0x2cf2fe: ScratchModule005,
-//    OceanDomainSize = 150.0 cm -> 1.50 m, CustomHlslB657D280B174DC3F332FED5A4F96FBF5ED5E2089)
-// - Stores ForgeaX RH Y-up (NormalYUp.x, NormalYUp.y, NormalYUp.z, Height_m) into mipmapped rgba16float
-//   OceanNormalRT so water-advanced-sampling.wgsl::oceanPatchSample -> (Normal.x, Normal.z, Normal.y, Height_m)
-//   and water-surface.wgsl:434 reconstruct exact Y-up surface normals without axis inversion.
+// SI-metric (m) & ForgeaX RH Y-up spectral ocean FFT Stage 3 (spatial height -> normal + height map):
+// Stores ForgeaX RH Y-up (normal.x, normal.y, normal.z, heightM) into mipmapped rgba16float
+// OceanNormalRT so water-advanced-sampling.wgsl and water-surface.wgsl reconstruct Y-up normals directly.
 
 const MAX_F16_SAFE_MAGNITUDE: f32 = 65500.0;
 
@@ -54,9 +51,9 @@ fn cs_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let h_right = sanitize_f16_scalar(spatial_field_in[iy * num_cells_x + x_right].x);
   let h_up = sanitize_f16_scalar(spatial_field_in[y_up * num_cells_x + ix].x);
 
-  //  ScratchModule005 (@ 0x24f6b1, 0x2cbc3d): dx = OceanDomainSize / NumCellsX (1.50 m / 512).
-  // Normalized cross((dx, 0, h_right - h), (0, dx, h_up - h)) mapped to ForgeaX RH Y-up:
-  // T_z(0, h_up - h, dx) x T_x(dx, h_right - h, 0) = dx^2 * (-(h_right - h)/dx, +1, -(h_up - h)/dx).
+  // Forward-difference grid spacing dx = normal_domain_size_m / num_cells_x (default 1.50 m / 512).
+  // Cross product of RH Y-up tangents T_z(0, h_up - h, dx) x T_x(dx, h_right - h, 0) yields
+  // normalize(-(h_right - h)/dx, +1, -(h_up - h)/dx).
   let dx_m = max(params.normal_domain_size_m / f32(max(num_cells_x, 1u)), 1.0e-6);
   let slope_x = clamp((h_right - h_here) / dx_m, -MAX_F16_SAFE_MAGNITUDE, MAX_F16_SAFE_MAGNITUDE);
   let slope_z = clamp((h_up - h_here) / dx_m, -MAX_F16_SAFE_MAGNITUDE, MAX_F16_SAFE_MAGNITUDE);

@@ -1,5 +1,5 @@
 {
-  "contentKey": "78926048ccd587b190eeda933d09bda9afb49ae1cdb841962dcf3622c7d31989",
+  "contentKey": "d323fb6e24aef4e56f86e22286fb2dd459f6c591b195fb495bcf12b56f51b9c4",
   "inputHashes": {
     "package.json": "898ca8e6479ec32ef120072dbc800a361bdfa41276c71b127388712074d8228f",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
@@ -8,7 +8,7 @@
     "scripts/native-init.js": "4b48c2123433d6fe079607b7527a12b5b3791be653fd76779ab4c5c814d6c732",
     "scripts/build-declarations.mjs": "12d720d5b612558e670259f51a9c62d0f722b9d28f5040da87779323050fd10c",
     "scripts/build-simd-payload.mjs": "9114047b9b41aba781c64028e1b84e5280cd07351836e5d5bbffc9cff3d4c79e",
-    "scripts/native-tests.Cargo.toml": "f8d74ad9d57a7bf997d483569036d83f919a81935a5af2c33c6409f9a0b9ce3a",
+    "scripts/native-tests.Cargo.toml": "dcbba261666f00ae2fd164bd1b7da1f837b58d0dc5710764c3c1bcbb1ac516ae",
     "scripts/native-tests.Cargo.lock": "50db2486bc3393e27617d248456cfe396605880c253990f7a59853c94ce93582",
     "src/__tests__/contact-point-velocity.native.rs": "295079ce299dfc45645371e12c890f254e793ee4487ee57faa2669db58e32ac5",
     "scripts/bindings.Cargo.toml": "d2543b94b070be992521b92859f6a9ea414471ac3c9baca94990e47fb63fea3e",
@@ -39,12 +39,12 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "cd699f9c9145ab848a343a0c72f3959cfaa9d8dc3ba96aa616387c335592d2ca",
+    "rapier-native.mjs": "91d6d832c841efaacb5a719771f1cb8eaf768d546dc0ca76d36c2fda93c3bde6",
     "rapier-simd.d.mts": "39c971b29a1204ea466e1d0f27de2ef26f2e12f25ffc4e09db8ab2428d817348",
     "rapier-simd.mjs": "c837c38eb275857bda99b7d1f600711a1786520797f3d09a147ca3b3b3e27cc8",
-    "rapier-simd.wasm": "c5b5c1e8e0a459e31ce0f904d71f608082b828bb6c087e81c4dd3441bcd55b8a",
+    "rapier-simd.wasm": "dcda046e15f7eebae1263668c5b76f3cb48e5a24daa690dd8a96c3ce82bc5b1f",
     "rapier.d.mts": "0d7a9a475395a957b059163f0cdeb0d704d427465670fa19f9b85c66da2d78c9",
     "rapier.mjs": "01044687fb7236fdf22d5318530f4b8bb87bb717d3d9d3a430faf2bdd0e9e3bc",
-    "rapier.wasm": "91ca08cce9811caa1fe690cd287523068a2bad75e98759109c8d5b7f5d609d6e"
+    "rapier.wasm": "b3a775caf9083f991a4e78ac29dc09b583156d1a5fe66820b3e4982402b1d85e"
   }
 }

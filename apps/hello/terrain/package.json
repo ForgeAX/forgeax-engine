@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "UE-style Landscape foundation with shared grid LOD, Standard layer cooking and real heightfield collision.",
+  "description": "Heightfield terrain foundation with shared grid LOD, Standard layer cooking and real heightfield collision.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",

@@ -1,8 +1,8 @@
-// UE 5.8.1-aligned HWRT Surface Cache Cards 3D visualizer (`surface-cache`,
+// HWRT Surface Cache Cards 3D visualizer (`surface-cache`,
 // `surface-cache-albedo`, `surface-cache-normal`, `surface-cache-emissive`,
 // `surface-cache-direct`, `surface-cache-indirect`, `surface-cache-card-placement`).
 // Traces 1 primary ray per pixel against the scene TLAS to resolve exact `mesh_cards_index`
-// (`inst.tex_slots.w`), then samples `sample_lumen_mesh_cards` and renders UE Pink (1,0,1)
+// (`inst.tex_slots.w`), then samples `sample_dynamic_gi_mesh_cards` and renders Pink (1,0,1)
 // for missing coverage and Yellow (1,1,0) for uncached pages.
 
 enable wgpu_ray_query;
@@ -45,8 +45,6 @@ struct SceneRtTriangle {
   face_t_oct: u32,
   uv_density: f32,
 };
-
-__FX_RTPL_SC_COMMON__
 
 @group(0) @binding(0) var<uniform> u_vis: ScVisUniforms;
 @group(0) @binding(1) var<uniform> u_sc: GpuSurfaceCacheParams;
@@ -192,13 +190,13 @@ fn sc_vis_shade_hit(
     wn = -wn;
   }
 
-  let sample = sample_lumen_mesh_cards(
+  let sample = sample_dynamic_gi_mesh_cards(
     inst.tex_slots.w,
     hit_pos,
     wn,
   );
 
-  // UE exact missing/uncached diagnostics: Pink (1,0,1) missing coverage, Yellow (1,1,0) uncached.
+  // exact missing/uncached diagnostics: Pink (1,0,1) missing coverage, Yellow (1,1,0) uncached.
   if (sample.status == SC_VIS_MISSING) {
     return vec4<f32>(1.0, 0.0, 1.0, 1.0);
   }
@@ -208,7 +206,7 @@ fn sc_vis_shade_hit(
 
   let mode = u32(u_vis.cam_mode.w + 0.5);
   let exp_scale = max(u_vis.params.x, 1e-4);
-  // Note: `sample_lumen_mesh_cards` in `lumen/surface-cache/common.wgsl` already undoes
+  // Note: `sample_dynamic_gi_mesh_cards` in `dynamic-gi/surface-cache/common.wgsl` already undoes
   // `CachedLightingPreExposure` (`* inv_pre_exp`) across emissive, direct_lighting,
   // indirect_lighting, and final_lighting, so modes 0/3/4/5 operate directly on linear luminance.
   if (mode == 1u) {
@@ -230,7 +228,7 @@ fn sc_vis_shade_hit(
     return vec4<f32>(ind / (vec3<f32>(1.0) + ind), 1.0);
   }
   if (mode == 6u) {
-    // UE r.Lumen.Visualize.CardPlacement: per-Card ID pseudo-color + 8x8 Tile + 1x1 Texel + Card border grid.
+    // config parameter: per-Card ID pseudo-color + 8x8 Tile + 1x1 Texel + Card border grid.
     let base_col = sc_vis_card_id_color(sample.best_card_idx);
     let ndotv = saturate(abs(dot(wn, -ray_dir)));
     var col = base_col * (0.45 + 0.55 * ndotv);

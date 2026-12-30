@@ -3,10 +3,10 @@ import {
   type AtmosphereSkyKernelFeatureOptions,
   type AutoExposureKernelFeatureHandle,
   type AutoExposureKernelFeatureOptions,
-  applyTsrJitterToCamera,
+  applyTemporalUpscalerJitterToCamera,
   type CapsuleShadowKernelFeatureHandle,
   type CapsuleShadowKernelFeatureOptions,
-  createTsrCameraJitterScratch,
+  createTemporalUpscalerCameraJitterScratch,
   type DebugDrawBatchSource,
   type DebugDrawKernelFeatureHandle,
   type DebugDrawKernelFeatureOptions,
@@ -15,6 +15,8 @@ import {
   type DepthOfFieldKernelInspection,
   type DepthPyramidKernelFeatureHandle,
   type DepthPyramidKernelFeatureOptions,
+  type DynamicGiKernelFeatureHandle,
+  type DynamicGiKernelFeatureOptions,
   type FroxelVolumetricFogFeatureHandle,
   type FroxelVolumetricFogFeatureOptions,
   type GtaoKernelFeatureHandle,
@@ -27,8 +29,6 @@ import {
   type LightShaftBloomKernelFeatureOptions,
   type LightShaftOcclusionKernelFeatureHandle,
   type LightShaftOcclusionKernelFeatureOptions,
-  type LumenHwrtKernelFeatureHandle,
-  type LumenHwrtKernelFeatureOptions,
   type MorphGeometryKernelFeatureHandle,
   type MorphGeometryKernelFeatureOptions,
   normalizeSceneScale,
@@ -52,10 +52,10 @@ import {
   type SubsurfaceScatterKernelFeatureOptions,
   type TaaKernelFeatureHandle,
   type TaaKernelFeatureOptions,
-  type TsrKernelFeatureHandle,
-  type TsrKernelFeatureOptions,
+  type TemporalUpscalerKernelFeatureHandle,
+  type TemporalUpscalerKernelFeatureOptions,
   temporalMaterialTextureMipBias,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type {
   KernelAssetApi,
   KernelOwnedAssetApi,
@@ -101,7 +101,7 @@ interface TemporalViewParams {
   readonly height: number;
   readonly renderScale: number;
   readonly fixedSceneScale?: boolean | undefined;
-  readonly tsrActive: boolean;
+  readonly temporalUpscalerActive: boolean;
   readonly visActive: boolean;
   readonly isComp: boolean;
   readonly temporalJitterFrame: number;
@@ -111,9 +111,9 @@ interface TemporalViewParams {
   readonly hasCameraPostEffects?: boolean;
 }
 
-export class KernelSrpFeatureSuite {
+export class KernelRenderFeatureSuite {
   readonly ownedFeatureDisposers = new Map<string, () => void>();
-  readonly tsrJitterScratch = createTsrCameraJitterScratch();
+  readonly temporalUpscalerJitterScratch = createTemporalUpscalerCameraJitterScratch();
   historyPool: TemporalHistoryPool | undefined;
   readonly temporalSubmits = new HostTemporalSubmissionTracker();
   private colorLutCache: KernelColorLutCache | undefined;
@@ -124,7 +124,7 @@ export class KernelSrpFeatureSuite {
   ssr: SsrKernelFeatureHandle | undefined;
   smaa: SmaaKernelFeatureHandle | undefined;
   taa: TaaKernelFeatureHandle | undefined;
-  tsr: TsrKernelFeatureHandle | undefined;
+  temporalUpscaler: TemporalUpscalerKernelFeatureHandle | undefined;
   autoExposure: AutoExposureKernelFeatureHandle | undefined;
   volumetricFog: FroxelVolumetricFogFeatureHandle | undefined;
   dof: DepthOfFieldKernelFeatureHandle | undefined;
@@ -142,19 +142,19 @@ export class KernelSrpFeatureSuite {
   depthPyramid: DepthPyramidKernelFeatureHandle | undefined;
   occlusionCull: OcclusionCullKernelFeatureHandle | undefined;
   occlusionPyramidName: string | undefined;
-  lumen: LumenHwrtKernelFeatureHandle | undefined;
+  dynamicGi: DynamicGiKernelFeatureHandle | undefined;
   lastOcclusionStatistics: KernelOcclusionStats | undefined;
-  private lumenActiveFlag = false;
-  get lumenActive(): boolean {
-    if (!this.lumenActiveFlag) return false;
-    const live = this.lumen?.getParams?.();
+  private dynamicGiActiveFlag = false;
+  get dynamicGiActive(): boolean {
+    if (!this.dynamicGiActiveFlag) return false;
+    const live = this.dynamicGi?.getParams?.();
     if (live !== undefined && (live.mode === 'off' || live.giEnabled === false)) return false;
     return true;
   }
-  set lumenActive(value: boolean) {
-    this.lumenActiveFlag = value;
+  set dynamicGiActive(value: boolean) {
+    this.dynamicGiActiveFlag = value;
   }
-  lumenFrameObserved = false;
+  dynamicGiFrameObserved = false;
   projectedDecalEnabled = false;
   readonly gbufferFeatureNames = new Set<string>();
   get requiresGBuffer(): boolean {
@@ -166,7 +166,7 @@ export class KernelSrpFeatureSuite {
   }
   autoExposureHalfRes = false;
   taaFeatureActive = false;
-  tsrFeatureActive = false;
+  temporalUpscalerFeatureActive = false;
   inAutowireSync = false;
   dofEnabled = false;
   sceneVelocityEnabled = false;
@@ -189,7 +189,7 @@ export class KernelSrpFeatureSuite {
     readonly assets: KernelAssetApi & KernelOwnedAssetApi,
     readonly hdrFormat: GPUTextureFormat,
     readonly outputFormat: GPUTextureFormat,
-    readonly lumenIdentity = 'lumen-hwrt',
+    readonly dynamicGiIdentity = 'dynamic-gi',
   ) {}
 
   getCapabilities() {
@@ -321,7 +321,7 @@ export class KernelSrpFeatureSuite {
     let signature = atmosphereSignature;
     if (active && signature !== undefined) {
       if (tint) signature = `${signature}|rgb:${tint[0]},${tint[1]},${tint[2]}`;
-      if (this.lumenActive) signature = `${signature}|gi:1`;
+      if (this.dynamicGiActive) signature = `${signature}|gi:1`;
     }
     const synced = this.atmosphere.syncIbl(
       active,
@@ -668,46 +668,46 @@ export class KernelSrpFeatureSuite {
     if (r.ok) this.gtao = r.value;
     return r;
   }
-  syncLumenState(fallbackActive?: boolean): boolean {
-    const live = this.lumen?.getParams?.();
+  syncDynamicGiState(fallbackActive?: boolean): boolean {
+    const live = this.dynamicGi?.getParams?.();
     const active =
       live !== undefined
         ? live.mode !== 'off' && live.giEnabled !== false
-        : (fallbackActive ?? this.lumenActiveFlag);
-    const prev = this.lumenActiveFlag;
-    this.lumenActiveFlag = active;
-    if (prev !== active) this.lumenFrameObserved = false;
-    this.giMode = active ? 'lumen-hwrt' : 'off';
+        : (fallbackActive ?? this.dynamicGiActiveFlag);
+    const prev = this.dynamicGiActiveFlag;
+    this.dynamicGiActiveFlag = active;
+    if (prev !== active) this.dynamicGiFrameObserved = false;
+    this.giMode = active ? 'dynamic-gi' : 'off';
     if (live?.mode !== undefined && live.mode !== 'off') {
       this.giGather = live.mode;
     }
     this.giFallbackReason = active ? null : 'disabled-by-config';
-    const featureName = this.lumen?.feature?.name;
+    const featureName = this.dynamicGi?.feature?.name;
     if (featureName !== undefined) {
       this.renderer.setFeatureEnabled?.(featureName, active);
     }
     return active;
   }
-  private resolveLumenActiveFromOptions(
-    live: ReturnType<NonNullable<LumenHwrtKernelFeatureHandle['getParams']>> | undefined,
-    o: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
+  private resolveDynamicGiActiveFromOptions(
+    live: ReturnType<NonNullable<DynamicGiKernelFeatureHandle['getParams']>> | undefined,
+    o: Omit<DynamicGiKernelFeatureOptions, 'historyPool'> | undefined,
     preserveCurrentWhenUnset: boolean,
   ): boolean {
     if (live !== undefined) return live.mode !== 'off' && live.giEnabled !== false;
     if (preserveCurrentWhenUnset && o?.mode === undefined && o?.giEnabled === undefined) {
-      return this.lumenActiveFlag;
+      return this.dynamicGiActiveFlag;
     }
     return o?.mode !== 'off' && o?.giEnabled !== false;
   }
-  private applyLumenEnableState(
-    handle: LumenHwrtKernelFeatureHandle,
-    o: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
+  private applyDynamicGiEnableState(
+    handle: DynamicGiKernelFeatureHandle,
+    o: Omit<DynamicGiKernelFeatureOptions, 'historyPool'> | undefined,
     isInitial: boolean,
   ): void {
     const live = handle.getParams?.();
-    const active = this.resolveLumenActiveFromOptions(live, o, !isInitial);
-    this.lumenActiveFlag = active;
-    this.giMode = active ? 'lumen-hwrt' : 'off';
+    const active = this.resolveDynamicGiActiveFromOptions(live, o, !isInitial);
+    this.dynamicGiActiveFlag = active;
+    this.giMode = active ? 'dynamic-gi' : 'off';
     const nextGather = live?.mode ?? o?.mode;
     if (isInitial) {
       this.giGather = nextGather === 'irradiance-field' ? 'irradiance-field' : 'screen-probe';
@@ -719,29 +719,29 @@ export class KernelSrpFeatureSuite {
       this.renderer.setFeatureEnabled?.(handle.feature.name, active);
     }
   }
-  enableLumenHwrt(o?: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'>) {
-    if (this.lumen) {
+  enableDynamicGi(o?: Omit<DynamicGiKernelFeatureOptions, 'historyPool'>) {
+    if (this.dynamicGi) {
       if (o !== undefined) {
-        this.lumen.setParams(o);
-        this.applyLumenEnableState(this.lumen, o, false);
+        this.dynamicGi.setParams(o);
+        this.applyDynamicGiEnableState(this.dynamicGi, o, false);
       }
-      return ok(this.lumen);
+      return ok(this.dynamicGi);
     }
-    const factory = this.renderer.slots?.get('lumen-hwrt')?.createFeature;
-    if (factory === undefined) return this.missingSlot('lumen-hwrt', 'enableLumenHwrt');
+    const factory = this.renderer.slots?.get('dynamic-gi')?.createFeature;
+    if (factory === undefined) return this.missingSlot('dynamic-gi', 'enableDynamicGi');
     const r = this.registerOwned(
       factory(this.assets, {
-        name: this.lumenIdentity,
+        name: this.dynamicGiIdentity,
         hdrFormat: this.hdrFormat,
         historyPool: this.ensureHistoryPool(),
-        prevSceneColorProvider: (frame) => this.tsr?.getPrevSceneColorTexture?.(frame),
+        prevSceneColorProvider: (frame) => this.temporalUpscaler?.getPrevSceneColorTexture?.(frame),
         ...o,
       }),
       true,
     );
     if (r.ok) {
-      this.lumen = r.value;
-      this.applyLumenEnableState(r.value, o, true);
+      this.dynamicGi = r.value;
+      this.applyDynamicGiEnableState(r.value, o, true);
     }
     return r;
   }
@@ -806,17 +806,20 @@ export class KernelSrpFeatureSuite {
     const r = this.registerOwned(cr);
     if (r.ok) {
       this.autoExposure = r.value;
-      this.tsr?.setEyeAdaptationSource(() => this.autoExposure?.getCandidateBufferId());
+      this.temporalUpscaler?.setEyeAdaptationSource(() =>
+        this.autoExposure?.getCandidateBufferId(),
+      );
     }
     return r;
   }
-  enableTsr(
-    o?: Omit<TsrKernelFeatureOptions, 'historyPool'> & {
+  enableTemporalUpscaler(
+    o?: Omit<TemporalUpscalerKernelFeatureOptions, 'historyPool'> & {
       readonly historyPool?: TemporalHistoryPool;
     },
   ) {
-    const factory = this.renderer.slots?.get('tsr');
-    if (factory === undefined) return this.missingSlot('tsr', 'enableTsr');
+    const factory = this.renderer.slots?.get('temporal-upscaler');
+    if (factory === undefined)
+      return this.missingSlot('temporal-upscaler', 'enableTemporalUpscaler');
     const c = this.getCapabilities();
     const cr = factory(this.assets, {
       hdrFormat: this.hdrFormat,
@@ -846,11 +849,13 @@ export class KernelSrpFeatureSuite {
       this.renderer.unregisterFeature(cr.value.opaqueFeature.name);
       return r;
     }
-    this.tsr = r.value;
-    this.lumen?.setPrevSceneColorProvider?.((frame) => this.tsr?.getPrevSceneColorTexture?.(frame));
+    this.temporalUpscaler = r.value;
+    this.dynamicGi?.setPrevSceneColorProvider?.((frame) =>
+      this.temporalUpscaler?.getPrevSceneColorTexture?.(frame),
+    );
     this.temporalSubmits.trackPool(o?.historyPool, this.historyPool);
     this.temporalSubmits.trackFeature(r.value.feature);
-    if (o?.enabled !== false) this.tsrFeatureActive = true;
+    if (o?.enabled !== false) this.temporalUpscalerFeatureActive = true;
     return r;
   }
   enableVolumetricFog(o?: FroxelVolumetricFogFeatureOptions) {
@@ -895,16 +900,19 @@ export class KernelSrpFeatureSuite {
       return true;
     }
     if (name === 'kernel.taa') this.taaFeatureActive = enabled;
-    if (name === 'kernel.tsr' || (this.tsr && name === this.tsr.feature.name)) {
-      this.tsrFeatureActive = enabled;
-      if (this.tsr) {
-        this.renderer.setFeatureEnabled(this.tsr.opaqueFeature.name, enabled);
-        if (!enabled && !this.inAutowireSync) this.tsr.releaseHistory();
+    if (
+      name === 'kernel.temporalUpscaler' ||
+      (this.temporalUpscaler && name === this.temporalUpscaler.feature.name)
+    ) {
+      this.temporalUpscalerFeatureActive = enabled;
+      if (this.temporalUpscaler) {
+        this.renderer.setFeatureEnabled(this.temporalUpscaler.opaqueFeature.name, enabled);
+        if (!enabled && !this.inAutowireSync) this.temporalUpscaler.releaseHistory();
       }
     }
-    if (name === this.lumenIdentity) {
-      this.lumenActive = enabled;
-      this.lumenFrameObserved = false;
+    if (name === this.dynamicGiIdentity) {
+      this.dynamicGiActive = enabled;
+      this.dynamicGiFrameObserved = false;
     }
     if (this.volumetricFog && name === this.volumetricFog.feature.name) {
       this.renderer.setFeatureEnabled(this.volumetricFog.computeFeature.name, enabled);
@@ -920,13 +928,13 @@ export class KernelSrpFeatureSuite {
       if (this.shaftOcclusion?.feature.name === name) this.shaftOcclusion = undefined;
       if (this.shaftBloom?.feature.name === name) this.shaftBloom = undefined;
       if (this.debugDraw?.feature.name === name) this.debugDraw = undefined;
-      if (this.tsr?.feature.name === name) {
-        this.renderer.unregisterFeature(this.tsr.opaqueFeature.name);
-        this.tsr = undefined;
+      if (this.temporalUpscaler?.feature.name === name) {
+        this.renderer.unregisterFeature(this.temporalUpscaler.opaqueFeature.name);
+        this.temporalUpscaler = undefined;
       }
       if (this.autoExposure?.feature.name === name) {
         [this.autoExposure, this.autoExposureHalfRes] = [undefined, false];
-        this.tsr?.setEyeAdaptationSource(undefined);
+        this.temporalUpscaler?.setEyeAdaptationSource(undefined);
       }
       if (this.dof?.featureName === name) [this.dof, this.dofEnabled] = [undefined, false];
       if (this.gtao?.feature.name === name) this.gtao = undefined;
@@ -939,8 +947,12 @@ export class KernelSrpFeatureSuite {
         this.renderer.unregisterFeature(this.volumetricFog.computeFeature.name);
         this.volumetricFog = undefined;
       }
-      if (this.lumen?.feature.name === name) {
-        [this.lumen, this.lumenActive, this.lumenFrameObserved] = [undefined, false, false];
+      if (this.dynamicGi?.feature.name === name) {
+        [this.dynamicGi, this.dynamicGiActive, this.dynamicGiFrameObserved] = [
+          undefined,
+          false,
+          false,
+        ];
       }
     }
     return this.renderer.unregisterFeature(name);
@@ -997,11 +1009,15 @@ export class KernelSrpFeatureSuite {
       this.renderer.registerFeature(cr.value.feature);
       this.sceneVelocityEnabled = true;
     }
-    const emitMatClass = this.tsrFeatureActive && this.tsr?.getThinGeometryDetection() === true;
+    const emitMatClass =
+      this.temporalUpscalerFeatureActive &&
+      this.temporalUpscaler?.getThinGeometryDetection() === true;
     const [ch, cov, depthVel, matClass] = [
       this.sceneVelocity.setActive(true),
-      this.sceneVelocity.setEmitCoverage(!this.tsrFeatureActive && drs),
-      this.sceneVelocity.setEmitDepthVelocity?.(this.tsrFeatureActive || this.lumenActive) ?? false,
+      this.sceneVelocity.setEmitCoverage(!this.temporalUpscalerFeatureActive && drs),
+      this.sceneVelocity.setEmitDepthVelocity?.(
+        this.temporalUpscalerFeatureActive || this.dynamicGiActive,
+      ) ?? false,
       this.sceneVelocity.setEmitMaterialClassification?.(emitMatClass) ?? false,
     ];
     if (!this.sceneVelocityEnabled || ch) {
@@ -1055,26 +1071,25 @@ export class KernelSrpFeatureSuite {
   ): KernelStandardCameraInput {
     const taaActive =
       !params.visActive &&
-      !params.tsrActive &&
+      !params.temporalUpscalerActive &&
       this.taaFeatureActive &&
       this.taa !== undefined &&
       this.renderer.listFeatures().find((f) => f.name === 'kernel.taa')?.enabled === true;
-    if (params.tsrActive || taaActive) {
-      cam = applyTsrJitterToCamera(
+    if (params.temporalUpscalerActive || taaActive) {
+      cam = applyTemporalUpscalerJitterToCamera(
         cam,
         params.temporalJitterFrame,
         rw,
         rh,
         params.renderScale,
-        params.tsrActive,
-        this.tsrJitterScratch,
+        params.temporalUpscalerActive,
+        this.temporalUpscalerJitterScratch,
       );
       // Temporal upscaling uses the rasterized view width, including DRS alignment.
       // Publish once on the jittered view so material and masked velocity agree.
-      if (params.tsrActive && cam.surfaceMipBias === undefined) {
-        this.tsrJitterScratch.cameraOut.surfaceMipBias = temporalMaterialTextureMipBias(
-          rw / Math.max(1, params.width),
-        );
+      if (params.temporalUpscalerActive && cam.surfaceMipBias === undefined) {
+        this.temporalUpscalerJitterScratch.cameraOut.surfaceMipBias =
+          temporalMaterialTextureMipBias(rw / Math.max(1, params.width));
       }
     }
     return cam;
@@ -1088,16 +1103,16 @@ export class KernelSrpFeatureSuite {
       params.worldAssets,
       params.visActive,
     );
-    if (params.tsrActive && this.tsr) {
-      this.tsr.setActiveViewKey(
+    if (params.temporalUpscalerActive && this.temporalUpscaler) {
+      this.temporalUpscaler.setActiveViewKey(
         params.cameraEntity !== undefined
           ? `camera:${Number(params.cameraEntity)}`
           : (params.viewCam.viewHistoryKey ?? ''),
       );
-      if (Math.abs(this.tsr.getRenderScale() - params.renderScale) > 1e-4)
-        this.tsr.setRenderScale(params.renderScale);
+      if (Math.abs(this.temporalUpscaler.getRenderScale() - params.renderScale) > 1e-4)
+        this.temporalUpscaler.setRenderScale(params.renderScale);
       if (
-        this.tsr.setEmitHalfOutput(
+        this.temporalUpscaler.setEmitHalfOutput(
           (params.viewCam.bloom?.enabled === true ||
             params.viewCam.localExposure !== undefined ||
             params.viewCam.autoExposure?.mode === 'auto' ||
@@ -1255,7 +1270,7 @@ export class KernelSrpFeatureSuite {
     submitEpochs?: readonly number[],
   ): void {
     this.updatePostSubmitCapsuleShadow();
-    if (this.lumenActive && executedPasses.length > 0) this.lumenFrameObserved = true;
+    if (this.dynamicGiActive && executedPasses.length > 0) this.dynamicGiFrameObserved = true;
     if (this.frameBatchDepth > 0) {
       if (submitEpochs) this.temporalSubmits.stageForBatch(submitEpochs);
       for (const p of executedPasses)
@@ -1270,22 +1285,22 @@ export class KernelSrpFeatureSuite {
     }
   }
   getGiDiagnostics() {
-    const liveActive = this.lumenActive;
-    const liveMode = this.lumen?.getParams?.()?.mode;
+    const liveActive = this.dynamicGiActive;
+    const liveMode = this.dynamicGi?.getParams?.()?.mode;
     const executedPasses = this.renderer.getExecutedPassNames();
     const activePasses = liveActive
-      ? executedPasses.filter((p) => p.startsWith('kernel.lumen-hwrt.'))
+      ? executedPasses.filter((p) => p.startsWith('kernel.dynamic-gi.'))
       : [];
     const skippedByPipeline =
       liveActive &&
-      this.lumenFrameObserved &&
+      this.dynamicGiFrameObserved &&
       executedPasses.length > 0 &&
       activePasses.length === 0;
     const active = liveActive && !skippedByPipeline;
     const effectiveRequestedMode = liveMode === 'off' ? 'off' : this.giMode;
     return Object.freeze({
       requestedMode: effectiveRequestedMode,
-      effectiveMode: active ? 'lumen-hwrt' : 'off',
+      effectiveMode: active ? 'dynamic-gi' : 'off',
       gather:
         effectiveRequestedMode === 'off'
           ? null
@@ -1309,30 +1324,33 @@ export class KernelSrpFeatureSuite {
     gather: string | undefined,
     hwSupported: boolean,
     hwReason: string | undefined,
-    lumenOpts: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined,
-  ): Result<LumenHwrtKernelFeatureHandle | undefined, KernelError> {
+    dynamicGiOpts: Omit<DynamicGiKernelFeatureOptions, 'historyPool'> | undefined,
+  ): Result<DynamicGiKernelFeatureHandle | undefined, KernelError> {
     [this.giMode, this.giGather, this.giInitError] = [mode, gather ?? 'screen-probe', undefined];
-    this.lumenFrameObserved = false;
+    this.dynamicGiFrameObserved = false;
     if (mode === 'off') {
-      [this.lumenActive, this.giFallbackReason] = [false, 'disabled-by-config'];
-      if (this.lumen) this.setFeatureEnabled(this.lumen.feature.name, false);
+      [this.dynamicGiActive, this.giFallbackReason] = [false, 'disabled-by-config'];
+      if (this.dynamicGi) this.setFeatureEnabled(this.dynamicGi.feature.name, false);
       return ok(undefined);
     }
     if (!hwSupported) {
-      [this.lumenActive, this.giFallbackReason] = [false, hwReason ?? 'backend-has-no-ray-query'];
-      if (this.lumen) this.setFeatureEnabled(this.lumen.feature.name, false);
+      [this.dynamicGiActive, this.giFallbackReason] = [
+        false,
+        hwReason ?? 'backend-has-no-ray-query',
+      ];
+      if (this.dynamicGi) this.setFeatureEnabled(this.dynamicGi.feature.name, false);
       return ok(undefined);
     }
-    const r = this.enableLumenHwrt(lumenOpts);
+    const r = this.enableDynamicGi(dynamicGiOpts);
     if (!r.ok) {
-      [this.lumenActive, this.giFallbackReason, this.giInitError] = [
+      [this.dynamicGiActive, this.giFallbackReason, this.giInitError] = [
         false,
         'feature-init-failed',
         r.error.message,
       ];
       return r;
     }
-    [this.lumen, this.lumenActive, this.giFallbackReason] = [r.value, true, null];
+    [this.dynamicGi, this.dynamicGiActive, this.giFallbackReason] = [r.value, true, null];
     this.setFeatureEnabled(r.value.feature.name, true);
     return ok(r.value);
   }
@@ -1340,7 +1358,7 @@ export class KernelSrpFeatureSuite {
     fields: Record<string, unknown> | undefined,
     explicit: boolean | undefined,
   ): Record<string, unknown> | undefined {
-    const on = explicit ?? this.lumenActive;
+    const on = explicit ?? this.dynamicGiActive;
     return on ? { ...fields, hwrtDirectionalShadow: true } : fields;
   }
   dispose(): void {
@@ -1355,21 +1373,22 @@ export class KernelSrpFeatureSuite {
       this.renderer.unregisterFeature(this.atmosphere.aerialFeature.name);
     this.atmosphere = undefined;
     this.morphGeometry = undefined;
-    if (this.tsr) this.renderer.unregisterFeature(this.tsr.opaqueFeature.name);
+    if (this.temporalUpscaler)
+      this.renderer.unregisterFeature(this.temporalUpscaler.opaqueFeature.name);
     if (this.volumetricFog) {
       this.renderer.unregisterFeature(this.volumetricFog.opaqueCompositeFeature.name);
       this.renderer.unregisterFeature(this.volumetricFog.computeFeature.name);
     }
     this.shaftOcclusion = undefined;
     this.shaftBloom = undefined;
-    [this.tsr, this.autoExposure, this.debugDraw, this.ssr, this.taa, this.volumetricFog] = [
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-    ];
+    [
+      this.temporalUpscaler,
+      this.autoExposure,
+      this.debugDraw,
+      this.ssr,
+      this.taa,
+      this.volumetricFog,
+    ] = [undefined, undefined, undefined, undefined, undefined, undefined];
     if (this.sceneVelocity) {
       this.renderer.unregisterFeature(this.sceneVelocity.feature.name);
       this.sceneVelocity.dispose();

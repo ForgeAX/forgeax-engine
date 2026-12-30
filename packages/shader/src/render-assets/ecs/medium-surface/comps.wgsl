@@ -1,13 +1,13 @@
-struct __FX_RTPL_0__ {
-__FX_RTPL_1__
+struct DYN_STRUCT_NAME {
+DYN_STRUCT_FIELDS
 };
-fn read___FX_RTPL_2__(_idx: u32) -> __FX_RTPL_3__ {
-  let _stride = __FX_RTPL_4__u;
+fn DYN_READ_FN(_idx: u32) -> DYN_STRUCT_NAME {
+  let _stride = DYN_STRIDE_WORDS;
   let _len = arrayLength(&s_dyn_records);
   if (_len < _stride) {
-    return __FX_RTPL_5__(__FX_RTPL_6__);
+    return DYN_STRUCT_NAME(DYN_ZERO_ARGS);
   }
   let _max_idx = (_len / _stride) - 1u;
   let _base = min(_idx, _max_idx) * _stride;
-  return __FX_RTPL_7__(__FX_RTPL_8__);
+  return DYN_STRUCT_NAME(DYN_READ_ARGS);
 }

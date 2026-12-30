@@ -249,6 +249,7 @@ it('scans browser runtime exports without admitting Node-only dependency entries
   const require = createRequire(import.meta.url);
   const appManifest = require.resolve('@forgeax/engine-app/package.json');
   const entries = await runtimeDependencyEntries(appManifest);
+  const appRoot = dirname(appManifest);
   const importRoot = dirname(require.resolve('@forgeax/engine-import/package.json'));
   const ddcRoot = dirname(require.resolve('@forgeax/engine-pack/package.json'));
   const shaderCompilerRoot = dirname(
@@ -256,6 +257,8 @@ it('scans browser runtime exports without admitting Node-only dependency entries
   );
   expect(entries).toContain(normalizePath(join(importRoot, 'dist/browser.mjs')));
   expect(entries).toContain(normalizePath(join(shaderCompilerRoot, 'dist/program.mjs')));
+  expect(entries).toContain(normalizePath(join(appRoot, 'dist/workspace-entry.mjs')));
+  expect(entries).toContain(normalizePath(join(ddcRoot, 'dist/program-browser.mjs')));
   expect(entries).not.toContain(normalizePath(join(importRoot, 'dist/index.mjs')));
   expect(entries).not.toContain(normalizePath(join(ddcRoot, 'dist/ddc/index.mjs')));
   expect(entries).not.toContain(normalizePath(join(shaderCompilerRoot, 'dist/index.mjs')));

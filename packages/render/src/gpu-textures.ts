@@ -269,7 +269,7 @@ export interface GpuStudioEnvironment {
   dispose(): void;
 }
 
-/** Built-in Substance-style Slope Blur pass options (`forgeax::proc-slope-blur`). */
+/** Built-in procedural Slope Blur pass options (`forgeax::proc-slope-blur`). */
 export interface GpuPbrSlopeBlurOptions {
   /** Erosion/buildup intensity (typical `0.15`–`1.2`). Default `0.35`. */
   readonly intensity?: number | undefined;
@@ -318,7 +318,7 @@ export type GpuPbrParamValue =
   | readonly [number, number, number]
   | readonly [number, number, number, number];
 
-/** Specification for Substance height-first GPU PBR texture-set baking (`GpuTextures.bakePbr`). */
+/** Specification for height-first procedural GPU PBR texture-set baking (`GpuTextures.bakePbr`). */
 export interface GpuPbrTextureSpec {
   /** Square power-of-two resolution in pixels (`64..2048`). Default `512`. */
   readonly size?: number | undefined;
@@ -338,7 +338,7 @@ export interface GpuPbrTextureSpec {
   readonly colorizeWgsl: string;
   /** Uniform parameters available as `params.<name>` and live-updatable via `assets.update(set.generator, { values })`. */
   readonly params?: Readonly<Record<string, GpuPbrParamValue>> | undefined;
-  /** Optional Substance Slope Blur applied to `height` before normal/AO derivation. */
+  /** Optional procedural Slope Blur applied to `height` before normal/AO derivation. */
   readonly slopeBlur?: GpuPbrSlopeBlurOptions | false | undefined;
   /** Optional Gaussian (H+V) or directional blur applied to `height` after `slopeBlur`. */
   readonly blur?: GpuPbrBlurOptions | false | undefined;
@@ -1658,7 +1658,7 @@ function bakeScalar(
 }
 
 /**
- * Ergonomic GPU-native procedural texture, HDR studio environment, & Substance-style PBR
+ * Ergonomic GPU-native procedural texture, HDR studio environment, & height-first PBR
  * texture-set builders backed by `TextureGeneratorAsset` and `GpuTextureAsset` (zero CPU pixel
  * loops, hardware mipmaps, and GPU Toksvig/LEADR roughness conservation across WebGPU, Dawn,
  * WebGL2, and Worker realms).

@@ -40,6 +40,7 @@ import {
   type MaterialRasterSourceRecipe,
   type MaterialTable,
   type MaterialValue,
+  materialGuidText,
   ok,
   type ParticleEffectAsset,
   type ParticleEffectInput,
@@ -96,6 +97,7 @@ import {
   bindMaterialTemplateProjection,
   type DecodedMaterialTemplate,
   installMaterialReadyShaders,
+  isBuiltinRuntimeStaticSelection,
   type MaterialRenderProjection,
   type PrepareMaterialSourceProgram,
   projectMaterialTemplate,
@@ -792,6 +794,7 @@ export class AssetRegistry implements AssetReferenceOwner {
         this.prepareMaterialProgramProjection(
           options.input as MaterialAsset,
           options.sourceContent,
+          asset,
         ) ??
         (previous === undefined
           ? undefined
@@ -801,12 +804,7 @@ export class AssetRegistry implements AssetReferenceOwner {
               this.materialPayloadProjections.get(previous),
             ));
       if (previous === undefined)
-        assertMaterialCookedParameters(
-          (options.input as MaterialAsset).parameters,
-          projection,
-          '<runtime-material>',
-          options.input as MaterialAsset,
-        );
+        assertMaterialCookedParameters(asset.parameters, projection, '<runtime-material>', asset);
     } catch (cause) {
       return materialAdmissionFailure(cause);
     }
@@ -2349,7 +2347,12 @@ export class AssetRegistry implements AssetReferenceOwner {
       const template = material.materialTemplate;
       const refs = record?.refs ?? template?.publication.refs;
       if (refs === undefined) return ok(undefined);
-      for (const reference of [...refs.textures, ...refs.samplers, ...refs.modules]) {
+      for (const reference of [
+        ...refs.parent,
+        ...refs.textures,
+        ...refs.samplers,
+        ...refs.modules,
+      ]) {
         if (AssetGuid.parse(reference).ok) programReferences.add(reference.toLowerCase());
       }
       if (record !== undefined) prepared.push({ material, record });
@@ -2410,11 +2413,18 @@ export class AssetRegistry implements AssetReferenceOwner {
     guid: string,
     entries: ReadonlyMap<string, SourceIngestionEntry>,
   ): string | undefined {
-    const entry = entries.get(guid);
-    if (entry === undefined) return undefined;
-    const inputs: string[] = [guid, entry.digest, ...entry.refs];
-    if (entry.programKey !== undefined) inputs.push(entry.programKey);
-    return JSON.stringify(inputs);
+    const inputs: string[] = [];
+    const visited = new Set<string>();
+    let key = guid;
+    for (;;) {
+      const entry = entries.get(key);
+      if (entry === undefined || visited.has(key)) return undefined;
+      visited.add(key);
+      inputs.push(key, entry.digest, ...entry.refs);
+      if (entry.programKey !== undefined) inputs.push(entry.programKey);
+      if (entry.parent === undefined) return JSON.stringify(inputs);
+      key = entry.parent;
+    }
   }
 
   private runtimeSource(guid: string): Asset | undefined {
@@ -2781,7 +2791,7 @@ export class AssetRegistry implements AssetReferenceOwner {
           : ok({ entry: { reuse: selected.value.reuse }, existing: selected.value.existing });
       },
       collectRefs: (key, _entry, dependencies, adoptChild) =>
-        this.adoptSourceReferences(key, operation, dependencies, adoptChild),
+        this.adoptSourceReferences(key, operation, dependencies, new Set(), adoptChild),
       adoptNode: (key, entry, existing, dependencies) =>
         this.prepareSourceIngestionContent(key, operation, existing, entry.reuse, dependencies),
     };
@@ -2810,6 +2820,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     guid: string,
     operation: SourceIngestionOperation,
     dependencies: Set<number>,
+    parents: Set<string>,
     adoptChild: (ref: string) => Generator<void, Result<AssetHandle, RuntimeAssetError>>,
   ): Generator<void, Result<void, RuntimeAssetError>> {
     const entry = operation.inputs.entries.get(guid);
@@ -2820,10 +2831,22 @@ export class AssetRegistry implements AssetReferenceOwner {
         'load the complete declared source closure',
       );
     if (entry.kind === 'plugin' || entry.references === 'deferred') return ok(undefined);
+    const parent = entry.parent;
     for (const ref of entry.inputReferences) {
+      if (ref === parent) continue;
       const child = yield* adoptChild(ref);
       if (!child.ok) return child;
       dependencies.add(child.value);
+    }
+    if (parent !== undefined && !parents.has(parent)) {
+      parents.add(parent);
+      return yield* this.adoptSourceReferences(
+        parent,
+        operation,
+        dependencies,
+        parents,
+        adoptChild,
+      );
     }
     return ok(undefined);
   }
@@ -3268,13 +3291,20 @@ export class AssetRegistry implements AssetReferenceOwner {
     readDependency: (guid: string) => Asset | undefined,
   ) {
     const table: Record<string, MaterialTable[string]> = Object.create(null);
-    const authored = record.authored;
-    if (authored !== undefined) {
-      table[record.guid] = authored;
+    let guid = record.guid;
+    let authored = record.authored;
+    while (authored !== undefined && !Object.hasOwn(table, guid)) {
+      table[guid] = authored;
       if (authored.subsurfaceProfile) {
         const profile = readDependency(authored.subsurfaceProfile.toLowerCase());
         if (profile?.kind === 'subsurface-profile') table[authored.subsurfaceProfile] = profile;
       }
+      if (authored.parent === undefined) break;
+      guid = materialGuidText(authored.parent);
+      const parent = readDependency(guid.toLowerCase());
+      if (parent?.kind !== 'material') break;
+      const parentRecord = (parent as MaterialAsset & { cooked?: MaterialReady['record'] }).cooked;
+      authored = parentRecord?.authored ?? parent;
     }
     const materials: MaterialTable = Object.freeze(table);
     const publication = material.rasterSources;
@@ -3709,10 +3739,38 @@ export class AssetRegistry implements AssetReferenceOwner {
 
   private prepareMaterialProgramProjection(
     material: MaterialAsset,
-    _sourceContent?: (guid: string) => Asset | undefined,
+    sourceContent: (guid: string) => Asset | undefined = (guid) => this.preparedSource(guid),
+    resolvedAsset?: MaterialAsset,
   ): MaterialRenderProjection | undefined {
-    const projection = this.materialPayloadProjections.get(material);
-    assertMaterialStaticSelection(material.staticSwitches, projection, undefined, material);
+    const visited = new Set<MaterialAsset>();
+    let current: MaterialAsset | undefined = material;
+    let projection: MaterialRenderProjection | undefined;
+    let inheritedProjection = false;
+    while (current !== undefined && !visited.has(current)) {
+      visited.add(current);
+      projection = this.materialPayloadProjections.get(current);
+      if (projection !== undefined || current.parent === undefined) break;
+      const parent: Asset | undefined = sourceContent(materialGuidText(current.parent));
+      current = parent?.kind === 'material' ? parent : undefined;
+      inheritedProjection = current !== undefined;
+    }
+    const target = resolvedAsset ?? material;
+    if (inheritedProjection && projection !== undefined && target.staticSwitches !== undefined) {
+      const names = Object.keys(target.staticSwitches) as (keyof NonNullable<
+        MaterialAsset['staticSwitches']
+      >)[];
+      const matches = names.every((name) =>
+        projection.staticSelection.includes(
+          `static-switch:${name}=${target.staticSwitches?.[name]}`,
+        ),
+      );
+      if (!matches && isBuiltinRuntimeStaticSelection(target, names)) {
+        return undefined;
+      }
+    }
+    assertMaterialStaticSelection(target.staticSwitches, projection, undefined, target);
+    for (const content of visited)
+      assertMaterialStaticSelection(content.staticSwitches, projection, undefined, target);
     return projection;
   }
 

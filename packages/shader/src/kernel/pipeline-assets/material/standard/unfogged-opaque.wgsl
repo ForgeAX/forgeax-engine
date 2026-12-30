@@ -1,9 +1,6 @@
 
 const PI: f32 = 3.1415927;
 
-__FX_TPL_0__
-__FX_TPL_1__
-__FX_CHANNELS_MATCH__
 struct SceneLightGpu {
   position_range: vec4<f32>,
   direction_intensity: vec4<f32>,
@@ -35,9 +32,11 @@ struct ViewSkylightScreenShadow {
 @group(0) @binding(29) var forwardScreenSurface: texture_2d<f32>;
 @group(0) @binding(34) var<uniform> skySh: SkyShPolynomial;
 @group(0) @binding(35) var<uniform> u_view_skylight: ViewSkylightScreenShadow;
-__FX_TPL_2__
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(2) @binding(1) var<storage, read> s_lights: array<SceneLightGpu>;__FX_TPL_3__
+@group(2) @binding(1) var<storage, read> s_lights: array<SceneLightGpu>;
+#ifdef STD_SKINNED
+@group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;
+#endif
 @group(2) @binding(6) var s_env_cube: sampler;
 @group(2) @binding(12) var<storage, read> s_light_modifiers: array<SceneLightModifier>;
 @group(2) @binding(13) var s_light_modifier: sampler;
@@ -46,9 +45,6 @@ __FX_TPL_2__
 @group(2) @binding(32) var prefilterMap: texture_2d<f32>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 
-__FX_TPL_4__
-__FX_TPL_5__
-__FX_TPL_6__
 fn d_ggx(ndoth: f32, alpha_r: f32) -> f32 {
   let a2 = max(alpha_r * alpha_r, 1e-6);
   let denom = (ndoth * a2 - ndoth) * ndoth + 1.0;
@@ -90,23 +86,12 @@ fn screen_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
   let _unused_sky = skySh.coeffs[0].x;
   return vec3<f32>(r_fac * r_fac);
 }
-__FX_TPL_7__
-__FX_TPL_8__
-__FX_TPL_9__
-__FX_TPL_10__
-__FX_TPL_11__
-__FX_TPL_12__
-__FX_TPL_13__
-__FX_TPL_14__
-__FX_TPL_15__
-__FX_TPL_16__
-__FX_TPL_17__
 
 @fragment
-fn __FX_TPL_18__(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-__FX_TPL_19__
-__FX_TPL_20__
-__FX_TPL_21__
-__FX_TPL_22__
-__FX_TPL_23__
+fn STD_FS_ENTRY(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+STD_FS_GEOM_HEADER_STMT
+STD_FS_MATERIAL_SAMPLE_STMT
+STD_FS_CLIP_ALPHA_STMT
+STD_FS_NON_PBR_RETURN_STMT
+STD_FS_SHADE_BODY_STMT
 }

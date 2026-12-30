@@ -20,7 +20,11 @@
       let lcol = lcol_raw * rect_vis;
       let two_sided = (light.flags_meta.z & 1u) != 0u;
       let r_diff = eval_rect_area_ltc_diffuse(n, v, in.world_pos, base_diff, metallic, light.position_range.xyz, half_w, half_h, lcol, two_sided);
-      direct_diffuse = direct_diffuse + r_diff;__FX_TPL_0__
+      direct_diffuse = direct_diffuse + r_diff;
+#ifndef STD_NO_SPECULAR
+      let r_tot = eval_rect_area_ltc_standard(n, v, in.world_pos, base_diff, f0, spec_f90, roughness, metallic, light.position_range.xyz, half_w, half_h, lcol, two_sided);
+      direct_specular = direct_specular + max(r_tot - r_diff, vec3<f32>(0.0));
+#endif
       continue;
     }
     let solar_trans = vec3<f32>(1.0);
@@ -49,7 +53,10 @@
           let p_b = select(u_view.ground_color_bias.w, light.direction_intensity.x, p_has_b);
           let p_nb = select(0.04, max(light.direction_intensity.y, 0.0), p_has_b);
           let p_vis = sample_point_shadow_pcf(u32(p_cast.y), light.position_range.xyz, max(p_cast.z, 0.02), max(p_cast.w, 0.52), in.world_pos, geom_n, p_b, p_nb, in.pos.xy);
-          let _p_sh_vis = mix(1.0, p_vis, saturate(light.extra.z));__FX_TPL_6__
+          let _p_sh_vis = mix(1.0, p_vis, saturate(light.extra.z));
+#ifdef STD_SHADOW_CATCHER
+          min_shadow_vis = min(min_shadow_vis, _p_sh_vis);
+#endif
           atten = atten * _p_sh_vis;
         }
       } else if (kind == 2u) {
@@ -58,11 +65,14 @@
           let sp_sh = decode_light_shadow_params(light.extra);
           let sp = sample_spot_shadow_pcf(u32(sp_slot), in.world_pos, geom_n, l, sp_sh.y, sp_sh.z, in.pos.xy);
           if (sp.y > 0.5) {
-            let _sp_sh_vis = mix(1.0, sp.x, sp_sh.x);__FX_TPL_7__
+            let _sp_sh_vis = mix(1.0, sp.x, sp_sh.x);
+#ifdef STD_SHADOW_CATCHER
+            min_shadow_vis = min(min_shadow_vis, _sp_sh_vis);
+#endif
             atten = atten * _sp_sh_vis;
           }
         }
       }
     }
     let sss_trans_vis = atten;
-__FX_TPL_4__
+STD_FORWARD_RADIANCE_STMT

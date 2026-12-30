@@ -561,7 +561,18 @@ interface WorkspacePageLostResult {
   readonly targetId: string;
 }
 
-type WorkspaceResult = WorkspaceReadyResult | WorkspaceOperationResult | WorkspacePageLostResult;
+interface WorkspacePreviewUpdatedResult {
+  readonly kind: 'preview-updated';
+  readonly sessionId: string;
+  readonly targetId: string;
+  readonly assetBinding?: EngineWorkspacePreview['assetBinding'];
+}
+
+type WorkspaceResult =
+  | WorkspaceReadyResult
+  | WorkspaceOperationResult
+  | WorkspacePageLostResult
+  | WorkspacePreviewUpdatedResult;
 
 interface PendingResult {
   readonly cancel: () => void;
@@ -943,6 +954,27 @@ function commandInput(value: EngineWorkspaceCameraInput): Record<string, unknown
   return rest as Record<string, unknown>;
 }
 
+function originOfUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveReadyTargetUrl(
+  reportedUrl: string | undefined,
+  currentUrl: string | undefined,
+  documentUrl: string | undefined,
+): string | undefined {
+  if (documentUrl === undefined) return reportedUrl ?? currentUrl;
+  const reportedOrigin = originOfUrl(reportedUrl);
+  const documentOrigin = originOfUrl(documentUrl);
+  if (reportedOrigin === undefined || reportedOrigin !== documentOrigin) return documentUrl;
+  return reportedUrl;
+}
+
 function operationResultTarget(
   value: unknown,
   expected: DevKitWorkspaceTargetOptions,
@@ -1053,6 +1085,7 @@ export function createDevKitWorkspaceProvider(
       generation: number;
       width?: number;
       height?: number;
+      rhiCapture?: boolean;
       signal?: AbortSignal;
     },
     parent?: ProjectServer,
@@ -1201,6 +1234,10 @@ export function createDevKitWorkspaceProvider(
       const previews = new Map<
         string,
         EngineWorkspacePreview & { failure?: DevKitWorkspaceError }
+      >();
+      const previewBindingUpdaters = new Map<
+        string,
+        (next: EngineWorkspacePreview['assetBinding']) => void
       >();
       const queuedDraftChanges: { readonly sessionId: string; readonly reply: PackDraftReply }[] =
         [];
@@ -1521,7 +1558,7 @@ export function createDevKitWorkspaceProvider(
           if (projectDocument !== undefined)
             projectDocument = { ...projectDocument, browserGeneration };
           timing('browser-ready');
-          const url = target.url ?? currentTarget?.url ?? projectDocument?.url;
+          const url = resolveReadyTargetUrl(target.url, currentTarget?.url, projectDocument?.url);
           currentTarget = {
             ...target,
             generation: target.generation ?? browserGeneration,
@@ -1559,6 +1596,13 @@ export function createDevKitWorkspaceProvider(
         }
       };
 
+      const settlePreviewUpdated = (payload: WorkspacePreviewUpdatedResult): void => {
+        const update = previewBindingUpdaters.get(payload.targetId);
+        if (!update || !('assetBinding' in payload)) return;
+        update(payload.assetBinding);
+        notify();
+      };
+
       const settleResult = async (payload: WorkspaceResult): Promise<void> => {
         if (
           payload.sessionId !== sessionId ||
@@ -1567,6 +1611,7 @@ export function createDevKitWorkspaceProvider(
             !previews.has(payload.targetId))
         )
           return;
+        if (payload.kind === 'preview-updated') return settlePreviewUpdated(payload);
         if (payload.kind === 'failed' && payload.targetId !== targetId)
           return settlePreviewFailure(payload);
         if (payload.kind === 'lost') return settleLost(payload);
@@ -1937,6 +1982,7 @@ export function createDevKitWorkspaceProvider(
           } else {
             revokePage = pages.register(workspacePage);
             const config = await createViteConfig(facts, 'serve', '/', {
+              generatedRoot: resolve(facts.root, '.forgeax', 'generated', 'workspace-preview'),
               server: {
                 port: await materializeViteDevPort(options.port ?? 0),
                 strictPort: true,
@@ -1967,10 +2013,8 @@ export function createDevKitWorkspaceProvider(
               },
               onCatalogRebuildResult: ({ sourcePath, published, error }) => {
                 if (startupController.signal.aborted || sessionClosed) return;
-                if (
-                  published &&
-                  servingPackPlugin(server)?.runtimeBinding?.()?.authority !== 'degraded'
-                ) {
+                const authority = servingPackPlugin(server)?.runtimeBinding?.()?.authority;
+                if (error === undefined && (published || authority === 'authoritative')) {
                   markPreparationReady();
                 } else {
                   preparationError = resolvePackSourceFailure({
@@ -2047,6 +2091,9 @@ export function createDevKitWorkspaceProvider(
         workspaceUrl.searchParams.set('forgeaxWorkspaceWidth', String(sessionWidth));
         workspaceUrl.searchParams.set('forgeaxWorkspaceHeight', String(sessionHeight));
         workspaceUrl.searchParams.set('forgeaxWorkspaceHeaded', headed ? '1' : '0');
+        if (parent && input.rhiCapture === true) {
+          workspaceUrl.searchParams.set('forgeax-rhi-capture', '1');
+        }
         projectDocument = { sessionId, targetId, url: workspaceUrl.href, browserGeneration };
         preparation.host('scene-connection');
         publishStatus();
@@ -2079,6 +2126,7 @@ export function createDevKitWorkspaceProvider(
             previewClosed = true;
             if (previews.get(preview.target.targetId) !== preview) return;
             previews.delete(previewTargetId);
+            previewBindingUpdaters.delete(previewTargetId);
             const closed = wsErr(
               'engine-workspace-preview-closed',
               'the Engine workspace preview to remain open',
@@ -2161,9 +2209,16 @@ export function createDevKitWorkspaceProvider(
             data: object = {},
             signal?: AbortSignal,
             target = previewTargetId,
+            timeoutMs?: number,
           ): Promise<T> => {
             assertPreviewOpen();
-            return command(operation, { ...data, targetId: target, previewOwner }, signal);
+            return command(
+              operation,
+              { ...data, targetId: target, previewOwner },
+              signal,
+              undefined,
+              timeoutMs,
+            );
           };
           const onTarget = <Args extends unknown[], T>(run: (...args: Args) => Promise<T>) =>
             deferred
@@ -2223,17 +2278,57 @@ export function createDevKitWorkspaceProvider(
               assertPreviewOpen();
               const result = await command('resize', { ...input, previewOwner }, input.signal);
               assertPreviewOpen();
-              previewTarget = operationResultTarget(result, {
+              const rawPreviewTarget = operationResultTarget(result, {
                 ...dimensions,
                 targetId: previewTargetId,
               });
+              const resolvedResizeUrl = parent
+                ? resolveReadyTargetUrl(
+                    rawPreviewTarget.url,
+                    currentTarget?.url,
+                    projectDocument?.url,
+                  )
+                : rawPreviewTarget.url;
+              previewTarget =
+                resolvedResizeUrl === undefined
+                  ? rawPreviewTarget
+                  : { ...rawPreviewTarget, url: resolvedResizeUrl };
               if (parent) currentTarget = previewTarget;
               return previewTarget;
             }),
             capture: onTarget(({ width, height, signal }) =>
               sendPreview('capture', { width, height }, signal),
             ),
-          } satisfies Omit<EngineWorkspacePreview, 'target'>;
+            captureProfile: onTarget(
+              (input?: {
+                readonly frameLimit?: number;
+                readonly eventLimit?: number;
+                readonly signal?: AbortSignal;
+              }) =>
+                sendPreview(
+                  'diagnostics.profile.capture',
+                  {
+                    ...(input?.frameLimit === undefined ? {} : { frameLimit: input.frameLimit }),
+                    ...(input?.eventLimit === undefined ? {} : { eventLimit: input.eventLimit }),
+                  },
+                  input?.signal,
+                  previewTargetId,
+                  120_000,
+                ),
+            ),
+            captureRhi: onTarget(
+              (input?: { readonly runId?: string; readonly signal?: AbortSignal }) =>
+                sendPreview(
+                  'diagnostics.rhi.capture',
+                  { ...(input?.runId === undefined ? {} : { runId: input.runId }) },
+                  input?.signal,
+                  previewTargetId,
+                  240_000,
+                ),
+            ),
+          } satisfies Omit<EngineWorkspacePreview, 'target'> &
+            Pick<EngineWorkspacePlay, 'captureProfile' | 'captureRhi'>;
+          let currentAssetBinding = value.assetBinding;
           const preview: EngineWorkspacePreview & { failure?: DevKitWorkspaceError } = {
             handle: previewOwner,
             ...controls,
@@ -2261,7 +2356,9 @@ export function createDevKitWorkspaceProvider(
                 : requireCurrentTarget();
             },
             ...(previewAsset ? { asset: previewAsset } : {}),
-            ...(value.assetBinding === undefined ? {} : { assetBinding: value.assetBinding }),
+            get assetBinding() {
+              return currentAssetBinding;
+            },
             ...(value.lighting
               ? {
                   lighting: {
@@ -2284,8 +2381,18 @@ export function createDevKitWorkspaceProvider(
               : {
                   material: {
                     get: () => sendPreview<MaterialPreviewState>('preview.material.get'),
-                    set: (mesh: MaterialPreviewMesh) =>
-                      sendPreview<MaterialPreviewState>('preview.material.set', { mesh }),
+                    set: (
+                      next:
+                        | MaterialPreviewMesh
+                        | {
+                            readonly mesh?: MaterialPreviewMesh;
+                            readonly backdrop?: MaterialPreviewState['backdrop'];
+                          },
+                    ) =>
+                      sendPreview<MaterialPreviewState>(
+                        'preview.material.set',
+                        typeof next === 'string' ? { mesh: next } : next,
+                      ),
                     rotate: (input: { readonly yaw: number; readonly pitch: number }) =>
                       sendPreview<MaterialPreviewState>('preview.material.rotate', input),
                     reset: () => sendPreview<MaterialPreviewState>('preview.material.reset'),
@@ -2317,7 +2424,12 @@ export function createDevKitWorkspaceProvider(
               : {}),
             close: previewClose,
           };
-          if (adopted) previews.set(previewTargetId, preview);
+          if (adopted) {
+            previews.set(previewTargetId, preview);
+            previewBindingUpdaters.set(previewTargetId, (next) => {
+              currentAssetBinding = next;
+            });
+          }
           return { preview, controls };
         };
         capabilities = {
@@ -2338,7 +2450,10 @@ export function createDevKitWorkspaceProvider(
             await waitReady(signal);
             if (parent) timing('game-ready');
           },
-          async startPlay({ width: playWidth, height: playHeight, signal }, admitted) {
+          async startPlay(
+            { width: playWidth, height: playHeight, rhiCapture: playRhiCapture, signal },
+            admitted,
+          ) {
             assertSessionOpen();
             const playStarted = performance.now();
             const playLog = (stage: string): void => {
@@ -2387,6 +2502,7 @@ export function createDevKitWorkspaceProvider(
                   generation: input.generation,
                   ...(playWidth === undefined ? {} : { width: playWidth }),
                   ...(playHeight === undefined ? {} : { height: playHeight }),
+                  ...(playRhiCapture === true ? { rhiCapture: true } : {}),
                   ...(signal ? { signal } : {}),
                 },
                 { backend, server: projectServer, pages, catalogReady },
@@ -2409,6 +2525,7 @@ export function createDevKitWorkspaceProvider(
                 get browserGeneration() {
                   return owned.browserGeneration;
                 },
+                rhiCapture: playRhiCapture === true,
                 get failure() {
                   return owned.status.phase === 'failed' ? owned.status.failure : undefined;
                 },
@@ -2536,8 +2653,13 @@ export function createDevKitWorkspaceProvider(
             } catch (cause) {
               rebuildCause = cause;
             }
-            const degraded = pack.runtimeBinding?.()?.authority === 'degraded';
-            if (!published || degraded || rebuildCause !== undefined) {
+            const authority = pack.runtimeBinding?.()?.authority;
+            const degraded = authority === 'degraded';
+            if (
+              rebuildCause !== undefined ||
+              degraded ||
+              (!published && authority !== 'authoritative')
+            ) {
               const resolved = resolvePackSourceFailure({
                 projectRoot: facts.root,
                 pack,

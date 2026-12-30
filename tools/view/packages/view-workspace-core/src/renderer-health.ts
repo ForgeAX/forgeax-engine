@@ -35,51 +35,109 @@ const GENERIC_PLAY_WRAPPER_CODES = new Set([
   'play-failed',
 ]);
 
+const PLUGIN_WRAPPER_CODES = new Set([
+  'plugin-module-invalid',
+  'plugin-startup-failed',
+  'plugin-effect-failed',
+]);
+
+const PLAY_STACK_LOCATION_RE = /(?:https?:\/\/[^/\s)]+\/|file:\/\/[^\s)]*?\/)?((?:assets|src|packages|tools)\/[^\s()?:]+)(?:\?[^:\s)]*)?(:(\d+:\d+))/;
+
+function extractPlaySourceLocation(record: ErrorLikeRecord | null, allowStackFallback: boolean): string | undefined {
+  if (!record) return undefined;
+  const detail = asRecord(record.detail);
+  const filePath = nonEmptyString(detail?.filePath) ?? nonEmptyString(record.filePath);
+  const line = typeof detail?.line === 'number' && detail.line > 0 ? Math.trunc(detail.line) : undefined;
+  const col = typeof detail?.column === 'number' && detail.column > 0 ? Math.trunc(detail.column) : undefined;
+  if (filePath && line !== undefined) return col !== undefined ? `${filePath}:${line}:${col}` : `${filePath}:${line}`;
+  if (!allowStackFallback) return undefined;
+  const stack = nonEmptyString(record.stack) ?? nonEmptyString(detail?.stack);
+  if (!stack) return undefined;
+  for (const rawLine of stack.split('\n').slice(1)) {
+    const match = PLAY_STACK_LOCATION_RE.exec(rawLine);
+    if (match?.[1] && match[2] && !match[1].startsWith('@vite/')) return `${match[1]}${match[2]}`;
+  }
+  return undefined;
+}
+
+function isWrapperCode(code: string | undefined): boolean {
+  return code !== undefined && (GENERIC_PLAY_WRAPPER_CODES.has(code) || PLUGIN_WRAPPER_CODES.has(code));
+}
+
+function hasActionableReason(record: ErrorLikeRecord): boolean {
+  const detail = asRecord(record.detail);
+  return Boolean(
+    nonEmptyString(detail?.reason) ??
+    nonEmptyString(record.reason) ??
+    nonEmptyString(record.message) ??
+    nonEmptyString(record.hint),
+  );
+}
+
 function isBetterErrorCandidate(best: ErrorLikeRecord, candidate: ErrorLikeRecord): boolean {
   const code = nonEmptyString(candidate.code);
   const bestCode = nonEmptyString(best.code);
-  const candidateSpecific = code !== undefined && !GENERIC_PLAY_WRAPPER_CODES.has(code);
+  const bestIsConcreteLeaf = bestCode === undefined && Boolean(nonEmptyString(best.message));
+  const candidateSpecific = code !== undefined && !isWrapperCode(code);
   if (candidateSpecific) return true;
-  const bestGeneric = bestCode === undefined || GENERIC_PLAY_WRAPPER_CODES.has(bestCode);
-  if (!bestGeneric) return false;
-  const detail = asRecord(candidate.detail);
-  return Boolean(
-    nonEmptyString(detail?.reason) ??
-    nonEmptyString(candidate.reason) ??
-    nonEmptyString(candidate.message) ??
-    nonEmptyString(candidate.hint),
-  );
+  if (bestIsConcreteLeaf) return false;
+  if (code !== undefined && PLUGIN_WRAPPER_CODES.has(code) && (bestCode === undefined || GENERIC_PLAY_WRAPPER_CODES.has(bestCode))) {
+    return true;
+  }
+  const bestWrapper = bestCode === undefined || isWrapperCode(bestCode);
+  if (!bestWrapper) return false;
+  if (!hasActionableReason(candidate)) return false;
+  // Prefer a concrete leaf error message (no wrapper code) over a wrapper stub.
+  if (code === undefined && nonEmptyString(candidate.message)) return true;
+  return !nonEmptyString(best.message) || !isWrapperCode(code);
 }
 
-function nextNestedErrorRecord(current: ErrorLikeRecord): ErrorLikeRecord | null {
+function nestedErrorCandidates(current: ErrorLikeRecord): ErrorLikeRecord[] {
   const detail = asRecord(current.detail);
-  return asRecord(
-    current.rootCause ??
-      detail?.rootCause ??
-      current.error ??
-      detail?.error ??
-      current.failure ??
-      detail?.failure ??
-      current.cause ??
-      detail?.cause ??
-      current.payload ??
-      detail?.payload,
-  );
+  const raw = [
+    current.rootCause,
+    detail?.rootCause,
+    current.error,
+    detail?.error,
+    current.failure,
+    detail?.failure,
+    detail?.cause,
+    current.cause,
+    current.payload,
+    detail?.payload,
+  ];
+  const out: ErrorLikeRecord[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (rec) out.push(rec);
+  }
+  return out;
+}
+
+function collectErrorChain(input: unknown): ErrorLikeRecord[] {
+  const root = asRecord(input);
+  if (!root) return [];
+  const chain: ErrorLikeRecord[] = [];
+  const seen = new Set<object>();
+  const walk = (node: ErrorLikeRecord, depth: number) => {
+    if (depth > 8 || seen.has(node)) return;
+    seen.add(node);
+    chain.push(node);
+    for (const child of nestedErrorCandidates(node)) {
+      walk(child, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return chain;
 }
 
 function unwrapErrorRecord(input: unknown): ErrorLikeRecord | null {
-  const record = asRecord(input);
-  if (!record) return null;
-  const seen = new Set<object>();
-  let current = record;
-  let best = record;
-  for (let depth = 0; depth < 8; depth += 1) {
-    if (seen.has(current)) break;
-    seen.add(current);
-    if (depth > 0 && isBetterErrorCandidate(best, current)) best = current;
-    const next = nextNestedErrorRecord(current);
-    if (!next) break;
-    current = next;
+  const chain = collectErrorChain(input);
+  if (chain.length === 0) return null;
+  let best = chain[0] as ErrorLikeRecord;
+  for (let i = 1; i < chain.length; i += 1) {
+    const candidate = chain[i] as ErrorLikeRecord;
+    if (isBetterErrorCandidate(best, candidate)) best = candidate;
   }
   return best;
 }
@@ -175,19 +233,122 @@ export function formatDeviceLostReason(input: unknown, fallback = 'WebGPU device
   );
 }
 
+function findInnermostPluginWrapper(chain: readonly ErrorLikeRecord[]): ErrorLikeRecord | undefined {
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const item = chain[i] as ErrorLikeRecord;
+    if (PLUGIN_WRAPPER_CODES.has(nonEmptyString(item.code) ?? '')) return item;
+  }
+  return undefined;
+}
+
+function selectPlayFailureCode(
+  input: unknown,
+  record: ErrorLikeRecord | null,
+  detail: ErrorLikeRecord | null,
+  nested: ErrorLikeRecord | null,
+  chain: readonly ErrorLikeRecord[],
+): string {
+  const pluginWrapper = findInnermostPluginWrapper(chain);
+  const specificCodeRecord = chain.find((item) => {
+    const c = nonEmptyString(item.code);
+    return c !== undefined && !isWrapperCode(c);
+  });
+  const candidate =
+    nonEmptyString(specificCodeRecord?.code) ??
+    nonEmptyString(pluginWrapper?.code) ??
+    nonEmptyString(nested?.code) ??
+    nonEmptyString(record?.code) ??
+    nonEmptyString(detail?.code);
+  if (candidate) return candidate;
+  const text = String(input);
+  if (/plugin-publication-mismatch/i.test(text)) return 'plugin-publication-mismatch';
+  if (/plugin-startup-failed|unable to start the game/i.test(text)) return 'plugin-startup-failed';
+  return 'play-failed';
+}
+
+function resolvePlayFailureReason(
+  input: unknown,
+  record: ErrorLikeRecord | null,
+  detail: ErrorLikeRecord | null,
+  nested: ErrorLikeRecord | null,
+  nestedDetail: ErrorLikeRecord | null,
+  fallback: string,
+): string {
+  const candidates = [
+    nestedDetail?.reason,
+    nested?.reason,
+    nested?.message,
+    detail?.reason,
+    record?.reason,
+    record?.message,
+    nested?.expected,
+    record?.expected,
+    nested?.hint,
+    record?.hint,
+    typeof input === 'string' ? input : undefined,
+    input instanceof Error ? input.message : undefined,
+  ];
+  for (const candidate of candidates) {
+    const text = nonEmptyString(candidate);
+    if (text) return text;
+  }
+  return fallback;
+}
+
+function resolvePlayFailureHint(
+  record: ErrorLikeRecord | null,
+  nested: ErrorLikeRecord | null,
+  chain: readonly ErrorLikeRecord[],
+  reason: string,
+): string | undefined {
+  const pluginWrapper = findInnermostPluginWrapper(chain);
+  const specificCodeRecord = chain.find((item) => {
+    const c = nonEmptyString(item.code);
+    return c !== undefined && !isWrapperCode(c);
+  });
+  const rawHint =
+    nonEmptyString(specificCodeRecord?.hint) ??
+    nonEmptyString(pluginWrapper?.hint) ??
+    nonEmptyString(nested?.hint) ??
+    nonEmptyString(record?.hint);
+  return rawHint && rawHint !== reason ? rawHint : undefined;
+}
+
+function resolvePlayFailureReasonAndHint(
+  input: unknown,
+  record: ErrorLikeRecord | null,
+  detail: ErrorLikeRecord | null,
+  nested: ErrorLikeRecord | null,
+  nestedDetail: ErrorLikeRecord | null,
+  chain: readonly ErrorLikeRecord[],
+  fallback: string,
+): { readonly reason: string; readonly hint?: string } {
+  const rawReason = resolvePlayFailureReason(input, record, detail, nested, nestedDetail, fallback);
+  const unwrappedPastWrapper =
+    nested !== null &&
+    nested !== record &&
+    chain.some((item) => item !== nested && isWrapperCode(nonEmptyString(item.code)));
+  const location =
+    extractPlaySourceLocation(nested, unwrappedPastWrapper) ??
+    extractPlaySourceLocation(record, false);
+  const reason = location && !rawReason.includes(location) ? `${rawReason} (${location})` : rawReason;
+  const hint = resolvePlayFailureHint(record, nested, chain, reason);
+  return { reason, ...(hint ? { hint } : {}) };
+}
+
 export function formatPlayFailureAlert(
   input: unknown,
   options: { targetId?: string; occurredAt?: number; fallback?: string } = {},
 ): RendererHealthAlert {
   const fallback = options.fallback ?? 'Play session failed to start';
-  const deviceLost = isDeviceLostError(input);
-  if (deviceLost) {
+  if (isDeviceLostError(input)) {
+    const details = formatErrorDetails(input);
     return {
       kind: 'device-lost',
       code: 'device-lost',
       reason: formatDeviceLostReason(input),
       ...(options.targetId ? { targetId: options.targetId } : {}),
-      ...(formatErrorDetails(input) ? { details: formatErrorDetails(input) } : {}),
+      ...(details ? { details } : {}),
       occurredAt: options.occurredAt ?? Date.now(),
     };
   }
@@ -195,31 +356,17 @@ export function formatPlayFailureAlert(
   const detail = asRecord(record?.detail);
   const nested = unwrapErrorRecord(input);
   const nestedDetail = asRecord(nested?.detail);
-  const code =
-    nonEmptyString(nested?.code) ??
-    nonEmptyString(record?.code) ??
-    nonEmptyString(detail?.code) ??
-    (/plugin-publication-mismatch/i.test(String(input))
-      ? 'plugin-publication-mismatch'
-      : /plugin-startup-failed|unable to start the game/i.test(String(input))
-        ? 'plugin-startup-failed'
-        : 'play-failed');
-  const reason =
-    nonEmptyString(nestedDetail?.reason) ??
-    nonEmptyString(detail?.reason) ??
-    nonEmptyString(nested?.reason) ??
-    nonEmptyString(record?.reason) ??
-    nonEmptyString(nested?.message) ??
-    nonEmptyString(record?.message) ??
-    nonEmptyString(nested?.expected) ??
-    nonEmptyString(record?.expected) ??
-    nonEmptyString(nested?.hint) ??
-    nonEmptyString(record?.hint) ??
-    (typeof input === 'string' ? nonEmptyString(input) : undefined) ??
-    (input instanceof Error ? nonEmptyString(input.message) : undefined) ??
-    fallback;
-  const rawHint = nonEmptyString(nested?.hint) ?? nonEmptyString(record?.hint);
-  const hint = rawHint && rawHint !== reason ? rawHint : undefined;
+  const chain = collectErrorChain(record);
+  const code = selectPlayFailureCode(input, record, detail, nested, chain);
+  const { reason, hint } = resolvePlayFailureReasonAndHint(
+    input,
+    record,
+    detail,
+    nested,
+    nestedDetail,
+    chain,
+    fallback,
+  );
   const details = formatErrorDetails(input);
   return {
     kind: 'play-failed',

@@ -4,7 +4,7 @@ import {
   ANTIALIAS_MSAA,
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DEFAULT_STANDARD_PROFILE,
   DepthOfField,
@@ -184,7 +184,7 @@ it.each([
   ...(['forward', 'deferred'] as const).flatMap((renderPath) => [
     { renderPath, antialias: ANTIALIAS_TAA, scale: 1, name: 'TAA' },
     { renderPath, antialias: ANTIALIAS_TAA, scale: 0.5, name: 'TAAU' },
-    { renderPath, antialias: ANTIALIAS_TSR, scale: 0.5, name: 'TSR' },
+    { renderPath, antialias: ANTIALIAS_TEMPORAL_UPSCALER, scale: 0.5, name: 'TemporalUpscaler' },
   ]),
 ] as const)('spreads a defocused far silhouette before $name ($renderPath)', async ({
   renderPath,
@@ -231,10 +231,12 @@ it.each([
     await read();
     const blurred = await read();
     const inspection = fixture.renderer.inspect();
-    if (antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR) {
+    if (antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TEMPORAL_UPSCALER) {
       const passes = inspection.perFramePassNames;
       const dof = passes.indexOf('dof-composite');
-      const resolve = passes.indexOf(antialias === ANTIALIAS_TSR ? 'tsr-analyze' : 'taa-resolve');
+      const resolve = passes.indexOf(
+        antialias === ANTIALIAS_TEMPORAL_UPSCALER ? 'temporal-upscaler-analyze' : 'taa-resolve',
+      );
       expect(dof).toBeGreaterThanOrEqual(0);
       expect(resolve).toBeGreaterThan(dof);
     }
@@ -256,7 +258,7 @@ it.each([
     const refocused = await read();
     expect(refocused[outside]).toBeLessThanOrEqual(8);
     expect(refocused[inside]).toBeGreaterThan(100);
-    if (antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR) {
+    if (antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TEMPORAL_UPSCALER) {
     }
   } finally {
     releaseTransforms();
@@ -264,8 +266,8 @@ it.each([
   }
 }, 60_000);
 
-// UE runs DiaphragmDOF on the pre-TSR scene color (PostProcessing.cpp), so TSR resolves the blur.
-it('blurs before the TSR resolve and keeps the blur through it', async () => {
+// runs DiaphragmDOF on the pre-TemporalUpscaler scene color, so TemporalUpscaler resolves the blur.
+it('blurs before the TemporalUpscaler resolve and keeps the blur through it', async () => {
   const width = 129;
   const height = 73;
   const fixture = await createGpuRendererFixture({ width, height });
@@ -297,7 +299,7 @@ it('blurs before the TSR resolve and keeps the blur through it', async () => {
             aspect: width / height,
             near: 0.1,
             far: 100,
-            antialias: ANTIALIAS_TSR,
+            antialias: ANTIALIAS_TEMPORAL_UPSCALER,
             tonemap: TONEMAP_NONE,
             clearColor: [0, 0, 0, 1],
           },
@@ -322,7 +324,7 @@ it('blurs before the TSR resolve and keeps the blur through it', async () => {
     }
     const names = fixture.renderer.inspect().perFramePassNames;
     const focus = names.indexOf('dof-composite');
-    const resolve = names.indexOf('tsr-analyze');
+    const resolve = names.indexOf('temporal-upscaler-analyze');
     expect(focus).toBeGreaterThan(-1);
     expect(resolve).toBeGreaterThan(focus);
     // The cube spans roughly x 51..77 on the center row; x 80 is cleared background.

@@ -1,3 +1,3 @@
   for (var li = 1u; li < fb_dir_count; li++) {
-__FX_TPL_1__
+KERNEL_UNIFORM_DIRECTIONAL_BODY
   }

@@ -1,17 +1,5 @@
-// ForgeaX TypeScript implementation of WaterSystem::ComputeUnderwaterPostProcess,
-// GetWaterBodyDepthUnderwater, WaterSystem::Tick underwater audio transition state, and
-// Water view orchestrator::ShouldHaveWaterZoneViewData multi-view isolation
-// (SI metric meters, ForgeaX RH Y-up basis).
-//
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterSubsystem.h:21,39-75,130-154,244
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp:77-115,184,
-//     264-273,475-488,769-1012
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp:778-786
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp:156-181,499-513
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp:41,66-69
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyLakeComponent.cpp:208-274
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyRiverComponent.cpp:510-581
-//   - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyCustomComponent.cpp:31-39
+// Underwater camera view selection, immersion depth evaluation, audio transition state,
+// and offscreen view isolation in SI meters and ForgeAX right-handed Y-up coordinates.
 
 import {
   err,
@@ -27,8 +15,8 @@ import {
 import {
   type CompiledWaterSpline,
   compileWaterSpline,
-  UE_KINDA_SMALL_NUMBER,
-  UE_SMALL_NUMBER,
+  WATER_COARSE_EPSILON,
+  WATER_EPSILON,
   WATER_PLANAR_SPLINE_POLYLINE_MAX_ERROR_M,
 } from './body-spline.js';
 import {
@@ -55,32 +43,32 @@ import { queryWaterBodySnapshot } from './query.js';
 import { projectWorldPointToWaterSpline } from './query-spline.js';
 import { isWaterBodyWaveSupported } from './waves.js';
 
-/** r.Water.UnderwaterCollisionTraceDistance = 100.f cm -> 1.0 m (WaterSubsystem.cpp:101-107). */
+/** Broad-phase upward collision sweep distance and sphere radius (m) for underwater detection. */
 export const WATER_UNDERWATER_COLLISION_TRACE_DISTANCE_M = 1.0;
 
-/** r.Water.UnderwaterCollisionPreciseTraceDistance = 10.f cm -> 0.10 m (WaterSubsystem.cpp:109-115). */
+/** Refined point-in-water sphere probe radius (m) when the camera lies below a broad-phase hit. */
 export const WATER_UNDERWATER_PRECISE_TRACE_DISTANCE_M = 0.1;
 
-/** ViewTolerance = 1.0f cm -> 0.01 m in bIsViewLocationUnderImpactPoint (WaterSubsystem.cpp:903-907). */
+/** Vertical tolerance (m) deciding whether the camera is below a broad-phase water impact point. */
 export const WATER_UNDERWATER_IMPACT_VIEW_TOLERANCE_M = 0.01;
 
-/** Fudge box horizontal half-extent = 10.0f cm -> 0.10 m (WaterSubsystem.cpp:787). */
+/** Horizontal meniscus tolerance box half-extent (m) around the camera position. */
 export const WATER_UNDERWATER_FUDGE_HALF_EXTENT_XZ_M = 0.1;
 
-/** Base vertical fudge = 10.0f cm -> 0.10 m multiplied by WaveInfo.AttenuationFactor (WaterSubsystem.cpp:786). */
+/** Base vertical meniscus tolerance half-height (m), scaled by wave attenuation factor. */
 export const WATER_UNDERWATER_FUDGE_BASE_HEIGHT_M = 0.1;
 
-/** CachedDepthUnderwater dry sentinel = -1 (< 0 when not underwater for post-process, WaterSubsystem.cpp:811). */
+/** Sentinel underwater depth (m) reported when underwater post-processing is inactive. */
 export const WATER_UNDERWATER_DRY_SENTINEL_DEPTH_M = -1.0;
 
 const VIEW_SPLINE_CACHE = new WeakMap<WaterBodyAsset['spline'], CompiledWaterSpline | null>();
 const VIEW_RING_CACHE = new WeakMap<WaterBodyAsset['spline'], readonly Vec2[]>();
 
 /**
- * Mapping of `EViewWaterIntersection` (`SceneView.h` / `WaterSubsystem.cpp:1000-1011`):
- *   - `'above-water'`           -> `EViewWaterIntersection::OutsideWater`
- *   - `'possibly-intersecting'` -> `EViewWaterIntersection::PossiblyIntersectingWater`
- *   - `'underwater'`            -> `EViewWaterIntersection::InsideWater`
+ * Classification of the camera frustum relative to the water surface envelope:
+ *   - `'above-water'`: near plane strictly above the maximum wave crest;
+ *   - `'possibly-intersecting'`: near plane overlaps the wave amplitude band;
+ *   - `'underwater'`: near plane strictly below the minimum wave trough.
  */
 export type WaterIntersection = 'above-water' | 'possibly-intersecting' | 'underwater';
 
@@ -99,13 +87,13 @@ export interface WaterViewInput {
   readonly traceGeneration: number;
   readonly positionM: Vec3;
   readonly timeSeconds: number;
-  /** ViewToNearPlaneCornerDistance in meters (WaterSubsystem.cpp:833-834). */
+  /** Distance from camera origin to the farthest near-plane frustum corner in meters. */
   readonly nearPlaneCornerDistanceM?: number | undefined;
-  /** SceneView->Family->EngineShowFlags.PostProcessing != 0 (WaterSubsystem.cpp:806). */
+  /** Whether post-processing is enabled for this view. */
   readonly postProcessEnabled?: boolean | undefined;
-  /** r.Water.EnableUnderwaterPostProcess != 0 (WaterSubsystem.cpp:807). */
+  /** Whether underwater post-processing is enabled. */
   readonly underwaterPostProcessEnabled?: boolean | undefined;
-  /** SceneView->Family->EngineShowFlags.PathTracing != 0 (WaterSubsystem.cpp:808). */
+  /** Whether path tracing is active (disables raster underwater post-processing). */
   readonly pathTracingEnabled?: boolean | undefined;
   readonly viewKind?: WaterViewKind | undefined;
   readonly isOffscreen?: boolean | undefined;
@@ -134,16 +122,16 @@ export interface WaterViewState {
   readonly intersection: WaterIntersection;
   readonly selectedBody?: string;
   /**
-   * 1:1 `WaterSystem::CachedDepthUnderwater` / `SceneView->UnderwaterDepth` (`WaterSubsystem.cpp:811, 987, 999`):
-   * - `-1.0` when underwater post-process is inactive;
-   * - Retains negative values in `[-max(MaxWaveHeight, Attenuation * 0.10 m), 0)` inside the meniscus Fudge box
-   *   (NEVER clamped via `Math.max(..., 0)`!).
+   * Camera underwater immersion depth in meters:
+   * - `-1.0` (`WATER_UNDERWATER_DRY_SENTINEL_DEPTH_M`) when underwater post-processing is inactive;
+   * - Preserves small negative values in `[-max(maxWaveHeight, attenuation * 0.10 m), 0)` inside
+   *   the meniscus tolerance box without clamping to zero.
    */
   readonly depthUnderwaterM: number;
-  /** Alias of `depthUnderwaterM` preserving negative meniscus Fudge immersion depth without zero-clamping. */
+  /** Alias of `depthUnderwaterM` preserving negative meniscus immersion depth without zero-clamping. */
   readonly immersionM: number;
   readonly visualPpActive: boolean;
-  /** True strictly when `depthUnderwaterM > 0.0` (`WaterSubsystem.cpp:264-273, 983`). */
+  /** True strictly when `depthUnderwaterM > 0.0`. */
   readonly audioUnderwater: boolean;
   readonly postProcess?: WaterPostProcessSelection;
   readonly overlappedBodies: readonly string[];
@@ -197,9 +185,8 @@ function vec3Dist(left: Vec3, right: Vec3): number {
 }
 
 /**
- * Implementation of `Water view orchestrator::ShouldHaveWaterZoneViewData` (`WaterViewExtension.cpp:778-786`):
- * returns `true` ONLY for primary display views and `false` for offscreen reflection, planar-reflection,
- * shadow, scene-capture, cube-capture, virtual-texture, or hit-proxy passes.
+ * Primary-view guard: returns `true` only for primary display views and `false` for offscreen
+ * reflection, planar-reflection, shadow, scene-capture, cube-capture, virtual-texture, or hit-proxy passes.
  */
 export function shouldWaterViewUpdatePrimaryState(
   view: Pick<WaterViewInput, 'viewId' | 'viewKind' | 'isOffscreen'>,
@@ -259,10 +246,7 @@ function getClosedSplineRingLocalXZ(
   return frozen;
 }
 
-/**
- *  `WaterBody::HasWaves()` (`WaterBodyComponent.cpp:161-168`):
- * true iff body type supports waves (`Lake`, `Ocean`, `Transition/Custom`) and a valid WaveSet is assigned.
- */
+/** Returns true when a body type supports waves and references a valid wave set. */
 function bodyHasActiveWaves(body: WaterBodySnapshot): boolean {
   if (!isWaterBodyWaveSupported(body.asset.type)) {
     return false;
@@ -317,10 +301,10 @@ function resolvePrismVerticalBoundsLocalY(
         surfaceYM,
         descriptor.box.centerM[1] + descriptor.box.halfExtentsM[1] + oceanLiftM,
       );
-      return [Math.min(boxMinY, boxMaxY - UE_KINDA_SMALL_NUMBER), boxMaxY];
+      return [Math.min(boxMinY, boxMaxY - WATER_COARSE_EPSILON), boxMaxY];
     }
     const halfHeightM = Math.max(
-      UE_KINDA_SMALL_NUMBER,
+      WATER_COARSE_EPSILON,
       asset.collision.collisionHalfHeightM ?? WATER_OCEAN_DEFAULT_COLLISION_HALF_EXTENTS_M[1],
     );
     return [
@@ -337,7 +321,7 @@ function resolvePrismVerticalBoundsLocalY(
   }
 
   const lakeDepthM = Math.max(
-    UE_KINDA_SMALL_NUMBER,
+    WATER_COARSE_EPSILON,
     resolveLakeDefaultDepthM(asset, compiledSpline),
   );
   return [
@@ -412,7 +396,7 @@ function closestPointOnOceanCollisionWorld(
 
   for (const hole of collectOceanCollisionHolesLocalXZ(asset, compiledSpline)) {
     const holeNearest = closestPointOnPolygonXZ(hole, [clampedX, clampedZ]);
-    if (holeNearest.inside && holeNearest.distanceM > UE_SMALL_NUMBER) {
+    if (holeNearest.inside && holeNearest.distanceM > WATER_EPSILON) {
       clampedX = holeNearest.pointXZ[0];
       clampedZ = holeNearest.pointXZ[1];
       break;
@@ -476,7 +460,7 @@ function resolveRiverCollisionDepthM(body: WaterBodySnapshot, splineDepthM: numb
     splineDepthM > 0.0
       ? splineDepthM
       : Math.max(body.asset.collision.channelDepthM ?? 0.0, body.asset.channelDepthM ?? 0.0);
-  return Math.max(UE_KINDA_SMALL_NUMBER, authoredDepthM);
+  return Math.max(WATER_COARSE_EPSILON, authoredDepthM);
 }
 
 function closestPointOnRiverCollisionWorld(
@@ -489,7 +473,7 @@ function closestPointOnRiverCollisionWorld(
     return undefined;
   }
   const proj = projectWorldPointToWaterSpline(compiledSpline, worldPointM, worldMatrixM);
-  const halfWidthM = Math.max(UE_KINDA_SMALL_NUMBER * 0.5, proj.widthM * 0.5);
+  const halfWidthM = Math.max(WATER_COARSE_EPSILON * 0.5, proj.widthM * 0.5);
   const depthM = resolveRiverCollisionDepthM(body, proj.depthM);
   const heightOffsetM = body.asset.collision.collisionHeightOffsetM ?? 0.0;
   const maxNormM = Math.max(0.0, heightOffsetM);
@@ -766,10 +750,7 @@ function closestPointOnBodyCollisionVolume3D(
   return closestPointOnCustomCollisionWorld(body, compiledSpline, worldPointM, worldMatrixM);
 }
 
-/**
- * 1:1 3D sphere sweep `SweepMultiByChannel(ViewLocation, ViewLocation + (0, +sweepUpM, 0), MakeSphere(radiusM))`
- * (`WaterSubsystem.cpp:850, 912`).
- */
+/** Sweeps a sphere vertically upward from `viewPositionM` by `sweepUpM` against the body's collision volume. */
 function sweepBodyCollisionSphere3D(
   body: WaterBodySnapshot,
   viewPositionM: Vec3,
@@ -815,10 +796,9 @@ function sweepBodyCollisionSphere3D(
 }
 
 /**
- * 1:1 `Hits.Sort` priority ordering (`WaterSubsystem.cpp:860-876`):
- * - Prefer bodies with active waves over waveless bodies;
- * - When `hasWaves` matches, higher `overlapPriority` wins (`APriority > BPriority`);
- * - Deterministic `guid` tie-breaker.
+ * Deterministic collision hit ordering:
+ * - Prefer bodies with active waves over calm bodies;
+ * - Break ties by higher `overlapPriority`, then lexicographically by `guid`.
  */
 function compareCollisionSweepHits(left: CollisionSweepHit, right: CollisionSweepHit): number {
   if (left.hasWaves === right.hasWaves) {
@@ -868,10 +848,7 @@ function estimateBodyVolumeSizeM3(body: WaterBodySnapshot): number {
   return Math.max(0.0, (maxX - minX) * spanY * (maxZ - minZ) * scaleVol);
 }
 
-/**
- * 1:1 `WaterBody::GetPostProcessProperties` (`WaterBodyComponent.cpp:499-513`)
- * + optional temporal weight smoothing.
- */
+/** Builds underwater post-process blend parameters with optional temporal weight smoothing. */
 function buildPostProcessSelection(
   body: WaterBodySnapshot,
   view: WaterViewInput,
@@ -913,11 +890,9 @@ function buildPostProcessSelection(
 }
 
 /**
- * 1:1 `GetWaterBodyDepthUnderwater` (`WaterSubsystem.cpp:782-799`):
- *   `ZFudgeFactor = Max(WaveInfo.MaxHeight, WaveInfo.AttenuationFactor * 0.10 m)`
- *   `BoxToCheckAgainst = BuildAABB(WorldLocation, (0.10 m, ZFudgeFactor, 0.10 m))`
- *   If `ImmersionDepth >= 0` or `BoxToCheckAgainst.IsInsideOrOn(WaterSurfaceLocation)`,
- *   returns `{ active: true, depthUnderwaterM: ImmersionDepth }` (preserving negative `[-0.10 m, 0)` values!).
+ * Evaluates whether the camera lies underwater or inside the wave meniscus tolerance box:
+ *   `yFudgeFactorM = max(maxWaveHeightM, waveAttenuationFactor * 0.10 m)`
+ * Preserves small negative immersion depths inside the meniscus tolerance box.
  */
 function evaluateWaterBodyDepthUnderwater(
   query: WaterBodyPostProcessQuery,
@@ -1129,9 +1104,7 @@ function evaluateQueriesForPostProcessSelection(
   };
 }
 
-/**
- * Implementation of `WaterSystem::ComputeUnderwaterPostProcess` (`WaterSubsystem.cpp:801-1012`).
- */
+/** Evaluates underwater intersection, immersion depth, and post-process selection for a camera view. */
 export function selectWaterView(
   input: WaterViewSelectionInput,
 ): Result<WaterViewState, WaterViewError> {
@@ -1217,12 +1190,11 @@ export function selectWaterView(
 }
 
 /**
- * Multi-view `WaterSystem` underwater state tracker (`WaterSubsystem.cpp:184, 264-273, 801-1012`):
- * - Isolates primary display view states from offscreen reflection / shadow / scene-capture passes so
- *   offscreen views NEVER overwrite or clear primary viewport underwater post-process or audio state;
+ * Multi-view underwater state tracker:
+ * - Isolates primary display view states from offscreen reflection, shadow, and capture passes so
+ *   offscreen views never overwrite primary underwater post-process or audio state;
  * - Smooths post-process blend weights per primary view when `blendSmoothingAlpha` is configured;
- * - Fires `OnCameraUnderwaterStateChanged(bIsUnderWater, DepthUnderwater)` transitions strictly on
- *   `CachedDepthUnderwater > 0` crossings during `tickAudioState()`.
+ * - Fires underwater audio transition listeners strictly on `depthUnderwaterM > 0` crossings.
  */
 export class WaterViewStateManager {
   private readonly primaryViews = new Map<string, WaterViewState>();
@@ -1288,9 +1260,7 @@ export class WaterViewStateManager {
     return evaluated;
   }
 
-  /**
-   * 1:1 `WaterSystem::Tick` underwater audio transition broadcast (`WaterSubsystem.cpp:264-273`).
-   */
+  /** Broadcasts underwater audio transition callbacks on strict zero crossings of immersion depth. */
   tickAudioState(): boolean {
     if (!this.underwaterForAudio && this.cachedDepthUnderwaterM > 0.0) {
       this.underwaterForAudio = true;

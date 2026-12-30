@@ -22,12 +22,17 @@ afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
 });
 
-it('rejects legacy parent-bearing source materials explicitly while loading flat parents normally', async () => {
+it('loads parent-bearing source materials and propagates parent updates on reload', async () => {
   const f = fixture(true);
   f.publish(1);
   const parent = (await f.registry.load(PARENT, 'material')).unwrap();
   expect(f.registry.read(parent).unwrap().values?.roughness).toBe(0.1);
-  expect((await f.registry.load(ROOT, 'material')).ok).toBe(false);
+  const child = (await f.registry.load(ROOT, 'material')).unwrap();
+  expect(f.registry.read(child).unwrap().values?.roughness).toBe(0.1);
+  f.publish(2);
+  (await f.registry.reload(child, { conflict: 'reject' })).unwrap();
+  expect(f.registry.read(child).unwrap().values?.roughness).toBe(0.2);
+  f.registry.release(child).unwrap();
   f.registry.release(parent).unwrap();
 });
 

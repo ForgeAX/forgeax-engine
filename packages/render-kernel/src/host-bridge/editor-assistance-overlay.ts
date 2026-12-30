@@ -4,7 +4,7 @@ import {
   EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL,
   EDITOR_ASSISTANCE_TRI_OCCLUDED_WGSL,
 } from '@forgeax/engine-shader';
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import type { MeshAsset } from '@forgeax/engine-types';
 import type { KernelAssetApi, KernelOwnedAssetApi } from '../contract.js';
 import { type KernelError, ok, type Result } from '../errors.js';

@@ -1,4 +1,3 @@
-__FX_TPL_0__
 struct SceneLightGpu {
   position_range: vec4<f32>,
   direction_intensity: vec4<f32>,
@@ -13,7 +12,6 @@ struct LightTreeNode {
   box_max: vec3<f32>,
   light: u32,
 };
-__FX_TPL_1__
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;

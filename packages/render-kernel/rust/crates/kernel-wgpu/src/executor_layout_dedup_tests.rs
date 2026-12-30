@@ -1005,3 +1005,59 @@ fn cs_inc() {
     assert_eq!(read_u32(&exec, 621), 4, "buffer A should increment 4 times");
     assert_eq!(read_u32(&exec, 622), 2, "buffer B should increment 2 times");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn spirv_passthrough_requires_standard_4bgl_without_custom_or_explicit_layouts() {
+    let mut desc = NativeShaderProgramDesc {
+        code: String::new(),
+        vertex_entry_point: Some("vs_main".to_owned()),
+        fragment_entry_point: Some("fs_main".to_owned()),
+        compute_entry_point: None,
+        vertex_buffer_layouts: Vec::new(),
+        primitive_topology: None,
+        cull_mode: None,
+        front_face: None,
+        depth_format: None,
+        depth_stencil: None,
+        blend_mode: None,
+        blend_state: None,
+        alpha_to_coverage: Some(false),
+        color_formats: Vec::new(),
+        color_targets: Vec::new(),
+        no_color_targets: false,
+        sample_count: 1,
+        label: None,
+        layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
+        custom_material_layout: None,
+        bind_group_layouts: None,
+        max_vertex_stream_count: None,
+        vertex_stream_mask: None,
+    };
+    assert!(SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+
+    // Empty explicit bind_group_layouts vec carries no overrides and remains eligible.
+    desc.bind_group_layouts = Some(Vec::new());
+    assert!(SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+
+    // Non-empty explicit bind_group_layouts must fall back to standard WGSL compilation.
+    desc.bind_group_layouts = Some(vec![Vec::new()]);
+    assert!(!SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+    desc.bind_group_layouts = None;
+
+    // Custom @group(1) layouts can contain sparse bindings that wgpu-hal compacts.
+    desc.custom_material_layout = Some(vec![crate::types::NativeCustomMaterialLayoutEntry {
+        binding: 9,
+        visibility: "fragment".to_owned(),
+        kind: "texture_2d".to_owned(),
+    }]);
+    assert!(!SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+
+    desc.custom_material_layout = None;
+    desc.compute_entry_point = Some("cs_main".to_owned());
+    assert!(!SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+
+    desc.compute_entry_point = None;
+    desc.layout_family_id = 0;
+    assert!(!SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(&desc));
+}

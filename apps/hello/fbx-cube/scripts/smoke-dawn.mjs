@@ -21,7 +21,7 @@ import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs'
 //   cube is present, shaded, and occludes the black background), which is the
 //   falsifiable signal available for this fixture.
 //
-// Falsification check (plan-strategy §5.4, AGENTS.md LO 5.1 black-screen
+// Falsification check (plan-strategy §5.4, black-screen
 // lesson): run with FALSIFY=blank to swap the expected center colour to the
 // cleared-black background value. The center-vs-black distance assertion then
 // trips and the smoke exits non-zero, proving the pixel assertion is sensitive

@@ -1,18 +1,18 @@
-import {
-  type KernelCullParams,
-  type KernelStandardCameraInput,
-  type KernelStandardPipelineFrame,
-  resolveRoundedScaledExtent,
-  runStandardFrameCulls,
-} from '@forgeax/engine-shader/kernel-srp';
-import { extractProjectionNearFar } from '@forgeax/engine-shader/srp-hzb';
+import { extractProjectionNearFar } from '@forgeax/engine-shader/feature-hzb';
 import {
   SCENE_VELOCITY_INSTANCED_WGSL,
   SCENE_VELOCITY_MASKED_WGSL,
   SCENE_VELOCITY_SKINNED_UNIFORM_WGSL,
   SCENE_VELOCITY_SKINNED_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
-} from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/feature-scene-velocity';
+import {
+  type KernelCullParams,
+  type KernelStandardCameraInput,
+  type KernelStandardPipelineFrame,
+  resolveRoundedScaledExtent,
+  runStandardFrameCulls,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
@@ -27,8 +27,8 @@ import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles
 import {
   applyKernelPreViewTranslation,
   buildKernelCameraOptics,
-  cameraTsrPreset,
-  KernelSrpFeatureSuite,
+  cameraTemporalUpscalerPreset,
+  KernelRenderFeatureSuite,
   KernelStableViewOrigin,
 } from '../index.js';
 import {
@@ -45,15 +45,15 @@ import {
   type TemporalViewEvaluationInput,
 } from '../pipeline/features/taa-feature.js';
 import {
-  applyTsrJitterToCamera,
-  createTsrCameraJitterScratch,
-  createTsrKernelFeature,
-  supportsTsrCapabilities,
-  supportsTsrRaster,
-  TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
+  applyTemporalUpscalerJitterToCamera,
+  createTemporalUpscalerCameraJitterScratch,
+  createTemporalUpscalerKernelFeature,
+  supportsTemporalUpscalerCapabilities,
+  supportsTemporalUpscalerRaster,
+  TEMPORAL_UPSCALER_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
   temporalMaterialTextureMipBias,
-  usesTsrCompute,
-} from '../pipeline/features/tsr-feature.js';
+  usesTemporalUpscalerCompute,
+} from '../pipeline/features/temporal-upscaler-feature.js';
 
 interface RecordedBindingEntry {
   readonly slot: number;
@@ -543,7 +543,7 @@ describe('Single-varying clipDelta scene velocity (V2P-P0-3, VTX-P0-5)', () => {
   });
 });
 
-describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster caps, zero-alloc jitter & mip bias', () => {
+describe('TemporalUpscaler restoration: copy-buffer AE sync, secondary-reactivity, raster caps, zero-alloc jitter & mip bias', () => {
   it('keeps culling finite on a jittered infinite reverse-Z view and cuts old depth history', () => {
     const fields = {
       fov: Math.PI / 3,
@@ -561,14 +561,14 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     expect(optics.far).toBe(50_000);
     expect(optics.proj[10]).toBe(0);
     expect(optics.proj[14]).toBe(Math.fround(fields.near));
-    const tilted = applyTsrJitterToCamera(
+    const tilted = applyTemporalUpscalerJitterToCamera(
       makeBaseCamera({ ...optics, viewProj: optics.proj }),
       5,
       1287,
       724,
       0.67,
       true,
-      createTsrCameraJitterScratch(),
+      createTemporalUpscalerCameraJitterScratch(),
     );
     expect(tilted.proj?.[10]).toBe(0);
     expect(tilted.unjitteredViewProj).toEqual(optics.proj);
@@ -605,31 +605,31 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
   it.each([
     true,
     false,
-  ])('changes TSR pass topology and restores host overrides, compute=%s', (supportsCompute) => {
+  ])('changes TemporalUpscaler pass topology and restores host overrides, compute=%s', (supportsCompute) => {
     const { assets } = createRecordingAssets();
     const invalidate = vi.fn();
-    const tsr = createTsrKernelFeature(assets, {
+    const temporalUpscaler = createTemporalUpscalerKernelFeature(assets, {
       supportsCompute,
       rgba16floatRenderable: true,
       maxColorAttachments: 4,
-      maxColorAttachmentBytesPerSample: TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
+      maxColorAttachmentBytesPerSample: TEMPORAL_UPSCALER_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
       historyUpdateQuality: 'medium',
       rejectionAntiAliasingQuality: 0,
       reprojectionField: false,
       onGraphInvalidate: invalidate,
     }).unwrap();
-    expect(() => cameraTsrPreset(1.5)).toThrow('tsrQuality');
-    expect(() => cameraTsrPreset(4)).toThrow('tsrQuality');
+    expect(() => cameraTemporalUpscalerPreset(1.5)).toThrow('temporalUpscalerQuality');
+    expect(() => cameraTemporalUpscalerPreset(4)).toThrow('temporalUpscalerQuality');
     for (const [quality, update, iterations, flickering, field, resurrection] of [
       [0, 'low', 0, false, false, false],
       [1, 'medium', 3, false, false, true],
       [2, 'high', 3, true, true, true],
       [-1, 'medium', 0, true, false, true],
     ] as const) {
-      const preset = cameraTsrPreset(quality);
-      tsr.setCameraQuality(preset);
+      const preset = cameraTemporalUpscalerPreset(quality);
+      temporalUpscaler.setCameraQuality(preset);
       invalidate.mockClear();
-      tsr.setCameraQuality(preset);
+      temporalUpscaler.setCameraQuality(preset);
       expect(invalidate).not.toHaveBeenCalled();
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const color = builder.createTexture('scene', { format: 'rgba16float' }).unwrap();
@@ -643,38 +643,40 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         })
         .unwrap();
       const targets = makeTargets(color, depth, out);
-      tsr.opaqueFeature.install(builder, targets).unwrap();
-      tsr.feature.install(builder, targets).unwrap();
+      temporalUpscaler.opaqueFeature.install(builder, targets).unwrap();
+      temporalUpscaler.feature.install(builder, targets).unwrap();
       const graph = builder
         .compile({ surfaceSize: { width: 64, height: 64 } })
         .unwrap()
         .inspect();
       const passes = graph.passes.map((pass) => pass.name);
-      expect(passes.includes('tsr-moire-history')).toBe(flickering);
-      expect(passes.includes('tsr-resurrection-store-guide')).toBe(resurrection);
-      expect(graph.resources.some((r) => r.name === 'tsr-opaque-guide')).toBe(flickering);
-      expect(tsr.inspectHistoryBudget().moireHistoryBytes > 0).toBe(flickering);
-      expect(tsr.inspectResurrection().enabled).toBe(resurrection);
-      expect(tsr.getReprojectionField()).toBe(field);
-      expect(tsr.getHistoryUpdateQuality()).toBe(update);
-      expect(tsr.getEffectiveSpatialAaIterations()).toBe(iterations);
+      expect(passes.includes('temporal-upscaler-moire-history')).toBe(flickering);
+      expect(passes.includes('temporal-upscaler-resurrection-store-guide')).toBe(resurrection);
+      expect(graph.resources.some((r) => r.name === 'temporal-upscaler-opaque-guide')).toBe(
+        flickering,
+      );
+      expect(temporalUpscaler.inspectHistoryBudget().moireHistoryBytes > 0).toBe(flickering);
+      expect(temporalUpscaler.inspectResurrection().enabled).toBe(resurrection);
+      expect(temporalUpscaler.getReprojectionField()).toBe(field);
+      expect(temporalUpscaler.getHistoryUpdateQuality()).toBe(update);
+      expect(temporalUpscaler.getEffectiveSpatialAaIterations()).toBe(iterations);
     }
-    tsr.dispose();
+    temporalUpscaler.dispose();
   });
 
   it('syncs auto-exposure-candidate via addCopyBufferPass on BOTH compute and WebGL2 raster paths with zero compute sync shaders', () => {
     for (const supportsCompute of [true, false]) {
       const { assets, registeredShaders } = createRecordingAssets();
-      const tsr = createTsrKernelFeature(assets, {
+      const temporalUpscaler = createTemporalUpscalerKernelFeature(assets, {
         supportsCompute,
         rgba16floatRenderable: true,
         maxColorAttachments: 4,
-        maxColorAttachmentBytesPerSample: TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
+        maxColorAttachmentBytesPerSample: TEMPORAL_UPSCALER_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
       }).unwrap();
 
       const shaderLabels = [...registeredShaders.values()].map((s) => s.label ?? '');
       expect(shaderLabels.some((l) => l.includes('syncOpaqueExposure'))).toBe(false);
-      expect(shaderLabels.some((l) => l.includes('syncTsrExposure'))).toBe(false);
+      expect(shaderLabels.some((l) => l.includes('syncTemporalUpscalerExposure'))).toBe(false);
 
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
@@ -695,27 +697,29 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         extraBufferResolvers: { 'auto-exposure-candidate': () => 99 as BufferId },
       });
 
-      expect(tsr.opaqueFeature.install(builder, targets).ok).toBe(true);
-      expect(tsr.feature.install(builder, targets).ok).toBe(true);
+      expect(temporalUpscaler.opaqueFeature.install(builder, targets).ok).toBe(true);
+      expect(temporalUpscaler.feature.install(builder, targets).ok).toBe(true);
       const info = builder
         .compile({ surfaceSize: { width: 64, height: 64 } })
         .unwrap()
         .inspect();
 
       const copyPasses = info.passes.filter((p) => p.kind === 'copy-buffer').map((p) => p.name);
-      expect(copyPasses).toContain('tsr-opaque-exposure-sync');
-      expect(copyPasses).toContain('tsr-exposure-sync-current');
-      expect(copyPasses).toContain('tsr-exposure-history-shift');
-      expect(tsr.opaqueFeature.after).toContain('baked-field');
-      expect(tsr.opaqueFeature.before).toContain('kernel.volumetric-fog');
-      tsr.dispose();
+      expect(copyPasses).toContain('temporal-upscaler-opaque-exposure-sync');
+      expect(copyPasses).toContain('temporal-upscaler-exposure-sync-current');
+      expect(copyPasses).toContain('temporal-upscaler-exposure-history-shift');
+      expect(temporalUpscaler.opaqueFeature.after).toContain('baked-field');
+      expect(temporalUpscaler.opaqueFeature.before).toContain('kernel.volumetric-fog');
+      temporalUpscaler.dispose();
     }
   });
 
-  it('binds secondary-reactivity directly into tsr-reconstruct without duplicate post-reject translucent-response and composes translucency pre-rejection', () => {
+  it('binds secondary-reactivity directly into temporal-upscaler-reconstruct without duplicate post-reject translucent-response and composes translucency pre-rejection', () => {
     for (const extraKey of ['secondary-reactivity', 'ssrSecondaryReactivity']) {
       const { assets, registeredShaders } = createRecordingAssets();
-      const tsr = createTsrKernelFeature(assets, { supportsCompute: true }).unwrap();
+      const temporalUpscaler = createTemporalUpscalerKernelFeature(assets, {
+        supportsCompute: true,
+      }).unwrap();
 
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
@@ -735,11 +739,11 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         .importTexture('sep-trans-src', { format: 'rgba16float' }, () => 78 as TextureId)
         .unwrap();
       const targets = makeTargets(sceneColor, sceneDepth, outputTarget, {
-        extras: { [extraKey]: secTex, tsrSeparateTranslucency: sepTransTex },
+        extras: { [extraKey]: secTex, temporalUpscalerSeparateTranslucency: sepTransTex },
       });
 
-      expect(tsr.opaqueFeature.install(builder, targets).ok).toBe(true);
-      expect(tsr.feature.install(builder, targets).ok).toBe(true);
+      expect(temporalUpscaler.opaqueFeature.install(builder, targets).ok).toBe(true);
+      expect(temporalUpscaler.feature.install(builder, targets).ok).toBe(true);
       const info = builder
         .compile({ surfaceSize: { width: 64, height: 64 } })
         .unwrap()
@@ -747,10 +751,14 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
 
       const secResource = info.resources.find((r) => r.name === 'sec-react-src');
       const sepTransResource = info.resources.find((r) => r.name === 'sep-trans-src');
-      const retiredPostPass = info.passes.find((p) => p.name === 'tsr-translucent-response');
-      const composePass = info.passes.find((p) => p.name === 'tsr-compose-translucency');
-      const rejectPass = info.passes.find((p) => p.name === 'tsr-reject');
-      const reconPass = info.passes.find((p) => p.name === 'tsr-reconstruct');
+      const retiredPostPass = info.passes.find(
+        (p) => p.name === 'temporal-upscaler-translucent-response',
+      );
+      const composePass = info.passes.find(
+        (p) => p.name === 'temporal-upscaler-compose-translucency',
+      );
+      const rejectPass = info.passes.find((p) => p.name === 'temporal-upscaler-reject');
+      const reconPass = info.passes.find((p) => p.name === 'temporal-upscaler-reconstruct');
       expect(retiredPostPass).toBeUndefined();
       expect(composePass).toBeDefined();
       expect(rejectPass).toBeDefined();
@@ -764,44 +772,44 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         (s.label ?? '').includes('reconstructFull'),
       );
       expect(reconShader?.code).toContain('var secondary: texture_2d<f32>');
-      tsr.dispose();
+      temporalUpscaler.dispose();
     }
   });
 
-  it('gates TSR raster fallback cleanly with supportsTsrRaster and refuses constrained WebGL2 adapters', () => {
+  it('gates TemporalUpscaler raster fallback cleanly with supportsTemporalUpscalerRaster and refuses constrained WebGL2 adapters', () => {
     expect(
-      supportsTsrRaster({
+      supportsTemporalUpscalerRaster({
         rgba16floatRenderable: true,
         maxColorAttachments: 4,
         maxColorAttachmentBytesPerSample: 32,
       }),
     ).toBe(true);
     expect(
-      supportsTsrRaster({
+      supportsTemporalUpscalerRaster({
         rgba16floatRenderable: false,
         maxColorAttachments: 8,
         maxColorAttachmentBytesPerSample: 64,
       }),
     ).toBe(false);
     expect(
-      supportsTsrRaster({
+      supportsTemporalUpscalerRaster({
         rgba16floatRenderable: true,
         maxColorAttachments: 3,
         maxColorAttachmentBytesPerSample: 64,
       }),
     ).toBe(false);
     expect(
-      supportsTsrRaster({
+      supportsTemporalUpscalerRaster({
         rgba16floatRenderable: true,
         maxColorAttachments: 4,
         maxColorAttachmentBytesPerSample: 16,
       }),
     ).toBe(false);
 
-    expect(usesTsrCompute({ compute: true, storageTexture: true })).toBe(true);
-    expect(usesTsrCompute({ compute: true, storageTexture: false })).toBe(false);
+    expect(usesTemporalUpscalerCompute({ compute: true, storageTexture: true })).toBe(true);
+    expect(usesTemporalUpscalerCompute({ compute: true, storageTexture: false })).toBe(false);
     expect(
-      supportsTsrCapabilities({
+      supportsTemporalUpscalerCapabilities({
         compute: false,
         storageTexture: false,
         rgba16floatRenderable: true,
@@ -811,7 +819,7 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     ).toBe(true);
 
     const { assets, registeredShaders } = createRecordingAssets();
-    const res = createTsrKernelFeature(assets, {
+    const res = createTemporalUpscalerKernelFeature(assets, {
       supportsCompute: false,
       rgba16floatRenderable: true,
       maxColorAttachments: 3,
@@ -824,8 +832,8 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     expect(registeredShaders.size).toBe(0);
   });
 
-  it('publishes the effective TSR view bias without leaking it to TAA or overriding the camera', () => {
-    const suite = new KernelSrpFeatureSuite(
+  it('publishes the effective TemporalUpscaler view bias without leaking it to TAA or overriding the camera', () => {
+    const suite = new KernelRenderFeatureSuite(
       { listFeatures: () => [{ name: 'kernel.taa', enabled: true }] } as never,
       {} as never,
       {} as never,
@@ -834,7 +842,7 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     );
     const cam = makeBaseCamera();
     const prepare = (
-      tsrActive: boolean,
+      temporalUpscalerActive: boolean,
       width: number,
       renderScale: number,
       camera = cam,
@@ -847,7 +855,7 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
         height: 1080,
         renderScale,
         fixedSceneScale,
-        tsrActive,
+        temporalUpscalerActive,
         visActive: false,
         isComp: false,
         temporalJitterFrame: 2,
@@ -869,12 +877,12 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     expect(prepare(false, 3840, 0.5)).toBe(cam);
   });
 
-  it('keeps applyTsrJitterToCamera strictly zero-allocation across frames and computes exact temporal mip bias', () => {
+  it('keeps applyTemporalUpscalerJitterToCamera strictly zero-allocation across frames and computes exact temporal mip bias', () => {
     const cam = makeBaseCamera();
     const origViewProj = new Float32Array(cam.viewProj);
-    const scratch = createTsrCameraJitterScratch();
+    const scratch = createTemporalUpscalerCameraJitterScratch();
 
-    const first = applyTsrJitterToCamera(cam, 0, 1280, 720, 0.75, false, scratch);
+    const first = applyTemporalUpscalerJitterToCamera(cam, 0, 1280, 720, 0.75, false, scratch);
     const firstProjRef = first.proj;
     const firstVpRef = first.viewProj;
     const firstUnjitRef = first.unjitteredViewProj;
@@ -882,7 +890,7 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     const firstJx = first.jitterNdc?.[0] ?? 0;
 
     for (let f = 1; f < 16; f++) {
-      const next = applyTsrJitterToCamera(cam, f, 1280, 720, 0.75, false, scratch);
+      const next = applyTemporalUpscalerJitterToCamera(cam, f, 1280, 720, 0.75, false, scratch);
       expect(next).toBe(first);
       expect(next.proj).toBe(firstProjRef);
       expect(next.viewProj).toBe(firstVpRef);
@@ -893,8 +901,8 @@ describe('TSR restoration: copy-buffer AE sync, secondary-reactivity, raster cap
     expect(first.jitterNdc?.[0]).not.toBeCloseTo(firstJx, 6);
 
     // Default internal scratch also reuses object identity when `out` is omitted.
-    const defaultA = applyTsrJitterToCamera(cam, 0, 1280, 720, 1.0);
-    const defaultB = applyTsrJitterToCamera(cam, 1, 1280, 720, 1.0);
+    const defaultA = applyTemporalUpscalerJitterToCamera(cam, 0, 1280, 720, 1.0);
+    const defaultB = applyTemporalUpscalerJitterToCamera(cam, 1, 1280, 720, 1.0);
     expect(defaultB).toBe(defaultA);
     expect(defaultB.viewProj).toBe(defaultA.viewProj);
 
@@ -1135,7 +1143,7 @@ describe('TAA restoration: lazy MSAA shader, resolvedDepth sampleCount, secondar
         skipTemporal,
       });
       const { camera } = applyKernelPreViewTranslation(raw, [], origin);
-      recordFrame(applyTsrJitterToCamera(camera, 1, 64, 64, 1, false));
+      recordFrame(applyTemporalUpscalerJitterToCamera(camera, 1, 64, 64, 1, false));
       return taa.getLastResetReason();
     };
     expect(distant(18000)).toBe('history-version-changed');

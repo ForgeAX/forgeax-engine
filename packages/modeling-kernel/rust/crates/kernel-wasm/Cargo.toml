@@ -12,9 +12,6 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["full"]
-runtime-core = [
-    "forgeax-modeling-kernel/mesh-core",
-]
 runtime-poly = [
     "dep:forgeax-modeling-kernel-protocol",
     "forgeax-modeling-kernel/runtime-poly",

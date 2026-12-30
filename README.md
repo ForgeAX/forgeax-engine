@@ -136,7 +136,7 @@ pnpm test
 
 | Scenario | Entry |
 |:--|:--|
-| Public source checkout | Independent public source with `.forgeax-public-distribution` and prebuilt WASM; run the install / build commands above without private submodules |
+| Public source checkout | Independent public source marked by `.forgeax-public-distribution` or `.forgeax-standalone-repository` with prebuilt WASM; run the install / build commands above (or `bun fx setup`) without private submodules |
 | Full contributor checkout | Clone with `--recurse-submodules` for authorized private asset access; run `pnpm build` for the complete application fleet |
 | Single demo iteration | Run `pnpm build:app hello/triangle`. For acceptance see [CI operations](scripts/ci/README.md) and the [Dawn smoke roster](scripts/ci/dawn-smoke-roster.json) |
 
@@ -321,8 +321,8 @@ Effects unwind when their Fiber exits. ECS schedules frame work; plugin assembly
 | Entry | Purpose |
 |:--|:--|
 | [AGENTS.md](AGENTS.md) | Design axioms, module ownership, errors, source-work rules, and verification constraints |
+| [Technical References](TECHNICAL-REFERENCES.md) | Agent-first closed-loop R&D methodology and public papers, open specs, and open-source references per subsystem |
 | [Engine feature discussions (Chinese)](FEATURE-REVIEW.zh-CN.md) | Current judgments, open questions and evidence for each feature under consideration |
-| [Unreal Engine roadmap study (Chinese)](UNREAL-ROADMAP.zh-CN.md) | A comparison of UE 5.0–5.9 with ForgeAX and proposed investment priorities |
 | [Packages](packages/) | Package READMEs defining APIs, lifecycles, and capability contracts |
 | [Schemas](schemas/) / [CI guide](scripts/ci/README.md) | Machine-readable contracts and verification workflows |
 | [Engine skills](skills/) | Task-oriented capability discovery and operating paths |
@@ -337,6 +337,13 @@ Effects unwind when their Fiber exits. ECS schedules frame work; plugin assembly
 
 > [!NOTE]
 > The default README is English; [README.zh-CN.md](README.zh-CN.md) is the Simplified Chinese translation. Keep both versions in sync. Linked package contracts define precise capabilities and limitations.
+
+<a id="open-source-and-ip-notice"></a>
+## Open-source development & IP notice
+
+ForgeAX Engine is a free, open-source project released under [Apache-2.0](LICENSE). A large portion of this repository is developed by AI coding agents under human direction and automated verification, and not every file or line of code is manually audited by humans.
+
+We respect the intellectual property and open-source licenses of all third-party projects and authors. Third-party attributions and license texts are maintained in [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES/README.md). If you believe any file, asset, naming, or attribution in this repository infringes your rights or omits required credit, please open a GitHub issue or email **forgeax@outlook.com** — we will investigate promptly and cooperate in good faith to correct, attribute, or remove the affected material.
 
 ## License
 

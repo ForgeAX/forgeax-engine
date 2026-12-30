@@ -1,11 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import {
+  copyMeshAttribute,
   createBoxGeometry,
   deriveVertexLayoutProjection,
+  interleavedMesh,
+  meshAttributeLayout,
+  packVertexAttributes,
   unpackInterleavedVertexAttributes,
   withVertexColor,
   withVertexColors,
 } from '../index';
+
+function buildStaticStreamBox() {
+  const base = createBoxGeometry(1, 1, 1).unwrap();
+  const count = (base.attributes.position as Float32Array).length / 3;
+  const uv2 = new Float32Array(count * 2);
+  for (let i = 0; i < uv2.length; i++) uv2[i] = (i + 1) * 0.125;
+  const attrs = { ...base.attributes, uv2 };
+  const packed = packVertexAttributes(attrs, count, 'static-streams').unwrap();
+  return {
+    count,
+    uv2,
+    mesh: {
+      ...base,
+      attributeStorage: 'static-streams' as const,
+      vertices: packed.vertices,
+      attributes: meshAttributeLayout(packed.projection),
+    },
+  };
+}
 
 describe('withVertexColor', () => {
   it('adds one constant linear RGBA per vertex and repacks the canonical layout', () => {
@@ -61,5 +84,38 @@ describe('withVertexColors', () => {
     if (result.ok) return;
     expect(result.error.message).toContain(`${count * 3}`);
     expect(result.error.message).not.toContain('[object Object]');
+  });
+
+  it('preserves static-streams and interleaved storage plus extra channels', () => {
+    const stream = buildStaticStreamBox();
+    const rgb = new Float32Array(stream.count * 3).fill(0.25);
+
+    const constantOut = withVertexColor(stream.mesh, [0.1, 0.2, 0.3, 0.4]).unwrap();
+    const perVertexOut = withVertexColors(stream.mesh, rgb).unwrap();
+
+    for (const out of [constantOut, perVertexOut]) {
+      expect(out.attributeStorage).toBe('static-streams');
+      expect(
+        Object.values(out.attributes).every((value) => (value as ArrayBufferView).byteLength === 0),
+      ).toBe(true);
+      expect(Array.from(copyMeshAttribute(out, 'uv2') as Float32Array)).toEqual(
+        Array.from(stream.uv2),
+      );
+    }
+    expect(
+      Array.from((copyMeshAttribute(constantOut, 'color') as Float32Array).subarray(0, 4)).map(
+        (v) => Number(v.toFixed(4)),
+      ),
+    ).toEqual([0.1, 0.2, 0.3, 0.4]);
+    expect(
+      Array.from((copyMeshAttribute(perVertexOut, 'color') as Float32Array).subarray(0, 4)),
+    ).toEqual([0.25, 0.25, 0.25, 1]);
+
+    const packed = interleavedMesh(source);
+    const packedOut = withVertexColors(packed, new Float32Array(count * 3).fill(0.75)).unwrap();
+    expect(packedOut.attributeStorage).toBe('interleaved');
+    expect(
+      Array.from((copyMeshAttribute(packedOut, 'color') as Float32Array).subarray(0, 4)),
+    ).toEqual([0.75, 0.75, 0.75, 1]);
   });
 });

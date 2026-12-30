@@ -461,10 +461,94 @@ describe('Glass sphere & optical PBR parity invariants (Dawn Metal GPU)', {
       expect(clearShift).toBeGreaterThanOrEqual(4);
       expect(roughShift).toBeGreaterThanOrEqual(4);
 
-      // Rough trilinear mip path (roughness 0.25) smoothly blends across the refracted split edge.
+      // Rough 13-tap Gaussian mip path (roughness 0.25) smoothly blends across the refracted split edge.
       const edgeRgb = roughThick.readRgb(size, roughThickCross, midY);
       expect(edgeRgb[0]).toBeGreaterThan(0.08);
       expect(edgeRgb[2]).toBeGreaterThan(0.08);
+
+      // Roughness 0.35 13-tap Gaussian mip pyramid keeps wider, strictly finite smooth transition across the edge.
+      makeSlabMaterial('glass-rough-35', 0.35, 0.4);
+      const rough35 = await renderSlab('glass-rough-35', true, 9615);
+      expect(rough35.nonFinite).toBe(0);
+      const rough35Cross = findBlueDominantCrossX(rough35.readRgb, size, midY);
+      expect(rough35Cross).toBeGreaterThan(2);
+      const leftOfCross = rough35.readRgb(size, Math.max(2, rough35Cross - 2), midY);
+      const rightOfCross = rough35.readRgb(size, Math.min(size - 3, rough35Cross + 2), midY);
+      expect(leftOfCross[0]).toBeGreaterThan(leftOfCross[2]);
+      expect(rightOfCross[2]).toBeGreaterThan(rightOfCross[0]);
+      // 13-tap Gaussian mip pyramid spreads both red & blue energy smoothly across adjacent pixels.
+      expect(leftOfCross[2]).toBeGreaterThan(0.03);
+      expect(rightOfCross[0]).toBeGreaterThan(0.03);
+    });
+  });
+
+  it('applies per-channel dispersive Beer-Lambert attenuation and specularColor entry Fresnel', async () => {
+    await withDawnScene(async ({ renderer }) => {
+      const size = 64;
+      const cam = createCameraMatrices(3.0, 48);
+      renderer.ensureMesh({ key: 'bg', vertices: BACKDROP_VERTS, indices: QUAD_INDICES }).unwrap();
+      const slab = buildTiltedSlabMesh((32 * Math.PI) / 180);
+      renderer.ensureMesh({ key: 'slab', ...slab }).unwrap();
+      renderer
+        .ensureMaterial({ key: 'white-bg', baseColor: [0.95, 0.95, 0.95, 1], unlit: true })
+        .unwrap();
+
+      registerDecodedMaterial(renderer, 'emerald-disp', {
+        baseColor: [1, 1, 1, 1],
+        roughness: 0.02,
+        transmission: 0.96,
+        ior: 1.55,
+        thickness: 0.9,
+        dispersion: 2.5,
+        attenuationColor: [0.15, 0.95, 0.35],
+        attenuationDistance: 0.6,
+        specularIntensity: 1.0,
+        specularColor: [0.2, 1.0, 0.2],
+      });
+
+      const res = await renderHdrCenterRgb(
+        renderer,
+        {
+          width: size,
+          height: size,
+          skylight: { skyColor: [0.6, 0.6, 0.6], groundColor: [0.2, 0.2, 0.2], intensity: 0.6 },
+          camera: {
+            ...cam,
+            near: 0.1,
+            far: 30,
+            clearColor: [0, 0, 0, 1],
+            tonemap: 'none',
+            exposure: 1.0,
+            hasTransmission: true,
+            hasRoughTransmission: false,
+            transparentQueueCount: 3,
+            transmissionPreEnd: 0,
+            transmissionBackEnd: 0,
+          },
+          lights: [],
+          objects: [
+            {
+              entityId: 1,
+              meshKey: 'bg',
+              materialKey: 'white-bg',
+              worldMatrix: translateMat(0, 0, -1.5),
+            },
+            {
+              entityId: 2,
+              meshKey: 'slab',
+              materialKey: 'emerald-disp',
+              worldMatrix: translateMat(0, 0, 0.3),
+            },
+          ],
+        },
+        size,
+        9616,
+      );
+
+      expect(res.nonFinite).toBe(0);
+      // Emerald Beer-Lambert strongly favors green over red/blue under active dispersion.
+      expect(res.center[1]).toBeGreaterThan(res.center[0] * 2.5);
+      expect(res.center[1]).toBeGreaterThan(res.center[2] * 1.5);
     });
   });
 });

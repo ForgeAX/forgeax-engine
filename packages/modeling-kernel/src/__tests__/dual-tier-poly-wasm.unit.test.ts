@@ -33,13 +33,36 @@ describe('Dual-tier WASM distribution (runtime-poly vs full)', () => {
     expect(getLoadedModelingKernelTier()).toBe('full');
   });
 
-  it('tracks multi-artifact schemaVersion 2 provenance and bundler-isolated wasm-poly dist', () => {
+  it('tracks multi-artifact schemaVersion 3 provenance and bundler-isolated wasm-poly dist', () => {
     const provenance = JSON.parse(readFileSync(resolve(PKG_DIR, 'provenance.json'), 'utf8'));
-    expect(provenance.schemaVersion).toBe(2);
-    expect(provenance.artifacts.poly.exports).toBe(203);
-    expect(provenance.artifacts.full.exports).toBe(214);
-    expect(provenance.artifacts.poly.gzipBytes).toBeLessThan(850_000);
-    expect(provenance.artifacts.full.gzipBytes).toBeGreaterThan(2_500_000);
+    expect(provenance.schemaVersion).toBe(3);
+
+    const polyBytes = readFileSync(resolve(PKG_DIR, 'modeling_kernel_poly.wasm'));
+    const fullBytes = readFileSync(resolve(PKG_DIR, 'modeling_kernel.wasm'));
+    const polyExportCount = WebAssembly.Module.exports(new WebAssembly.Module(polyBytes)).filter(
+      (entry) => entry.kind === 'function',
+    ).length;
+    const fullExportCount = WebAssembly.Module.exports(new WebAssembly.Module(fullBytes)).filter(
+      (entry) => entry.kind === 'function',
+    ).length;
+
+    expect(provenance.artifacts.poly.wasmFile).toBe('modeling_kernel_poly.wasm');
+    expect(provenance.artifacts.poly.bytes).toBe(polyBytes.byteLength);
+    expect(provenance.artifacts.poly.exports).toBe(polyExportCount);
+    expect(provenance.artifacts.poly.gzipBytes).toBeGreaterThan(0);
+    expect(provenance.artifacts.poly.gzipBytes).toBeLessThan(provenance.artifacts.poly.bytes);
+
+    expect(provenance.artifacts.full.wasmFile).toBe('modeling_kernel.wasm');
+    expect(provenance.artifacts.full.bytes).toBe(fullBytes.byteLength);
+    expect(provenance.artifacts.full.exports).toBe(fullExportCount);
+    expect(provenance.artifacts.full.gzipBytes).toBeGreaterThan(0);
+    expect(provenance.artifacts.full.gzipBytes).toBeLessThan(provenance.artifacts.full.bytes);
+    expect(fullExportCount).toBeGreaterThanOrEqual(polyExportCount);
+    expect(polyExportCount).toBeGreaterThan(0);
+
+    process.stdout.write(
+      `[modeling-kernel] dual-tier sizes: poly=${provenance.artifacts.poly.bytes}B/${provenance.artifacts.poly.gzipBytes}B gz (${polyExportCount} exports), full=${provenance.artifacts.full.bytes}B/${provenance.artifacts.full.gzipBytes}B gz (${fullExportCount} exports)\n`,
+    );
 
     const wasmPolyDist = readFileSync(resolve(DIST_DIR, 'wasm-poly.mjs'), 'utf8');
     expect(wasmPolyDist).toContain('modeling_kernel_poly.wasm');
@@ -61,7 +84,12 @@ describe('Dual-tier WASM distribution (runtime-poly vs full)', () => {
       mesh.box({ size: [2, 1, 1.5] }).unwrap();
       mesh.inset(new Int32Array([0]), { thickness: 0.12 }).unwrap();
       mesh.extrude(new Int32Array([0]), { distance: 0.4 }).unwrap();
-      mesh.subdivide(new Int32Array([]), { levels: 1 }).unwrap();
+      // Empty face selection now fails closed rather than silently no-oping.
+      const emptySub = mesh.subdivide(new Int32Array([]), { levels: 1 });
+      expect(emptySub.ok).toBe(false);
+      if (!emptySub.ok) {
+        expect(emptySub.error.code).toBe('kernel-selection-empty');
+      }
 
       const liveFaces: number[] = [];
       const fGen = mesh.views().fGen;

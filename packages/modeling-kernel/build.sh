@@ -15,19 +15,12 @@ fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$SCRIPT_DIR/rust/target}"
 REMAP_FLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/builder --remap-path-prefix=$CARGO_DIR=/cargo --remap-path-prefix=$REPO_ROOT=/workspace"
-WASM_CORE_SRC="$TARGET_DIR/wasm32-unknown-unknown/wasm-core/forgeax_modeling_kernel_wasm.wasm"
 WASM_SRC="$TARGET_DIR/wasm32-unknown-unknown/wasm-release/forgeax_modeling_kernel_wasm.wasm"
-WASM_CORE_OUT="pkg/modeling_kernel_core.wasm"
 WASM_FULL_OUT="pkg/modeling_kernel.wasm"
 WASM_POLY_OUT="pkg/modeling_kernel_poly.wasm"
 
 mkdir -p pkg
-
-CARGO_TARGET_DIR="$TARGET_DIR" RUSTFLAGS="$REMAP_FLAGS" \
-  cargo build --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" \
-  -p forgeax-modeling-kernel-wasm --target wasm32-unknown-unknown --profile wasm-core \
-  --no-default-features --features runtime-core
-cp "$WASM_CORE_SRC" "$WASM_CORE_OUT"
+rm -f pkg/modeling_kernel_core.wasm pkg/modeling_kernel_core.wasm.gz
 
 CARGO_TARGET_DIR="$TARGET_DIR" RUSTFLAGS="$REMAP_FLAGS" \
   cargo build --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" \
@@ -42,7 +35,7 @@ CARGO_TARGET_DIR="$TARGET_DIR" RUSTFLAGS="$REMAP_FLAGS" \
 cp "$WASM_SRC" "$WASM_POLY_OUT"
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  for out in "$WASM_CORE_OUT" "$WASM_FULL_OUT" "$WASM_POLY_OUT"; do
+  for out in "$WASM_FULL_OUT" "$WASM_POLY_OUT"; do
     wasm-opt -Oz --enable-bulk-memory --enable-multivalue --enable-sign-ext \
       --enable-nontrapping-float-to-int \
       "$out" -o "$out"
@@ -50,4 +43,4 @@ if command -v wasm-opt >/dev/null 2>&1; then
 fi
 
 node "$SCRIPT_DIR/scripts/verify-current.mjs" --write-provenance
-ls -lh "$WASM_CORE_OUT" "$WASM_CORE_OUT.gz" "$WASM_FULL_OUT" "$WASM_FULL_OUT.gz" "$WASM_POLY_OUT" "$WASM_POLY_OUT.gz"
+ls -lh "$WASM_FULL_OUT" "$WASM_FULL_OUT.gz" "$WASM_POLY_OUT" "$WASM_POLY_OUT.gz"

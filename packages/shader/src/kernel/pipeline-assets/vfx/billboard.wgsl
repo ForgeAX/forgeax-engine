@@ -53,4 +53,3 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
   out.color = vec4<f32>(p.color.rgb * vfx_pre_exp, p.color.a * alpha_fade);
   return out;
 }
-__FX_TPL_0__

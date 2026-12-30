@@ -28,7 +28,7 @@ export const M1_REQUIRED_CASES = requiredManifest.caseIds.map(
 
 export const M1_DEFERRED_MATRIX = [
   'webgl2-webkit',
-  'urp-hdrp',
+  'forward-deferred',
   'tone-mapping',
   'material-alpha',
 ] as const;

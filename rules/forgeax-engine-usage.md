@@ -18,6 +18,7 @@ adding a new package surface.
 |:--|:--|
 | Install Engine, create a game, or discover its capabilities | `forgeax-engine-authoring` + `schemas/engine-features.json` |
 | Investigate consumer reports or conversation traces, establish Engine responsibility and improve supported paths | `forgeax-engine-evolve` |
+| Internal engine PR code review (architecture boundaries, optimal-minimal design, rendering verification, and IP/clean-room compliance) | `forgeax-engine-code-review` (`skills/forgeax-engine-code-review/SKILL.md`, internal dev-only; excluded from public mirror) |
 | Run controlled blind 3D visual, token, and latency A/B benchmarks comparing native ForgeAX directly against vanilla Three.js | `forgeax-engine-vsthree` |
 | 渲染特性开发/调试中的视觉异常或多 pass 归因：反射/折射断裂、噪点白点、黑屏/缺物体、光照/阴影、闪烁、后处理或深度/分辨率失配 | **优先用轻量、AI 友好的 RHI Debug**：`packages/rhi-debug/features/rhi-frame-debug.md`（抓真实失败帧 → `rhi summary/inspect/read/timing` 拿 pass 级绑定与中间 RT 证据 → 定位 owning subsystem） |
 | WeChat Mini Game / official AI DevTools / simulator / login QR / native host | `packages/platform-wechat/features/wechat-mini-game.md`（内部真机压测与诊断脚本见 `forgeax-engine-wechat`） |

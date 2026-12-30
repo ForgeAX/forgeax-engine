@@ -30,24 +30,24 @@ import type { SceneDeltaWriter } from './scene-delta.js';
 export type KernelBackendMode = 'wasm';
 export type KernelBackendKind = 'rust-wasm-rhi' | 'rust-wgpu-wasm' | 'rust-wgpu-native';
 
-// SRP and the executing host share one culling and receipt contract.
+// RenderPath and the executing host share one culling and receipt contract.
 import type {
   FrameSubmitReceipt,
   KernelCullParams,
   KernelCullSummary,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export type {
   FrameSubmitReceipt,
   KernelCullParams,
   KernelCullSummary,
   KernelVisibleLightSummary,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 export {
   CULL_FLAG_COMPUTE_VISIBLE_BOUNDS,
   CULL_FLAG_CULL_LIGHTS,
   CULL_FLAG_INCLUDE_SHADOW_ONLY,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export interface KernelSubmeshDesc {
   readonly firstIndex?: number;
@@ -874,8 +874,8 @@ export interface RenderKernelExecutionTarget {
   readonly supportsSceneAccel?: boolean | (() => boolean);
   /** Updates runtime camera-centered TLAS culling policy for hardware ray tracing. */
   setRtCullConfig?(config: KernelRtCullConfig | undefined): void;
-  /** Latest native Lumen HWRT, Surface Cache, and Skinned RT runtime telemetry snapshot. */
-  getLumenRuntimeStats?(): KernelLumenRuntimeStats | undefined;
+  /** Latest native DynamicGi HWRT, Surface Cache, and Skinned RT runtime telemetry snapshot. */
+  getDynamicGiRuntimeStats?(): KernelDynamicGiRuntimeStats | undefined;
   /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
   setSceneShadowArrays?(
     csmTexId: TextureId | 0,
@@ -966,7 +966,7 @@ export interface RenderKernelExecutionTarget {
   endObserverFrame?(): void;
 }
 
-/** UE 5.9.0-aligned Surface Cache telemetry snapshot (15 core fields + occupancy & oversubscription). */
+/** Surface Cache telemetry snapshot (15 core fields + occupancy & oversubscription). */
 export interface KernelSurfaceCacheStats {
   readonly atlasSize: number;
   readonly meshCardsCount: number;
@@ -1021,8 +1021,8 @@ export interface KernelRadianceCacheStats {
   readonly octRes: number;
 }
 
-/** Unified kernel-side Lumen HWRT + Surface Cache + Skinned RT telemetry snapshot. */
-export interface KernelLumenRuntimeStats {
+/** Unified kernel-side DynamicGi HWRT + Surface Cache + Skinned RT telemetry snapshot. */
+export interface KernelDynamicGiRuntimeStats {
   readonly rayQuery: boolean;
   readonly rtBlasCount: number;
   readonly rtCompactedBlasCount: number;
@@ -1097,17 +1097,17 @@ export function decodeRadianceCacheStats(bytes: Uint8Array): KernelRadianceCache
   };
 }
 
-/** UE 5.9.0 `RayTracing::ECullingMode` (`r.RayTracing.Culling`). */
+/** Ray-tracing TLAS culling mode (`0`=off, `1`=behind camera, `2`=distance & angle, `3`=distance | angle). */
 export type KernelRtCullMode = 0 | 1 | 2 | 3;
 
-/** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`0` = `PREFER_FAST_BUILD`, `1` = `PREFER_FAST_TRACE`). */
+/** TLAS build preference (`'fast-build'` vs `'fast-trace'`). */
 export type KernelRtTlasBuildMode = 'fast-build' | 'fast-trace';
 
-/** UE 5.9.0 `r.RayTracing.Culling.Radius = 30000 cm` (300 m). */
+/** Default near-field TLAS cull radius in meters (300 m). */
 export const DEFAULT_KERNEL_RT_CULL_MAX_DISTANCE = 300;
-/** UE 5.9.0 `r.RayTracing.Culling.Angle = 1.0 deg` (~0.0174533 rad). */
+/** Default minimum projected angular radius in radians (1.0 deg ≈ 0.0174533 rad). */
 export const DEFAULT_KERNEL_RT_CULL_MIN_SOLID_ANGLE_RAD = Math.PI / 180;
-/** UE 5.9.0 `Lumen::GetFarFieldMaxTraceDistance()` default (10,000 m). */
+/** Default far-field max ray-trace distance in meters (10,000 m). */
 export const DEFAULT_KERNEL_RT_FAR_FIELD_MAX_DISTANCE = 10_000;
 
 /** Zero-ABI-churn tagged pair keys embedded in `CMD_PREPARE_SURFACE_CACHE` (`0x35`). */
@@ -1126,37 +1126,37 @@ export const RT_CULL_TAG_EXTRA_VIEW_BASE = 0xc000_0010;
 /** Runtime camera-centered TLAS culling, build mode, dynamic BLAS budget, & Surface Cache scalability policy. */
 export interface KernelRtCullConfig {
   readonly cameraPos: readonly [number, number, number];
-  /** NearField TLAS cull radius in meters (`0` disables; UE 5.9.0 default: `300`). */
+  /** NearField TLAS cull radius in meters (`0` disables; default: `300`). */
   readonly maxDistance?: number | undefined;
-  /** Minimum projected angular radius in radians (`0` disables; UE 5.9.0 default: `1 deg`). */
+  /** Minimum projected angular radius in radians (`0` disables; default: `1 deg`). */
   readonly minSolidAngleRad?: number | undefined;
-  /** FarField TLAS cull radius in meters (`0` disables; UE 5.9.0 default: `10000`). */
+  /** FarField TLAS cull radius in meters (`0` disables; default: `10000`). */
   readonly farFieldMaxDistance?: number | undefined;
-  /** Distance to world AABB (`true`, UE default) vs bounding sphere (`false`). */
+  /** Distance to world AABB (`true`, default) vs bounding sphere (`false`). */
   readonly useDistanceToBox?: boolean | undefined;
-  /** Per-instance culling for `InstancedMesh` batches (`true`, UE default). */
+  /** Per-instance culling for `InstancedMesh` batches (`true`, default). */
   readonly perInstanceCulling?: boolean | undefined;
-  /** UE 5.9.0 `r.RayTracing.Culling` mode (`0`=off, `1`=behind, `2`=dist&angle, `3`=dist|angle). */
+  /** Ray-tracing culling mode (`0`=off, `1`=behind, `2`=dist&angle, `3`=dist|angle). */
   readonly cullingMode?: KernelRtCullMode | undefined;
   /** Optional normalized camera forward direction for `cullingMode === 1`. */
   readonly viewDir?: readonly [number, number, number] | undefined;
   /** Optional dynamic BLAS / RT skinning primitive update cap (`0` = unlimited). */
   readonly maxDynamicBlasUpdatesPerFrame?: number | undefined;
-  /** Whether RT skeletal mesh skinning is enabled (`r.RayTracing.Geometry.SkeletalMeshes`). */
+  /** Whether RT skeletal mesh skinning is enabled. */
   readonly rtSkinningEnabled?: boolean | undefined;
-  /** UE 5.9.0 `r.RayTracing.Scene.BuildMode` (`'fast-build'` default, `'fast-trace'` @3/Ultra). */
+  /** TLAS build mode (`'fast-build'` default, `'fast-trace'` at Epic/Ultra). */
   readonly tlasBuildMode?: KernelRtTlasBuildMode | undefined;
-  /** UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`true` default, `false` low). */
+  /** Whether skeletal meshes receive Surface Cache cards (`true` default, `false` at Low). */
   readonly skeletalMeshCards?: boolean | undefined;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`100` default, `50` low). */
+  /** Surface Cache card texel density scale (`100` default, `50` at Low). */
   readonly cardTexelDensityScale?: number | undefined;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`4` default, `2` low/high/ultra). */
+  /** Minimum Surface Cache card resolution (`4` default, `2` on constrained tiers). */
   readonly cardMinResolution?: number | undefined;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`512` default, `256` low). */
+  /** Maximum Surface Cache card resolution (`512` default, `256` at Low). */
   readonly cardMaxResolution?: number | undefined;
-  /** UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`0` default, `25` low). */
+  /** Surface Cache card clip-sphere culling radius in meters (`0` default, `25` at Low). */
   readonly cardClipSphereRadius?: number | undefined;
-  /** Optional additional active camera origins (up to 3 extra = `LUMEN_MAX_VIEWS = 4`) for multi-view Surface Cache distance. */
+  /** Optional additional active camera origins (up to 3 extra = `DYNAMIC_GI_MAX_VIEWS = 4`) for multi-view Surface Cache distance. */
   readonly extraCameraPositions?: readonly (readonly [number, number, number])[] | undefined;
 }
 

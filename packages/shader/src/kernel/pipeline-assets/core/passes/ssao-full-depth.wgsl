@@ -1,6 +1,6 @@
 
 struct AoUniform {
-  // UE-style InvDeviceZToWorldZTransform + ScreenToViewSpace precomputed on CPU.
+  // InvDeviceZToWorldZTransform + ScreenToViewSpace precomputed on CPU.
   inv_device_z_to_view_z: vec4<f32>,
   screen_to_view: vec4<f32>,
   params: vec4<f32>, // [radius, intensity, inv_w, inv_h]
@@ -9,10 +9,6 @@ struct AoUniform {
 };
 @group(0) @binding(0) var t_depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> u_ao: AoUniform;
-
-__FX_TPL_0__
-
-__FX_TPL_1__
 
 fn load_depth_px(px: vec2<i32>, dims: vec2<i32>) -> f32 {
   let c = clamp(px, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
@@ -29,8 +25,6 @@ fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
   let xy = (uv * u_ao.screen_to_view.xy + u_ao.screen_to_view.zw) * xy_scale;
   return vec3<f32>(xy, z_v);
 }
-
-__FX_TPL_2__
 
 @fragment
 fn fs_ssao_full_depth(in: VsOut) -> @location(0) vec4<f32> {

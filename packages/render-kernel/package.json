@@ -21,6 +21,10 @@
       "types": "./dist/native-cabi.d.ts",
       "import": "./dist/native-cabi.mjs"
     },
+    "./internal/terrain-sync": {
+      "types": "./dist/internal/terrain-sync.d.ts",
+      "import": "./dist/internal/terrain-sync.mjs"
+    },
     "./kernel-module-runtime": {
       "types": "./dist/kernel-module-packaged.d.ts",
       "forgeax-native": "./dist/kernel-module-native.mjs",
@@ -47,17 +51,17 @@
       "types": "./dist/plugins/ssao.d.ts",
       "import": "./dist/plugins/ssao.mjs"
     },
-    "./plugins/lumen-hwrt": {
-      "types": "./dist/plugins/lumen-hwrt.d.ts",
-      "import": "./dist/plugins/lumen-hwrt.mjs"
+    "./plugins/dynamic-gi": {
+      "types": "./dist/plugins/dynamic-gi.d.ts",
+      "import": "./dist/plugins/dynamic-gi.mjs"
     },
     "./plugins/ssgi": {
       "types": "./dist/plugins/ssgi.d.ts",
       "import": "./dist/plugins/ssgi.mjs"
     },
-    "./plugins/tsr": {
-      "types": "./dist/plugins/tsr.d.ts",
-      "import": "./dist/plugins/tsr.mjs"
+    "./plugins/temporal-upscaler": {
+      "types": "./dist/plugins/temporal-upscaler.d.ts",
+      "import": "./dist/plugins/temporal-upscaler.mjs"
     },
     "./plugins/taa": {
       "types": "./dist/plugins/taa.d.ts",

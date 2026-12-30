@@ -5,7 +5,7 @@ const BLOCK = 16;
 const PHASES = 64;
 
 /**
- * Still-camera SSR under TAA/TSR averages each pixel's march step offsets over
+ * Still-camera SSR under TAA/TemporalUpscaler averages each pixel's march step offsets over
  * consecutive temporal phases. Every pixel's temporal mean must be the same: a
  * pixel-dependent bias is a fixed checker grain the resolvers keep, which the
  * former 8-phase interleaved-gradient cycle produced on semi-rough receivers.

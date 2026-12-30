@@ -56,7 +56,7 @@ import {
   cameraViewpointById,
   initialShadowMode,
   nextCameraViewpoint,
-  recommendedTsrScaleForHeight,
+  recommendedUpscalerScaleForHeight,
   SPONZA_SCENE_PRESETS,
   SPONZA_VSM_OPTIONS,
 } from './native-sponza-presets.mjs';
@@ -69,6 +69,11 @@ import { createNativeSponzaStartup } from './native-sponza-startup.mjs';
 import {
   createSponzaOrbSceneController,
   cycleListValue,
+  GI_INDIRECT_STEPS,
+  GI_LIGHTING_MODES,
+  GI_ORB_MODES,
+  GI_SC_BUDGET_STEPS,
+  giCommandForKey,
   initialFarField,
   initialIndirectIntensity,
   initialLightingMode,
@@ -76,12 +81,7 @@ import {
   initialRenderPath,
   initialScAtlasSize,
   initialScMaxCaptures,
-  UE59_INDIRECT_STEPS,
-  UE59_LIGHTING_MODES,
-  UE59_ORB_MODES,
-  UE59_SC_BUDGET_STEPS,
-  ue59CommandForKey,
-} from './native-sponza-ue59-orbs-scene.mjs';
+} from './native-sponza-orbs-scene.mjs';
 
 const SUN_CYCLE_SECONDS = 20;
 const SUN_PRESETS = [
@@ -93,7 +93,7 @@ const SUN_PRESETS = [
   { name: 'Dawn', phase: 5.76, elevDeg: 5.4, azimDeg: -209.9 },
 ];
 
-const TSR_SCALE_STEPS = [1.0, 0.75, 0.5];
+const UPSCALE_SCALE_STEPS = [1.0, 0.75, 0.5];
 const CURATED_DEBUG_VIEWS = [
   'lit',
   'indirect-gi',
@@ -126,7 +126,7 @@ const ROUND1_SINGLE_COMMANDS = {
   'toggle-r1-water': ['r1Water', 'Water SLW Reflections', 'setWater'],
   'toggle-r1-glass': ['r1Glass', 'Glass Front-Layer Reflections', 'setGlass'],
   'toggle-r1-clearcoat': ['r1Clearcoat', 'ClearCoat Dual-Lobe', 'setClearcoat'],
-  'toggle-r1-fog': ['r1Fog', 'Volumetric Fog Lumen GI', 'setFog'],
+  'toggle-r1-fog': ['r1Fog', 'Volumetric Fog Dynamic GI', 'setFog'],
   'toggle-r1-ies-light': ['r1IesLight', 'IES + Light Function Gobo', 'setIesLight'],
 };
 
@@ -136,10 +136,10 @@ const DIRECT_LIGHTING_MODES = {
   'lighting-hit-full': 'hit-lighting',
 };
 
-const DIRECT_TSR_SCALES = {
-  'tsr-50': 0.5,
-  'tsr-75': 0.75,
-  'tsr-100': 1.0,
+const DIRECT_UPSCALE_SCALES = {
+  'upscale-50': 0.5,
+  'upscale-75': 0.75,
+  'upscale-100': 1.0,
 };
 
 const BASE64_TABLE = new Int16Array(128).fill(-1);
@@ -205,11 +205,11 @@ export function parseV8CliOptions(rawArgs = []) {
   const mode = modeArg === 'off' || modeArg === 'irradiance-field' ? modeArg : 'screen-probe';
   const shadowMode = initialShadowMode(opt('shadows', undefined), opt('light-shadows', 'on'));
   const round1All = initialOnOff('round1', opt('round1', 'off'));
-  const tsrScaleArg = opt('tsr-scale', headless ? '1.0' : 'auto');
-  const tsrAuto = tsrScaleArg === 'auto';
-  const tsrScale = tsrAuto
-    ? recommendedTsrScaleForHeight(height, width)
-    : Math.max(0.5, Math.min(1.0, Number(tsrScaleArg) || 1.0));
+  const upscaleScaleArg = opt('upscale-scale', headless ? '1.0' : 'auto');
+  const upscaleAuto = upscaleScaleArg === 'auto';
+  const upscaleScale = upscaleAuto
+    ? recommendedUpscalerScaleForHeight(height, width)
+    : Math.max(0.5, Math.min(1.0, Number(upscaleScaleArg) || 1.0));
   const debugView = opt('debug-view', 'lit');
   if (!isViewportOutputMode(debugView)) {
     throw new RangeError(
@@ -243,8 +243,8 @@ export function parseV8CliOptions(rawArgs = []) {
     r1Clearcoat: initialOnOff('clearcoat', opt('clearcoat', round1All ? 'on' : 'off')),
     r1Fog: initialOnOff('fog', opt('fog', round1All ? 'on' : 'off')),
     r1IesLight: initialOnOff('ies-light', opt('ies-light', round1All ? 'on' : 'off')),
-    tsrAuto,
-    tsrScale,
+    upscaleAuto,
+    upscaleScale,
     uiEnabled: opt('ui', 'on') !== 'off',
     expandedUi: hasFlag(rawArgs, 'expanded-ui'),
     initialTab: opt('tab', 'scene'),
@@ -348,16 +348,17 @@ function applyCameraExposure(world, cameraEntity, state) {
       exposureMode: CAMERA_EXPOSURE_MODE_AUTO,
       exposure: exp.fallback,
       compensationEv: exp.compensationEv,
-      rangeEv: [-6.0, 9.0],
+      minBrightness: -6.0,
+      maxBrightness: 9.0,
       rates: [3.0, 2.0],
       tonemap: TONEMAP_FILMIC,
     })
     .unwrap();
 }
 
-function syncLumenParams(lumenHandle, state) {
-  if (!lumenHandle) return;
-  lumenHandle.setParams({
+function syncDynamicGiParams(dynamicGiHandle, state) {
+  if (!dynamicGiHandle) return;
+  dynamicGiHandle.setParams({
     giEnabled: state.mode !== 'off',
     reflectionsEnabled: state.reflections,
     mode: state.mode,
@@ -411,15 +412,15 @@ function setupKernelAndHost(cfg) {
   if (!skyRes.ok) {
     console.warn(`[sponza-v8] atmosphere sky unavailable: ${skyRes.error.message}`);
   }
-  const lumenHandle = enableLumenIfSupported(host, initStats, cfg);
-  const tsrRes = host.enableTsr({
-    renderScale: cfg.tsrScale,
+  const dynamicGiHandle = enableDynamicGiIfSupported(host, initStats, cfg);
+  const upscalerRes = host.enableTemporalUpscaler({
+    renderScale: cfg.upscaleScale,
     historySamples: 16,
     varianceGamma: 1.35,
     exposureHint: 1.0,
   });
-  if (!tsrRes.ok) {
-    console.warn(`[sponza-v8] TSR unavailable: ${tsrRes.error.message}`);
+  if (!upscalerRes.ok) {
+    console.warn(`[sponza-v8] TemporalUpscaler unavailable: ${upscalerRes.error.message}`);
   }
   const autoExpRes = host.enableAutoExposure();
   if (!autoExpRes.ok) {
@@ -433,18 +434,18 @@ function setupKernelAndHost(cfg) {
     host,
     initStats,
     outputIsBgra: outputFormat.startsWith('bgra'),
-    lumenHandle,
-    tsrHandle: tsrRes.ok ? tsrRes.value : null,
+    dynamicGiHandle,
+    upscalerHandle: upscalerRes.ok ? upscalerRes.value : null,
     autoExpHandle: autoExpRes.ok ? autoExpRes.value : null,
   };
 }
 
-function enableLumenIfSupported(host, initStats, cfg) {
+function enableDynamicGiIfSupported(host, initStats, cfg) {
   if (initStats.rayQuery !== true) {
     console.warn('[sponza-v8] GPU did not expose ray query; running raster-only fallback');
     return null;
   }
-  const lumenRes = host.enableLumenHwrt({
+  const dynamicGiRes = host.enableDynamicGi({
     giEnabled: cfg.mode !== 'off',
     reflectionsEnabled: cfg.reflections,
     mode: cfg.mode,
@@ -458,10 +459,10 @@ function enableLumenIfSupported(host, initStats, cfg) {
     aoIntensity: 0.6,
     maxDistance: 60.0,
   });
-  if (!lumenRes.ok) {
-    throw new Error(`enableLumenHwrt failed: ${lumenRes.error.message}`);
+  if (!dynamicGiRes.ok) {
+    throw new Error(`enableDynamicGi failed: ${dynamicGiRes.error.message}`);
   }
-  return lumenRes.value;
+  return dynamicGiRes.value;
 }
 
 function createPreCookedMaterialLoader(nameToGuid) {
@@ -592,11 +593,11 @@ function createV8Round1Loader(extrasMeta) {
 function extraCommandForKey(code) {
   if (code === 'Tab') return 'toggle-controls-panel';
   if (code === 'KeyM') return 'toggle-vsm';
-  const ue59 = ue59CommandForKey(code);
-  if (ue59) return ue59;
+  const giCmd = giCommandForKey(code);
+  if (giCmd) return giCmd;
   const r1 = round1CommandForKey(code);
   if (r1) return r1;
-  if (code === 'KeyT') return 'cycle-tsr';
+  if (code === 'KeyT') return 'cycle-upscale';
   if (code === 'KeyC') return 'toggle-orbit';
   if (code === 'KeyU') return 'toggle-sun-cycle';
   if (code === 'KeyN') return 'cycle-sun-preset';
@@ -682,7 +683,7 @@ function applySunPresetIndex(idx, ctx, showToast = true) {
 }
 
 function setShadowMode(nextMode, ctx) {
-  const { world, sunEntity, orbs, tsrHandle, debugUi, state } = ctx;
+  const { world, sunEntity, orbs, upscalerHandle, debugUi, state } = ctx;
   state.shadowMode = nextMode;
   state.lightShadows = nextMode !== 'off';
   if (nextMode !== 'off') state.lastActiveShadowMode = nextMode;
@@ -690,7 +691,7 @@ function setShadowMode(nextMode, ctx) {
     world.set(sunEntity, DirectionalLight, { castShadow: state.lightShadows }).unwrap();
   }
   orbs.setCastShadow(state.lightShadows);
-  tsrHandle?.resetHistory();
+  upscalerHandle?.resetHistory();
   const label =
     nextMode === 'vsm'
       ? 'Shadows: VSM (Virtual Shadow Maps)'
@@ -701,11 +702,11 @@ function setShadowMode(nextMode, ctx) {
 }
 
 function setCameraViewpoint(viewpoint, ctx) {
-  const { tsrHandle, autoExpHandle, debugUi, state } = ctx;
+  const { upscalerHandle, autoExpHandle, debugUi, state } = ctx;
   state.cameraViewId = viewpoint.id;
   state.roam = createRoamCamera(viewpoint.pose);
   state.autoOrbit = false;
-  tsrHandle?.resetHistory();
+  upscalerHandle?.resetHistory();
   autoExpHandle?.resetHistory();
   debugUi?.showToast(`View: ${viewpoint.label}`, 2000);
 }
@@ -713,7 +714,7 @@ function setCameraViewpoint(viewpoint, ctx) {
 function applyScenePreset(presetKey, ctx) {
   const preset = SPONZA_SCENE_PRESETS[presetKey];
   if (!preset) return false;
-  const { lumenHandle, orbs, round1, debugUi, state } = ctx;
+  const { dynamicGiHandle, orbs, round1, debugUi, state } = ctx;
   state.r1Water = preset.water;
   state.r1Glass = preset.glass;
   state.r1Clearcoat = preset.clearcoat;
@@ -722,7 +723,7 @@ function applyScenePreset(presetKey, ctx) {
   state.orbMode = preset.orbMode;
   if (state.mode === 'off') state.mode = 'screen-probe';
   state.reflections = true;
-  syncLumenParams(lumenHandle, state);
+  syncDynamicGiParams(dynamicGiHandle, state);
   applySunPresetIndex(preset.sunPresetIdx, ctx, false);
   debugUi?.showToast(`${preset.label}: ${preset.description}`, 3000);
   void round1.syncState({
@@ -814,7 +815,7 @@ function applyRound1Command(cmd, ctx) {
 }
 
 function applyCommandGroupB(cmd, ctx) {
-  const { lumenHandle, tsrHandle, debugUi, state } = ctx;
+  const { dynamicGiHandle, upscalerHandle, debugUi, state } = ctx;
   if (cmd === 'toggle-controls-panel') {
     debugUi?.toggleExpanded();
     return true;
@@ -830,7 +831,7 @@ function applyCommandGroupB(cmd, ctx) {
   }
   if (cmd in DIRECT_LIGHTING_MODES) {
     state.lightingMode = DIRECT_LIGHTING_MODES[cmd];
-    syncLumenParams(lumenHandle, state);
+    syncDynamicGiParams(dynamicGiHandle, state);
     debugUi?.showToast(`Lighting Mode: ${state.lightingMode}`, 2200);
     return true;
   }
@@ -838,16 +839,16 @@ function applyCommandGroupB(cmd, ctx) {
     const nextPath = cmd === 'path-deferred' ? 'deferred' : 'forward';
     if (state.renderPath !== nextPath) {
       state.renderPath = nextPath;
-      tsrHandle?.resetHistory();
+      upscalerHandle?.resetHistory();
     }
     debugUi?.showToast(`Render Path: ${nextPath}`, 2200);
     return true;
   }
-  if (cmd in DIRECT_TSR_SCALES) {
-    state.tsrAuto = false;
-    state.tsrScale = DIRECT_TSR_SCALES[cmd];
-    tsrHandle?.setRenderScale(state.tsrScale);
-    debugUi?.showToast(`TSR Upscaling: ${Math.round(state.tsrScale * 100)}%`, 2000);
+  if (cmd in DIRECT_UPSCALE_SCALES) {
+    state.upscaleAuto = false;
+    state.upscaleScale = DIRECT_UPSCALE_SCALES[cmd];
+    upscalerHandle?.setRenderScale(state.upscaleScale);
+    debugUi?.showToast(`Temporal Upscaling: ${Math.round(state.upscaleScale * 100)}%`, 2000);
     return true;
   }
   if (cmd === 'shadow-off' || cmd === 'shadow-csm' || cmd === 'shadow-vsm') {
@@ -861,22 +862,22 @@ function applyCommandGroupB(cmd, ctx) {
   return applyRound1Command(cmd, ctx);
 }
 
-function applyLumenQualityCommand(cmd, ctx) {
-  const { world, sunEntity, lumenHandle, tsrHandle, orbs, debugUi, state } = ctx;
+function applyDynamicGiQualityCommand(cmd, ctx) {
+  const { world, sunEntity, dynamicGiHandle, upscalerHandle, orbs, debugUi, state } = ctx;
   if (cmd === 'cycle-lighting-mode') {
-    state.lightingMode = cycleListValue(UE59_LIGHTING_MODES, state.lightingMode);
-    syncLumenParams(lumenHandle, state);
+    state.lightingMode = cycleListValue(GI_LIGHTING_MODES, state.lightingMode);
+    syncDynamicGiParams(dynamicGiHandle, state);
     debugUi?.showToast(`Lighting Mode: ${state.lightingMode}`, 2400);
     return true;
   }
   if (cmd === 'toggle-render-path') {
     state.renderPath = state.renderPath === 'deferred' ? 'forward' : 'deferred';
-    tsrHandle?.resetHistory();
+    upscalerHandle?.resetHistory();
     debugUi?.showToast(`Render Path: ${state.renderPath}`, 2400);
     return true;
   }
   if (cmd === 'cycle-orbs') {
-    state.orbMode = cycleListValue(UE59_ORB_MODES, state.orbMode);
+    state.orbMode = cycleListValue(GI_ORB_MODES, state.orbMode);
     void orbs.setMode(state.orbMode);
     return true;
   }
@@ -885,7 +886,7 @@ function applyLumenQualityCommand(cmd, ctx) {
     return true;
   }
   if (cmd === 'cycle-indirect-intensity') {
-    state.indirectIntensity = cycleListValue(UE59_INDIRECT_STEPS, state.indirectIntensity);
+    state.indirectIntensity = cycleListValue(GI_INDIRECT_STEPS, state.indirectIntensity);
     if (sunEntity !== null) {
       world.set(sunEntity, DirectionalLight, { indirectLightingIntensity: state.indirectIntensity }).unwrap();
     }
@@ -893,38 +894,38 @@ function applyLumenQualityCommand(cmd, ctx) {
     return true;
   }
   if (cmd === 'toggle-sc-budget') {
-    state.scMaxCaptures = cycleListValue(UE59_SC_BUDGET_STEPS, state.scMaxCaptures);
-    syncLumenParams(lumenHandle, state);
+    state.scMaxCaptures = cycleListValue(GI_SC_BUDGET_STEPS, state.scMaxCaptures);
+    syncDynamicGiParams(dynamicGiHandle, state);
     return true;
   }
   if (cmd === 'toggle-far-field') {
     state.farFieldEnabled = !state.farFieldEnabled;
-    syncLumenParams(lumenHandle, state);
+    syncDynamicGiParams(dynamicGiHandle, state);
     return true;
   }
   return false;
 }
 
 function applyCommand(cmd, ctx) {
-  if (!cmd || applyCommandGroupA(cmd, ctx) || applyCommandGroupB(cmd, ctx) || applyLumenQualityCommand(cmd, ctx)) {
+  if (!cmd || applyCommandGroupA(cmd, ctx) || applyCommandGroupB(cmd, ctx) || applyDynamicGiQualityCommand(cmd, ctx)) {
     return;
   }
-  const { kernel, lumenHandle, tsrHandle, autoExpHandle, state, cfg } = ctx;
+  const { kernel, dynamicGiHandle, upscalerHandle, autoExpHandle, state, cfg } = ctx;
   if (cmd === 'off' || cmd === 'irradiance-field' || cmd === 'screen-probe') {
     state.mode = cmd;
-    syncLumenParams(lumenHandle, state);
+    syncDynamicGiParams(dynamicGiHandle, state);
   } else if (cmd === 'toggle-reflections') {
     state.reflections = !state.reflections;
-    syncLumenParams(lumenHandle, state);
-  } else if (cmd === 'cycle-tsr') {
-    state.tsrAuto = false;
-    const curIdx = TSR_SCALE_STEPS.findIndex((s) => Math.abs(s - state.tsrScale) < 0.05);
-    state.tsrScale = TSR_SCALE_STEPS[(curIdx + 1) % TSR_SCALE_STEPS.length] ?? 1.0;
-    tsrHandle?.setRenderScale(state.tsrScale);
+    syncDynamicGiParams(dynamicGiHandle, state);
+  } else if (cmd === 'cycle-upscale') {
+    state.upscaleAuto = false;
+    const curIdx = UPSCALE_SCALE_STEPS.findIndex((s) => Math.abs(s - state.upscaleScale) < 0.05);
+    state.upscaleScale = UPSCALE_SCALE_STEPS[(curIdx + 1) % UPSCALE_SCALE_STEPS.length] ?? 1.0;
+    upscalerHandle?.setRenderScale(state.upscaleScale);
   } else if (cmd === 'reset-camera') {
     state.roam = createRoamCamera(SPONZA.camera);
     state.autoOrbit = false;
-    tsrHandle?.resetHistory();
+    upscalerHandle?.resetHistory();
     autoExpHandle?.resetHistory();
   } else if (cmd === 'toggle-orbit') {
     state.autoOrbit = !state.autoOrbit;
@@ -938,20 +939,20 @@ function applyCommand(cmd, ctx) {
   }
 }
 
-function syncAutoTsrForResolution(state, tsrHandle, debugUi) {
-  if (!state.tsrAuto) return;
-  const nextScale = recommendedTsrScaleForHeight(state.curHeight, state.curWidth);
-  if (Math.abs(nextScale - state.tsrScale) < 0.01) return;
-  state.tsrScale = nextScale;
-  tsrHandle?.setRenderScale(nextScale);
+function syncAutoUpscaleForResolution(state, upscalerHandle, debugUi) {
+  if (!state.upscaleAuto) return;
+  const nextScale = recommendedUpscalerScaleForHeight(state.curHeight, state.curWidth);
+  if (Math.abs(nextScale - state.upscaleScale) < 0.01) return;
+  state.upscaleScale = nextScale;
+  upscalerHandle?.setRenderScale(nextScale);
   debugUi?.showToast(
-    `TSR Auto: ${Math.round(nextScale * 100)}% (${state.curWidth}x${state.curHeight})`,
+    `Auto Upscale: ${Math.round(nextScale * 100)}% (${state.curWidth}x${state.curHeight})`,
     2200,
   );
 }
 
 function processInteractiveWindowEvents(ctx) {
-  const { kernel, world, cameraEntity, tsrHandle, debugUi, state } = ctx;
+  const { kernel, world, cameraEntity, upscalerHandle, debugUi, state } = ctx;
   kernel.requestRedraw();
   const eventsRes = kernel.pollWindowEvents();
   const events = eventsRes.ok ? eventsRes.value : [];
@@ -965,7 +966,7 @@ function processInteractiveWindowEvents(ctx) {
       state.curHeight = Math.max(64, event.height);
       world.set(cameraEntity, CameraComponent, { aspect: state.curWidth / state.curHeight }).unwrap();
       debugUi?.resize(state.curWidth, state.curHeight, state.scaleFactor);
-      syncAutoTsrForResolution(state, tsrHandle, debugUi);
+      syncAutoUpscaleForResolution(state, upscalerHandle, debugUi);
     } else if (event.kind === 'scale-changed' && Number.isFinite(event.scaleFactor)) {
       state.scaleFactor = Math.max(0.5, event.scaleFactor);
       debugUi?.resize(state.curWidth, state.curHeight, state.scaleFactor);
@@ -1029,7 +1030,7 @@ function updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, nowMs, sta
       sunCycle: state.sunCycle,
       sunElevDeg: state.sunElevDeg,
       sunLabel: state.sunLabel,
-      tsrPercent: Math.round(state.tsrScale * 100),
+      upscalePercent: Math.round(state.upscaleScale * 100),
       fps: state.displayFps,
       maxGapMs: state.displayMaxGapMs,
       width: state.curWidth,
@@ -1051,7 +1052,7 @@ function saveCaptureCase(spi, rb, state, pose, debugUi, bgra) {
     renderer: 'render-kernel-hwrt-v8',
     width: rb.width,
     height: rb.height,
-    tsrScale: state.tsrScale,
+    upscaleScale: state.upscaleScale,
     mode: state.mode,
     lightingMode: state.lightingMode,
     renderPath: state.renderPath,
@@ -1102,7 +1103,7 @@ async function initV8Hud(spi, state, cfg, showStartupCover) {
   }
 }
 
-async function pumpStartupCover(kernel, host, debugUi, tsrHandle, state, startup, scenePromise) {
+async function pumpStartupCover(kernel, host, debugUi, upscalerHandle, state, startup, scenePromise) {
   if (!startup || !debugUi) return true;
   const loadingWorld = new World();
   const settled = scenePromise.then(
@@ -1118,7 +1119,7 @@ async function pumpStartupCover(kernel, host, debugUi, tsrHandle, state, startup
         state.curWidth = Math.max(64, event.width);
         state.curHeight = Math.max(64, event.height);
         debugUi.resize(state.curWidth, state.curHeight, state.scaleFactor);
-        syncAutoTsrForResolution(state, tsrHandle, debugUi);
+        syncAutoUpscaleForResolution(state, upscalerHandle, debugUi);
       } else if (event.kind === 'scale-changed' && Number.isFinite(event.scaleFactor)) {
         state.scaleFactor = Math.max(0.5, event.scaleFactor);
         debugUi.resize(state.curWidth, state.curHeight, state.scaleFactor);
@@ -1184,10 +1185,10 @@ function createInitialState(kernel, initStats, cfg) {
     rhiCaptureStatus: '',
     rayQuerySupported: initStats.rayQuery === true,
     reflections: cfg.reflections,
-    tsrAuto: cfg.tsrAuto,
-    tsrScale: cfg.tsrAuto
-      ? recommendedTsrScaleForHeight(initialHeight, initialWidth)
-      : cfg.tsrScale,
+    upscaleAuto: cfg.upscaleAuto,
+    upscaleScale: cfg.upscaleAuto
+      ? recommendedUpscalerScaleForHeight(initialHeight, initialWidth)
+      : cfg.upscaleScale,
     automaticExposure: cfg.autoExposure,
     exposureEv: cfg.initialEv,
     autoOrbit: cfg.initialOrbit,
@@ -1204,7 +1205,7 @@ function createInitialState(kernel, initStats, cfg) {
   };
 }
 
-function applyInitialPresetAndCamera(state, lumenHandle, cfg) {
+function applyInitialPresetAndCamera(state, dynamicGiHandle, cfg) {
   const preset = cfg.initialPreset ? SPONZA_SCENE_PRESETS[cfg.initialPreset] : undefined;
   if (preset) {
     state.r1Water = preset.water;
@@ -1218,7 +1219,7 @@ function applyInitialPresetAndCamera(state, lumenHandle, cfg) {
     state.sunCycle = false;
     state.sunPresetIdx = cfg.sunPresetOverride >= 0 ? cfg.sunPresetOverride : preset.sunPresetIdx;
     state.sunPhase = SUN_PRESETS[state.sunPresetIdx].phase;
-    syncLumenParams(lumenHandle, state);
+    syncDynamicGiParams(dynamicGiHandle, state);
   }
   if (cfg.initialCameraView) {
     const vp = cameraViewpointById(cfg.initialCameraView);
@@ -1323,15 +1324,15 @@ async function finishFrameOutputs(ctx, ticketId, wantFinal, wantCase, pose, outp
   return { readbackSaved, rhiCaptureInfo };
 }
 
-function buildFrameRenderOptions(state, deltaSeconds, elapsedSeconds, lumenHandle, ticketId) {
+function buildFrameRenderOptions(state, deltaSeconds, elapsedSeconds, dynamicGiHandle, ticketId) {
   return {
     width: state.curWidth,
     height: state.curHeight,
     deltaSeconds,
     elapsedSeconds,
     renderPath: state.renderPath,
-    mrtGBuffer: lumenHandle !== null,
-    renderScale: state.tsrScale,
+    mrtGBuffer: dynamicGiHandle !== null,
+    renderScale: state.upscaleScale,
     hwrtDirectionalShadow: false,
     virtualShadowMap: state.shadowMode === 'vsm' ? SPONZA_VSM_OPTIONS : false,
     ...(ticketId === undefined ? {} : { readbackTicketId: ticketId }),
@@ -1339,7 +1340,7 @@ function buildFrameRenderOptions(state, deltaSeconds, elapsedSeconds, lumenHandl
 }
 
 async function runFrameLoop(ctx, startup, aliveDuringStartup, outputIsBgra, marks) {
-  const { kernel, host, world, lumenHandle, autoExpHandle, debugUi, state, cfg } = ctx;
+  const { kernel, host, world, dynamicGiHandle, autoExpHandle, debugUi, state, cfg } = ctx;
   let readbackSaved = false;
   let rhiCaptureInfo = null;
   let nextCaseTicket = 9100;
@@ -1373,7 +1374,7 @@ async function runFrameLoop(ctx, startup, aliveDuringStartup, outputIsBgra, mark
 
     const renderRes = host.renderWorld(
       world,
-      buildFrameRenderOptions(state, frameDeltaSeconds, elapsedSeconds, lumenHandle, ticketId),
+      buildFrameRenderOptions(state, frameDeltaSeconds, elapsedSeconds, dynamicGiHandle, ticketId),
     );
     if (!renderRes.ok) throw new Error(`renderWorld failed at frame ${i}: ${renderRes.error.message}`);
     observeStartupReadiness(startup, debugUi, kernel, autoExpHandle, state, i, t0, marks);
@@ -1412,8 +1413,8 @@ function buildSummary(finalStats, frameTimesMs, totalStartMs, state, cfg, spi, m
     headless: cfg.headless,
     width: state.curWidth,
     height: state.curHeight,
-    tsrScale: state.tsrScale,
-    tsrPercent: Math.round(state.tsrScale * 100),
+    upscaleScale: state.upscaleScale,
+    upscalePercent: Math.round(state.upscaleScale * 100),
     uiEnabled: cfg.uiEnabled,
     framesCompleted: finalStats.completedFrames,
     warmupFrames: cfg.warmupFrames,
@@ -1473,10 +1474,10 @@ export async function runSponzaV8App() {
   const startup = showStartupCover ? createNativeSponzaStartup(cfg.mode, marks.sessionStartAt) : null;
 
   startup?.begin('renderer');
-  const { kernel, host, initStats, outputIsBgra, lumenHandle, tsrHandle, autoExpHandle } =
+  const { kernel, host, initStats, outputIsBgra, dynamicGiHandle, upscalerHandle, autoExpHandle } =
     setupKernelAndHost(cfg);
   const state = createInitialState(kernel, initStats, cfg);
-  tsrHandle?.setRenderScale(state.tsrScale);
+  upscalerHandle?.setRenderScale(state.upscaleScale);
   const debugUi = await initV8Hud(spi, state, cfg, showStartupCover);
   marks.rendererReadyAt = performance.now();
   startup?.finish('renderer');
@@ -1488,7 +1489,7 @@ export async function runSponzaV8App() {
       startup?.finish('scene-assets');
       startup?.begin('scene-setup');
     });
-    applyInitialPresetAndCamera(state, lumenHandle, cfg);
+    applyInitialPresetAndCamera(state, dynamicGiHandle, cfg);
     const orbs = createSponzaOrbSceneController(
       loaded.world,
       loaded.assets,
@@ -1518,18 +1519,18 @@ export async function runSponzaV8App() {
     kernel,
     host,
     debugUi,
-    tsrHandle,
+    upscalerHandle,
     state,
     startup,
     sceneSetupPromise,
   );
   const { world, cameraEntity, sunEntity, orbs, round1 } = await sceneSetupPromise;
   marks.sceneSetupAt = performance.now();
-  syncAutoTsrForResolution(state, tsrHandle, debugUi);
+  syncAutoUpscaleForResolution(state, upscalerHandle, debugUi);
   world.set(cameraEntity, CameraComponent, { aspect: state.curWidth / state.curHeight }).unwrap();
   if (showStartupCover) {
-    lumenHandle?.resetHistory();
-    tsrHandle?.resetHistory();
+    dynamicGiHandle?.resetHistory();
+    upscalerHandle?.resetHistory();
     autoExpHandle?.resetHistory();
   }
   startup?.finish('scene-setup');
@@ -1544,8 +1545,8 @@ export async function runSponzaV8App() {
     sunEntity,
     orbs,
     round1,
-    lumenHandle,
-    tsrHandle,
+    dynamicGiHandle,
+    upscalerHandle,
     autoExpHandle,
     debugUi,
     state,

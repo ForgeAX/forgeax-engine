@@ -1,5 +1,4 @@
 import type {
-  ModelingKernelCoreWasmExports,
   ModelingKernelWasmExports,
   ModelingKernelWasmTier,
 } from './generated/modeling-kernel-abi';
@@ -12,14 +11,22 @@ import {
   wasmSingletonState,
 } from './wasm-state';
 
-const REQUIRED_CORE_EXPORTS = [
+const REQUIRED_KERNEL_EXPORTS = [
   'mk_scratch_ensure',
   'mk_last_blob_ptr',
   'mk_last_blob_len',
+  'mk_last_error_code',
   'mk_last_error_field_ptr',
   'mk_last_error_field_len',
   'mk_last_error_reason_ptr',
   'mk_last_error_reason_len',
+  'mk_last_error_detail_ptr',
+  'mk_last_error_detail_len',
+  'mk_last_error_hint_ptr',
+  'mk_last_error_hint_len',
+  'mk_last_op_report_ptr',
+  'mk_last_op_report_len',
+  'mk_last_error_site_ptr',
   'mk_last_i32s_ptr',
   'mk_last_i32s_len',
   'mk_live_meshes',
@@ -27,104 +34,35 @@ const REQUIRED_CORE_EXPORTS = [
   'mk_live_images',
   'mk_live_surfaces',
   'mk_protocol_invoke',
-] as const;
-
-const REQUIRED_SOLID_EXPORTS = [
-  'mk_scratch_ensure',
-  'mk_last_error_code',
-  'mk_last_error_field_ptr',
-  'mk_last_error_field_len',
-  'mk_last_error_reason_ptr',
-  'mk_last_error_reason_len',
-  'mk_last_error_site_ptr',
   'mk_solid_live_count',
   'mk_solid_scope_push',
+  'mk_solid_scope_select',
   'mk_solid_scope_pop',
   'mk_solid_drop',
   'mk_solid_box',
   'mk_solid_csg',
+  'mk_solid_csg_mat',
   'mk_solid_bevel',
+  'mk_solid_bevel_mat',
   'mk_solid_shell',
   'mk_solid_inspect',
+  'mk_solid_materials',
+  'mk_solid_project_box_uv',
   'mk_solid_export_render',
+  'mk_solid_export_render_ext',
+  'mk_mesh_built_slot_name',
+  'mk_mesh_built_diag_len',
+  'mk_mesh_built_diag',
 ] as const;
 
-/** Validate that a WebAssembly module implements the lean `runtime-core` solid ABI. */
-export function validateSolidKernelWasmExports(raw: WebAssembly.Exports): void {
-  const record = raw as Record<string, unknown>;
-  const missing: string[] = [];
-  if (!(record.memory instanceof WebAssembly.Memory)) {
-    missing.push('memory');
-  }
-  for (const name of REQUIRED_SOLID_EXPORTS) {
-    if (typeof record[name] !== 'function') {
-      missing.push(name);
-    }
-  }
-  if (missing.length > 0) {
-    throw new KernelError(
-      'kernel-invalid-value',
-      'wasm',
-      `WebAssembly module is missing required solid core ABI export(s): ${missing.join(', ')}.`,
-    );
-  }
-}
-
-/** Normalize `u32` pointer/length returns for the lean `runtime-core` solid ABI. */
-export function normalizeUnsignedSolidPointerExports(
-  raw: WebAssembly.Exports,
-): ModelingKernelCoreWasmExports {
-  const base = raw as unknown as ModelingKernelCoreWasmExports;
-  return {
-    ...base,
-    mk_scratch_ensure: (minLen: number) => base.mk_scratch_ensure(minLen) >>> 0,
-    mk_last_error_field_ptr: () => base.mk_last_error_field_ptr() >>> 0,
-    mk_last_error_field_len: () => base.mk_last_error_field_len() >>> 0,
-    mk_last_error_reason_ptr: () => base.mk_last_error_reason_ptr() >>> 0,
-    mk_last_error_reason_len: () => base.mk_last_error_reason_len() >>> 0,
-    mk_last_error_site_ptr: () => base.mk_last_error_site_ptr() >>> 0,
-  };
-}
-
-/** Verify that replacing the currently active `runtime-core` solid WASM instance will not orphan handles. */
-export function assertCanReplaceSolidWasmExports(): void {
-  const state = wasmSingletonState();
-  if (state.solidCachedExports === undefined) return;
-  const live = state.solidCachedExports.mk_solid_live_count();
-  if (live > 0) {
-    throw new KernelError(
-      'kernel-precondition',
-      'handles',
-      `Cannot replace solid modeling-kernel WASM while ${live} arena handle(s) remain allocated; dispose active handles first.`,
-    );
-  }
-}
-
-/** Install a validated `runtime-core` solid WASM instance into its dedicated singleton slot. */
-export function installSolidWasmExports(
-  raw: WebAssembly.Exports,
-  explicit: boolean,
-): ModelingKernelCoreWasmExports {
-  validateSolidKernelWasmExports(raw);
-  const state = wasmSingletonState();
-  const exports = normalizeUnsignedSolidPointerExports(raw);
-  if (state.solidCachedExports !== undefined) {
-    assertCanReplaceSolidWasmExports();
-  }
-  state.solidCachedExports = exports;
-  state.solidBundledLoad = undefined;
-  if (explicit) state.solidExplicitInitialization = true;
-  return exports;
-}
-
-/** Validate that a WebAssembly module implements the modeling-kernel core ABI and FXM1 protocol. */
+/** Validate that a WebAssembly module implements the unified modeling-kernel ABI and FXM1 protocol. */
 export function validateKernelWasmExports(raw: WebAssembly.Exports): void {
   const record = raw as Record<string, unknown>;
   const missing: string[] = [];
   if (!(record.memory instanceof WebAssembly.Memory)) {
     missing.push('memory');
   }
-  for (const name of REQUIRED_CORE_EXPORTS) {
+  for (const name of REQUIRED_KERNEL_EXPORTS) {
     if (typeof record[name] !== 'function') {
       missing.push(name);
     }
@@ -148,7 +86,7 @@ export function validateKernelWasmExports(raw: WebAssembly.Exports): void {
 
 /**
  * WebAssembly 32-bit `u32` pointer/length returns arrive in JS as signed `i32`, becoming negative
- * once linear memory exceeds 2 GiB. Normalize pointer/length queries at the single FFI boundary.
+ * once linear memory exceeds 2 GiB. Normalize pointer/length/scope queries at the single FFI boundary.
  */
 export function normalizeUnsignedPointerExports(
   raw: WebAssembly.Exports,
@@ -163,8 +101,19 @@ export function normalizeUnsignedPointerExports(
     mk_last_error_field_len: () => base.mk_last_error_field_len() >>> 0,
     mk_last_error_reason_ptr: () => base.mk_last_error_reason_ptr() >>> 0,
     mk_last_error_reason_len: () => base.mk_last_error_reason_len() >>> 0,
+    mk_last_error_detail_ptr: () => base.mk_last_error_detail_ptr() >>> 0,
+    mk_last_error_detail_len: () => base.mk_last_error_detail_len() >>> 0,
+    mk_last_error_hint_ptr: () => base.mk_last_error_hint_ptr() >>> 0,
+    mk_last_error_hint_len: () => base.mk_last_error_hint_len() >>> 0,
+    mk_last_op_report_ptr: () => base.mk_last_op_report_ptr() >>> 0,
+    mk_last_op_report_len: () => base.mk_last_op_report_len() >>> 0,
+    mk_last_error_site_ptr: () => base.mk_last_error_site_ptr() >>> 0,
     mk_last_i32s_ptr: () => base.mk_last_i32s_ptr() >>> 0,
     mk_last_i32s_len: () => base.mk_last_i32s_len() >>> 0,
+    mk_solid_scope_push: () => base.mk_solid_scope_push() >>> 0,
+    mk_solid_scope_select: (scopeId: number) => base.mk_solid_scope_select(scopeId) >>> 0,
+    mk_solid_scope_pop: (token: number, keepPtr: number, keepCount: number) =>
+      base.mk_solid_scope_pop(token, keepPtr, keepCount) >>> 0,
   };
 }
 

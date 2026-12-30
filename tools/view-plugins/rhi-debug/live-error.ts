@@ -8,6 +8,8 @@ export interface NormalizedLiveRhiError {
   readonly code: string;
   readonly hint: string;
   readonly busy: boolean;
+  readonly canArmPlayRhi?: boolean;
+  readonly playRunning?: boolean;
   readonly startCommand?: string;
 }
 
@@ -75,7 +77,22 @@ export function extractLiveRhiError(error: unknown): NormalizedLiveRhiError {
     detail?.startCommand,
   ]);
   const startCommand = rawStartCommand ? ensurePnpmExecPrefix(rawStartCommand) : undefined;
-  return startCommand === undefined
-    ? { code, hint: rawHint, busy: false }
-    : { code, hint: rawHint, busy: false, startCommand };
+  const canArmPlayRhi =
+    rec.canArmPlayRhi === true ||
+    detail?.canArmPlayRhi === true ||
+    failureDetail?.canArmPlayRhi === true ||
+    failurePayload?.canArmPlayRhi === true;
+  const playRunning =
+    rec.playRunning === true ||
+    detail?.playRunning === true ||
+    failureDetail?.playRunning === true ||
+    failurePayload?.playRunning === true;
+  return {
+    code,
+    hint: rawHint,
+    busy: false,
+    ...(canArmPlayRhi ? { canArmPlayRhi: true } : {}),
+    ...(playRunning ? { playRunning: true } : {}),
+    ...(startCommand === undefined ? {} : { startCommand }),
+  };
 }

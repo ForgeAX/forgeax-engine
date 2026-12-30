@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
-use crate::error::KernelError;
+use crate::error::{KernelError, KernelErrorCode};
 use crate::mesh::geom::{
     cross, dot, face_centroid, faces_volume_about, length, newell, sub, Vec3,
 };
@@ -12,6 +12,94 @@ use crate::mesh::rewrite::triangulate_loop;
 use crate::mesh::{EditMesh, NONE};
 
 pub const MAX_REPORTED: usize = 32;
+
+/// Cooperative cancellation and pre-allocation budget shared across deform, refinement,
+/// volumetric, cleanup, and procedural network operators.
+pub struct OpBudget<'a> {
+    pub face_budget: Option<usize>,
+    pub work_budget: f64,
+    pub cancel: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Default for OpBudget<'_> {
+    fn default() -> Self {
+        Self::unbounded()
+    }
+}
+
+impl OpBudget<'_> {
+    pub const fn unbounded() -> Self {
+        Self {
+            face_budget: None,
+            work_budget: f64::INFINITY,
+            cancel: None,
+        }
+    }
+
+    pub fn validate(&self, site: &str) -> Result<(), KernelError> {
+        if self.work_budget.is_nan() || self.work_budget <= 0.0 {
+            return Err(KernelError::invalid_value(
+                site,
+                "work_budget must be > 0 (finite or Infinity)",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_cancel(&self, site: &str) -> Result<(), KernelError> {
+        if self.cancel.is_some_and(|f| f()) {
+            return Err(KernelError::new(
+                KernelErrorCode::Cancelled,
+                site,
+                "operation cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn check_faces(&self, site: &str, count: usize) -> Result<(), KernelError> {
+        if let Some(limit) = self.face_budget {
+            if count > limit {
+                return Err(KernelError::work_budget(
+                    site,
+                    format!("faces:{count}:budget:{limit}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn spend_work(
+        &self,
+        spent: &mut f64,
+        site: &str,
+        units: usize,
+    ) -> Result<(), KernelError> {
+        self.check_cancel(site)?;
+        *spent += units as f64;
+        if *spent > self.work_budget {
+            return Err(KernelError::work_budget(
+                site,
+                format!("work:{}:budget:{}", *spent as u64, self.work_budget),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Run a mutating mesh operator on a clone so the original operand stays untouched for
+/// branching or after any error.
+pub fn run_non_destructive<R>(
+    mesh: &EditMesh,
+    op: impl FnOnce(&mut EditMesh) -> Result<R, KernelError>,
+) -> Result<(EditMesh, R), KernelError> {
+    let mut copy = mesh.clone();
+    let report = op(&mut copy)?;
+    Ok((copy, report))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -455,6 +543,22 @@ impl WeightedTransform {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SpherizeOptions {
+    pub factor: f64,
+    pub center: Option<Vec3>,
+    pub radii: Option<Vec3>,
+    pub falloff: Option<FalloffSpec>,
+    pub tolerance: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SoftTransformOptions {
+    pub falloff: Option<FalloffSpec>,
+    pub symmetry_x: bool,
+    pub tolerance: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeformReport {
     pub moved_vertices: usize,
@@ -606,6 +710,14 @@ pub fn compute_falloff_weights(
         }
         return weights;
     };
+    if !spec.radius.is_finite() || spec.radius <= 0.0 {
+        for &s in seeds {
+            if mesh.is_vertex_alive(s) {
+                weights.insert(s, 1.0);
+            }
+        }
+        return weights;
+    }
     let distances = match spec.distance {
         FalloffDistance::Euclidean => falloff_euclidean(mesh, seeds, spec.radius),
         FalloffDistance::Connected => falloff_connected(mesh, seeds, spec.radius),
@@ -1157,6 +1269,28 @@ pub fn spherize_vertices_full(
             "factor is a finite number",
         ));
     }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
+    if let Some(c) = center_opt {
+        if !c.iter().all(|x| x.is_finite()) {
+            return Err(KernelError::invalid_value(
+                "center",
+                "center is three finite numbers",
+            ));
+        }
+    }
+    if let Some(f) = falloff {
+        if !f.radius.is_finite() || f.radius <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "falloff.radius",
+                "falloff.radius is a finite length > 0",
+            ));
+        }
+    }
     if seeds.is_empty() {
         return Err(KernelError::no_effect("spherize", "no vertices selected"));
     }
@@ -1227,5 +1361,67 @@ pub fn spherize_vertices_full(
         center,
         radii,
         weighted,
+    })
+}
+
+pub fn spherize_copy(
+    mesh: &EditMesh,
+    seeds: &[i32],
+    opts: &SpherizeOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, SpherizeReport), KernelError> {
+    budget.validate("spherize")?;
+    budget.check_cancel("spherize")?;
+    budget.check_faces("spherize", mesh.face_count())?;
+    run_non_destructive(mesh, |work| {
+        let rep = spherize_vertices_full(
+            work,
+            seeds,
+            opts.factor,
+            opts.center,
+            opts.radii,
+            opts.falloff,
+            opts.tolerance,
+        )?;
+        budget.check_cancel("spherize")?;
+        Ok(rep)
+    })
+}
+
+pub fn soft_transform_copy(
+    mesh: &EditMesh,
+    seeds: &[i32],
+    transform: WeightedTransform,
+    opts: &SoftTransformOptions,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, SoftTransformReport), KernelError> {
+    budget.validate("soft_transform")?;
+    budget.check_cancel("soft_transform")?;
+    budget.check_faces("soft_transform", mesh.face_count())?;
+    if !opts.tolerance.is_finite() || opts.tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance is finite and >= 0",
+        ));
+    }
+    if let Some(f) = opts.falloff {
+        if !f.radius.is_finite() || f.radius <= 0.0 {
+            return Err(KernelError::invalid_value(
+                "falloff.radius",
+                "falloff.radius is a finite length > 0",
+            ));
+        }
+    }
+    run_non_destructive(mesh, |work| {
+        let rep = soft_transform_vertices(
+            work,
+            seeds,
+            transform,
+            opts.falloff,
+            opts.symmetry_x,
+            opts.tolerance,
+        )?;
+        budget.check_cancel("soft_transform")?;
+        Ok(rep)
     })
 }

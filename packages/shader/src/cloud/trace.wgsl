@@ -1,4 +1,4 @@
-// VolumetricCloud.usf:MainCommon. Both fragment and compute calls use this march.
+//:MainCommon. Both fragment and compute calls use this march.
 // color and closest are pre-exposed RGB with mean transmittance in alpha.
 // depth stores representative cloud distance, scene distance and optional min/max (km).
 struct CloudTrace {

@@ -1,5 +1,5 @@
-import { MATERIAL_UBO_FLOATS, packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
-import { prefilterEnvironmentCubemapRgba16f } from '@forgeax/engine-shader/srp-ibl-pmrem';
+import { prefilterEnvironmentCubemapRgba16f } from '@forgeax/engine-shader/feature-ibl-pmrem';
+import { MATERIAL_UBO_FLOATS, packMaterialParams } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
 import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
@@ -81,7 +81,7 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
     );
   });
 
-  it('preserves UE 5.8.1 GeometricSpecularAA, specular AO, and @forgeax/engine-shader single-authority DFG', () => {
+  it('preserves GeometricSpecularAA, specular AO, and @forgeax/engine-shader single-authority DFG', () => {
     expect(WGSL_KERNEL_4BGL_PBR).toContain('select(unitNormalSpread(geom_n), 0.0, use_flat)');
     expect(WGSL_KERNEL_4BGL_GBUFFER).toContain(
       'select(geometricNormalSpread(geom_n), 0.0, use_flat)',
@@ -93,7 +93,7 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
     );
   });
 
-  it('preserves UE 5.8.1 ClearCoatBxDF and UE reflection mip/off-specular equations', () => {
+  it('preserves ClearCoatBxDF and reflection mip/off-specular equations', () => {
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let cc_v = 1.0 / (4.0 * hdotv * hdotv + 1e-5);');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip');
     expect(WGSL_KERNEL_4BGL_PBR).toContain(
@@ -119,7 +119,7 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
     expect(pbrWgsl).toContain('sampleStandardTransmissionBackdrop(');
   });
 
-  it('allows custom vsExtraVaryingsWgsl without adding extraVaryings entries and retains UE 4x4 PMREM irradiance mip', () => {
+  it('allows custom vsExtraVaryingsWgsl without adding extraVaryings entries and retains 4x4 PMREM irradiance mip', () => {
     const customWgsl = buildKernel4BglCustomSurfaceWgsl({
       skinned: false,
       extraVec4Count: 0,

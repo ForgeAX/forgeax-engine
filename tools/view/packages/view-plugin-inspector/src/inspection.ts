@@ -77,20 +77,24 @@ const FUNCTIONAL_GROUPS = {
   animation: ANIMATION_COMPONENTS, media: MEDIA_COMPONENTS, effects: EFFECT_COMPONENTS, behavior: BEHAVIOR_COMPONENTS,
 };
 const COMMON_FIELDS: Record<string, readonly string[]> = {
-  Camera: ['projection', 'fov', 'aspect', 'near', 'far', 'left', 'right', 'bottom', 'top', 'autoAspect'],
-  DirectionalLight: ['direction', 'color', 'intensity', 'castShadow'],
+  Camera: ['projection', 'fov', 'aspect', 'near', 'far', 'autoAspect'],
+  DirectionalLight: ['direction', 'color', 'intensity', 'castShadow', 'sourceAngle'],
   PointLight: ['color', 'intensity', 'range', 'iesProfile'],
   SpotLight: ['direction', 'color', 'intensity', 'range', 'innerConeDeg', 'outerConeDeg', 'castShadow'],
   RectAreaLight: ['color', 'intensity', 'width', 'height', 'range'],
-  Skylight: ['equirect', 'color', 'intensity', 'rotation'],
+  Skylight: ['equirect', 'color', 'intensity', 'cubemapResolution', 'sourceCubemapAngle'],
   RigidBody: ['type', 'mass', 'gravityScale'],
   Collider: ['shape', 'mesh', 'halfExtents', 'radius', 'halfHeight', 'isSensor'],
   CharacterController: ['offset', 'maxSlopeClimbDeg', 'minSlopeSlideDeg', 'grounded'],
   AudioSource: ['clip', 'playing', 'paused', 'loop', 'volume', 'playbackRate'],
   AnimationPlayer: ['clips', 'paused', 'looping'],
 };
+const ORTHO_ONLY_CAMERA_FIELDS = new Set(['left', 'right', 'bottom', 'top']);
+export const INTERNAL_INSPECTOR_COMPONENTS = new Set([
+  'Entity', 'GlobalTransform', 'TransformTreeChanged', 'ChildOf', 'Children', 'Name', 'SceneInstance', 'ShadowParticipation',
+]);
 const CAMERA_RENDER_SECTIONS: Record<string, readonly string[]> = {
-  exposure: ['tonemap', 'exposure', 'exposureMode', 'compensationEv', 'rangeEv', 'rates', 'whitePoint', 'temperature', 'tint', 'colorLut', 'colorLutStrength'],
+  exposure: ['tonemap', 'exposure', 'exposureMode', 'compensationEv', 'minBrightness', 'maxBrightness', 'rates', 'temperature', 'tint', 'colorLut', 'colorLutStrength'],
   antialiasing: ['antialias', 'transparency', 'historyVersion'],
   bloom: ['bloom', 'bloomThreshold', 'bloomIntensity', 'bloomSoftKnee', 'bloomScatter'],
   cameraOutput: ['target', 'targetLayer', 'clearColor', 'autoAspect'],
@@ -130,7 +134,28 @@ export function isRuntimeAssetReference(
 ): boolean {
   if (!reference) return false;
   if (isRuntimeAssetGuid(reference.guid)) return true;
-  return (reference.bindingSource as string | undefined) === 'runtime';
+  if ((reference.bindingSource as string | undefined) === 'runtime') return true;
+  return !reference.guid
+    && reference.status !== 'missing'
+    && typeof reference.handle === 'number'
+    && Number.isFinite(reference.handle)
+    && reference.handle > 0;
+}
+
+export function isInternalInspectorComponent(name: string): boolean {
+  return INTERNAL_INSPECTOR_COMPONENTS.has(name);
+}
+
+function isPerspectiveCamera(component: { fields: readonly InspectorField[] }): boolean {
+  const projection = component.fields.find(field => field.key === 'projection')?.rawValue;
+  if (projection === undefined || projection === null) return true;
+  if (typeof projection === 'string') return projection.toLowerCase() !== 'orthographic';
+  return projection === 0;
+}
+
+function formatDegreeValue(value: number): string {
+  const rounded = Number(value.toFixed(2));
+  return `${rounded}°`;
 }
 
 export function isRuntimeCatalogIdentityError(error: unknown): boolean {
@@ -191,10 +216,126 @@ function componentValues(inspection: EntityInspection, name: string) {
   return values && typeof values === 'object' && !Array.isArray(values) ? values as Record<string, unknown> : {};
 }
 
+function buildRotationField(key: string, rawValue: unknown, labels: { rotation?: string; unavailable?: string }): InspectorField {
+  const angles = quaternionDegrees(rawValue);
+  return {
+    key, label: labels.rotation ?? 'Rotation', rawValue,
+    kind: angles ? 'angle3' as const : 'text' as const,
+    value: angles ?? (labels.unavailable ?? 'Unavailable'),
+  };
+}
+
+function buildDegreeField(key: string, rawValue: number, degrees: number): InspectorField {
+  return {
+    key, label: formatInspectorFieldLabel(key), rawValue,
+    kind: 'text' as const,
+    value: formatDegreeValue(degrees),
+  };
+}
+
+function buildSpecialInspectorField(
+  componentName: string,
+  key: string,
+  rawValue: unknown,
+  labels: { rotation?: string; unavailable?: string; perspective?: string; orthographic?: string },
+): InspectorField | null {
+  if ((componentName === 'Transform' && key === 'quat') || (componentName === 'Skylight' && key === 'rotation')) {
+    return buildRotationField(key, rawValue, labels);
+  }
+  const finite = typeof rawValue === 'number' && Number.isFinite(rawValue);
+  if (componentName === 'Camera' && key === 'fov' && finite) {
+    return buildDegreeField(key, rawValue, (rawValue * 180) / Math.PI);
+  }
+  if (componentName === 'Skylight' && key === 'sourceCubemapAngle' && finite) {
+    return buildDegreeField(key, rawValue, rawValue);
+  }
+  if (componentName === 'Camera' && key === 'projection' && (rawValue === 0 || rawValue === 1)) {
+    return {
+      key, label: formatInspectorFieldLabel(key), rawValue,
+      kind: 'text' as const,
+      value: rawValue === 1 ? (labels.orthographic ?? 'Orthographic') : (labels.perspective ?? 'Perspective'),
+    };
+  }
+  return null;
+}
+
+function visibleCameraFields(component: InspectorComponent, candidates: readonly InspectorField[]): InspectorField[] {
+  if (component.name !== 'Camera' || !isPerspectiveCamera(component)) return [...candidates];
+  return candidates.filter(field => !ORTHO_ONLY_CAMERA_FIELDS.has(field.key));
+}
+
+function cameraRenderingSections(component: InspectorComponent): InspectorSection[] {
+  const used = new Set(Object.values(CAMERA_RENDER_SECTIONS).flat());
+  const grouped = Object.entries(CAMERA_RENDER_SECTIONS).map(([key, keys]) => ({
+    key: `Camera.${key}`, component: 'Camera', titleKey: key, kind: 'fields' as const,
+    fields: visibleCameraFields(component, component.fields.filter(field => keys.includes(field.key))),
+  }));
+  const remainder = {
+    key: 'Camera', component: 'Camera', kind: 'fields' as const,
+    fields: visibleCameraFields(component, component.fields.filter(field => !used.has(field.key))),
+  };
+  return [...grouped, remainder].filter(section => section.fields.length > 0);
+}
+
+function renderingSectionsForComponent(
+  component: InspectorComponent,
+  common: readonly InspectorSection[],
+): InspectorSection[] {
+  if (component.name === 'MeshFilter' && !common.some(section => section.kind === 'mesh')) {
+    return [{ key: 'mesh', component: 'MeshFilter', titleKey: 'staticMesh', kind: 'mesh' as const, fields: [] }];
+  }
+  if (component.name === 'Camera') return cameraRenderingSections(component);
+  const needsMaterials = component.name === 'MeshRenderer' && !common.some(section => section.kind === 'materials');
+  const materials: InspectorSection[] = needsMaterials ? [{ key: 'materials', component: 'MeshRenderer', titleKey: 'materials', kind: 'materials' as const, fields: [] }] : [];
+  const fields = component.name === 'MeshRenderer'
+    ? component.fields.filter(field => field.key !== 'materials')
+    : component.name === 'MeshFilter' && common.some(section => section.kind === 'mesh')
+      ? component.fields.filter(field => field.key !== 'assetHandle')
+      : visibleCameraFields(component, component.fields);
+  if (fields.length === 0) return materials;
+  return [...materials, { key: component.name, component: component.name, kind: 'fields' as const, fields }];
+}
+
+function sectionsForComponent(
+  component: InspectorComponent,
+  source: InspectorEntity,
+  group: InspectorGroup,
+  common: readonly InspectorSection[],
+  components: ReadonlySet<string> | undefined,
+  showInternalEcs: boolean,
+): InspectorSection[] {
+  if (components && !components.has(component.name)) return [];
+  if (!showInternalEcs && isInternalInspectorComponent(component.name)) return [];
+  if (component.name === 'VolumetricCloudLayer') return cloudSections(component, source);
+  if (group === 'rendering') return renderingSectionsForComponent(component, common);
+  return [{ key: component.name, component: component.name, kind: 'fields' as const, fields: visibleCameraFields(component, component.fields) }];
+}
+
+function commonSectionsForEntity(source: InspectorEntity): InspectorSection[] {
+  const sections: InspectorSection[] = [];
+  const transform = source.components.find(component => component.name === 'Transform');
+  if (transform) sections.push({ key: 'Transform', component: 'Transform', titleKey: 'transform', kind: 'fields', fields: transform.fields.filter(field => ['pos', 'quat', 'scale'].includes(field.key)) });
+  if (['mesh', 'skinnedMesh', 'instancedMesh'].includes(source.kind)) {
+    if (source.components.some(component => component.name === 'MeshFilter')) sections.push({ key: 'mesh', component: 'MeshFilter', titleKey: source.kind === 'skinnedMesh' ? 'skeletalMesh' : 'staticMesh', kind: 'mesh', fields: [] });
+    if (source.components.some(component => component.name === 'MeshRenderer')) sections.push({ key: 'materials', component: 'MeshRenderer', titleKey: 'materials', kind: 'materials', fields: [] });
+    return sections;
+  }
+  for (const component of source.components.filter(component => source.primaryComponents.includes(component.name))) {
+    if (component.name === 'VolumetricCloudLayer') { sections.push(...cloudSections(component, source)); continue; }
+    const keys = COMMON_FIELDS[component.name];
+    const selected = keys ? component.fields.filter(field => keys.includes(field.key)) : component.fields;
+    const fields = component.name === 'Camera' && !isPerspectiveCamera(component)
+      ? component.fields.filter(field => keys?.includes(field.key) || ORTHO_ONLY_CAMERA_FIELDS.has(field.key))
+      : visibleCameraFields(component, selected);
+    sections.push({ key: component.name, component: component.name, kind: 'fields', fields });
+  }
+  return sections;
+}
+
 export function inspectorEntityFromInspection(
   inspection: EntityInspection | null | undefined,
   assets: readonly WorkspaceAsset[] = [],
-  labels: { rotation?: string; unavailable?: string } = {},
+  labels: { rotation?: string; unavailable?: string; perspective?: string; orthographic?: string } = {},
   bindings?: EntityAssetReferences,
 ): InspectorEntity | null {
   if (!inspection?.entityId || !Array.isArray(inspection.components)) return null;
@@ -259,14 +400,8 @@ export function inspectorEntityFromInspection(
         fields: [...new Set([...Object.keys(component.fields ?? {}), ...Object.keys(values)])].map(key => {
           const schema = component.fields?.[key] ?? {};
           const rawValue = values[key];
-          if (component.name === 'Transform' && key === 'quat') {
-            const angles = quaternionDegrees(rawValue);
-            return {
-              key, label: labels.rotation ?? 'Rotation', rawValue,
-              kind: angles ? 'angle3' as const : 'text' as const,
-              value: angles ?? (labels.unavailable ?? 'Unavailable'),
-            };
-          }
+          const special = buildSpecialInspectorField(component.name, key, rawValue, labels);
+          if (special) return special;
           const type = schema.type ?? '';
           const shared = /^asset<([^>]+)>$/.exec(type)
             ?? (/^shared<(?:[^>]*Asset|AnimationClip|AnimationGraph)>$/.test(type) ? ['shared', 'asset'] : null);
@@ -455,45 +590,13 @@ function cloudSections(component: InspectorComponent, source: InspectorEntity): 
   return [...(sections.length ? sections : [{ key: component.name, component: component.name, kind: 'fields' as const, fields: [] }]), ...cloudRuntimeSections(source)];
 }
 
-export function inspectorSections(source: InspectorEntity, group: InspectorGroup): InspectorSection[] {
-  if (group === 'common') {
-    const sections: InspectorSection[] = [];
-    const transform = source.components.find(component => component.name === 'Transform');
-    if (transform) sections.push({ key: 'Transform', component: 'Transform', titleKey: 'transform', kind: 'fields', fields: transform.fields.filter(field => ['pos', 'quat', 'scale'].includes(field.key)) });
-    if (['mesh', 'skinnedMesh', 'instancedMesh'].includes(source.kind)) {
-      if (source.components.some(component => component.name === 'MeshFilter')) sections.push({ key: 'mesh', component: 'MeshFilter', titleKey: source.kind === 'skinnedMesh' ? 'skeletalMesh' : 'staticMesh', kind: 'mesh', fields: [] });
-      if (source.components.some(component => component.name === 'MeshRenderer')) sections.push({ key: 'materials', component: 'MeshRenderer', titleKey: 'materials', kind: 'materials', fields: [] });
-    } else {
-      for (const component of source.components.filter(component => source.primaryComponents.includes(component.name))) {
-        if (component.name === 'VolumetricCloudLayer') { sections.push(...cloudSections(component, source)); continue; }
-        const keys = COMMON_FIELDS[component.name];
-        sections.push({ key: component.name, component: component.name, kind: 'fields', fields: keys ? component.fields.filter(field => keys.includes(field.key)) : component.fields });
-      }
-    }
-    return sections;
-  }
+export function inspectorSections(source: InspectorEntity, group: InspectorGroup, options: { showInternalEcs?: boolean } = {}): InspectorSection[] {
+  if (group === 'common') return commonSectionsForEntity(source);
+  const showInternalEcs = options.showInternalEcs ?? true;
   const components = group === 'all' ? undefined : FUNCTIONAL_GROUPS[group];
-  const common = inspectorSections(source, 'common');
-  return source.components.flatMap((component): InspectorSection[] => {
-    if (components && !components.has(component.name)) return [];
-    if (component.name === 'VolumetricCloudLayer') return cloudSections(component, source);
-    if (group === 'rendering' && component.name === 'MeshFilter' && !common.some(section => section.kind === 'mesh')) {
-      return [{ key: 'mesh', component: 'MeshFilter', titleKey: 'staticMesh', kind: 'mesh' as const, fields: [] }];
-    }
-    if (group === 'rendering' && component.name === 'Camera') {
-      const used = new Set(Object.values(CAMERA_RENDER_SECTIONS).flat());
-      return [...Object.entries(CAMERA_RENDER_SECTIONS).map(([key, keys]) => ({ key: `Camera.${key}`, component: 'Camera', titleKey: key, kind: 'fields' as const, fields: component.fields.filter(field => keys.includes(field.key)) })),
-        { key: 'Camera', component: 'Camera', kind: 'fields' as const, fields: component.fields.filter(field => !used.has(field.key)) }].filter(section => section.fields.length > 0);
-    }
-    const materials = group === 'rendering' && component.name === 'MeshRenderer' && !common.some(section => section.kind === 'materials')
-      ? [{ key: 'materials', component: 'MeshRenderer', titleKey: 'materials', kind: 'materials' as const, fields: [] }] : [];
-    const fields = group === 'rendering' && component.name === 'MeshRenderer'
-      ? component.fields.filter(field => field.key !== 'materials')
-      : group === 'rendering' && component.name === 'MeshFilter' && common.some(section => section.kind === 'mesh')
-        ? component.fields.filter(field => field.key !== 'assetHandle') : component.fields;
-    if (group === 'rendering' && fields.length === 0) return materials;
-    return [...materials, { key: component.name, component: component.name, kind: 'fields' as const, fields }];
-  });
+  const common = commonSectionsForEntity(source);
+  return source.components.flatMap((component) =>
+    sectionsForComponent(component, source, group, common, components, showInternalEcs));
 }
 
 export function inspectorGroups(source: InspectorEntity): InspectorGroup[] {

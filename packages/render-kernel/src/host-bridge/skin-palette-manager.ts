@@ -8,7 +8,7 @@ import {
   type VelocityCustomSurfaceResolution,
   type VelocityEntityExtraContext,
   type VelocityMeshRecordInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type * as T from '@forgeax/engine-types';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import type { BufferId } from '../handles.js';

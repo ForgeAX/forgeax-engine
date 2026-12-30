@@ -1,1 +1,1 @@
-@group(1) @binding(__FX_TPL_0__) var __FX_TPL_1__: texture_2d<f32>;
+@group(1) @binding(STD_TEX_BINDING) var STD_TEX_IDENT: texture_2d<f32>;

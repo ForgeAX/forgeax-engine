@@ -350,23 +350,40 @@ it.each([
   }
 });
 
-it('rejects legacy wire parentGuid and parent fields explicitly with material-parent-unsupported', () => {
+it('validates canonical parent field and rejects legacy parentGuid or forbidden child fields', () => {
   const parent = '01900000-0000-7000-8000-000000000992';
   const child = (extra: Record<string, unknown>) =>
     ({ kind: 'material', parentGuid: parent, values: { a: 1 }, ...extra }) as unknown as Asset;
   expect(prepareAssetPayload(child({}))).toMatchObject({
     ok: false,
-    error: { code: 'material-parent-unsupported', detail: { parent } },
+    error: { code: 'asset-parse-failed' },
   });
-  expect(prepareAssetPayload(child({ parentGuid: 'not-a-guid' }))).toMatchObject({
+  expect(
+    prepareAssetPayload({
+      kind: 'material',
+      parent: 'not-a-guid',
+      values: { a: 1 },
+    } as unknown as Asset),
+  ).toMatchObject({
     ok: false,
-    error: { code: 'material-parent-unsupported', detail: { parent: 'not-a-guid' } },
+    error: { code: 'asset-parse-failed' },
   });
   expect(
     prepareAssetPayload({ kind: 'material', parent, values: { a: 1 } } as unknown as Asset),
   ).toMatchObject({
+    ok: true,
+    value: { kind: 'material', parent, values: { a: 1 } },
+  });
+  expect(
+    prepareAssetPayload({
+      kind: 'material',
+      parent,
+      domain: 'surface',
+      values: { a: 1 },
+    } as unknown as Asset),
+  ).toMatchObject({
     ok: false,
-    error: { code: 'material-parent-unsupported', detail: { parent } },
+    error: { code: 'material-child-contract-invalid', detail: { forbidden: ['domain'] } },
   });
 });
 

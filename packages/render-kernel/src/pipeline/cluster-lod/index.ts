@@ -120,7 +120,7 @@ export {
   testLocalAabbAgainstFrustumCpu,
   testLocalSphereAgainstFrustumCpu,
   validateClusterLodAssetTables,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
 export {
   type ClusterLodReclaimedVersionedMeshEvent,
   type ClusterLodRetiredVersionedMeshRecord,

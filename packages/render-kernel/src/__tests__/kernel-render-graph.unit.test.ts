@@ -1,7 +1,7 @@
 import {
   addDebugAndUiOverlayPasses,
   type KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';

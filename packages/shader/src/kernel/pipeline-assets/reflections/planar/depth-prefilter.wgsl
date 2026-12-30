@@ -1,4 +1,4 @@
-// UE 5.9 PrefilterPlanarReflectionPS (Engine/Shaders/Private/PlanarReflectionShaders.usf:21-109):
+// PrefilterPlanarReflectionPS (Engine/):
 // Depth-aware vertical Gaussian prefilter on the mirrored planar capture.
 // Reflections close to the mirror plane remain sharp (contact fidelity), while
 // reflections further from the plane scatter vertically up to KernelRadiusY.
@@ -86,7 +86,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let cam_side = dot(cam_pos, plane_n) + plane_d;
 
   // World-space unit ray through BufferUV from the mirrored camera.
-  // UE 5.9 PlanarReflectionShaders.usf:100: rays that do not travel across the
+  //rays that do not travel across the
   // reflection plane into the valid half-space (below-horizon pixels) carry zero
   // valid reflection coverage (alpha = 0.0) so receivers fall back cleanly to IBL.
   let ray_dir = planar_ray_dir(buffer_uv, cam_pos);
@@ -95,7 +95,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
   }
 
-  // The UE 5.9 two-texel-step bilateral prefilter needs KernelRadiusY >= 2.0 texels so both
+  // The two-texel-step bilateral prefilter needs KernelRadiusY >= 2.0 texels so both
   // downward (0, +2, ...) and upward (-2, ...) taps participate symmetrically.
   if (kernel_radius_y < 2.0) {
     let c = textureSampleLevel(t_scene_color, s_linear, buffer_uv, 0.0);
@@ -113,7 +113,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   var acc_color = vec4<f32>(0.0);
   var acc_weight = 0.0;
 
-  // Two texels at a time downward with bilinear half-texel offset (UE 5.9 bSearchUp = false).
+  // Two texels at a time downward with bilinear half-texel offset (bSearchUp = false).
   for (var yi: i32 = 0; yi < 20; yi = yi + 1) {
     let y = f32(yi * 2);
     if (y >= kernel_radius_y) {
@@ -136,7 +136,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     acc_weight = acc_weight + w;
   }
 
-  // Two texels at a time upward with depth masking (UE 5.9 bSearchUp = true).
+  // Two texels at a time upward with depth masking (bSearchUp = true).
   for (var yi: i32 = 1; yi <= 20; yi = yi + 1) {
     let y = -f32(yi * 2);
     if (y <= -kernel_radius_y) {
@@ -152,7 +152,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sample_refl_dist = max(sample_dist - center_dist_to_plane, 0.0);
     let scatter_r = max(kernel_radius_y * saturate(sample_refl_dist * inv_prefilter_dist), 1.0);
     var w = gaussian_weight_1d(y, scatter_r);
-    // UE 5.9 PlanarReflectionShaders.usf:41: prevent sky/background revealed by oblique clip from leaking down.
+    //prevent sky/background revealed by oblique clip from leaking down.
     let depth_mask = select(0.0, 1.0, sample_refl_dist < center_refl_dist * 2.0);
     let y_pos = buffer_uv.y * height + y;
     let vp_mask = select(0.0, 1.0, y_pos > 0.5);

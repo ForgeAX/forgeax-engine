@@ -2,7 +2,7 @@ import {
   buildKernelUniformCustomSurfaceWgsl,
   type KernelSceneSource,
   type KernelUniformFallbackSurfaceSpec,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { KernelCustomSurfaceSync } from '../custom-surface-sync.js';

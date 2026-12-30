@@ -1,5 +1,5 @@
 import { EcsChunkedFloat32Slab } from '@forgeax/engine-ecs/externalization';
-import { KernelSceneObjects } from '@forgeax/engine-shader/kernel-srp';
+import { KernelSceneObjects } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { ok } from '../errors.js';
 import type { MaterialId, MeshId } from '../handles.js';

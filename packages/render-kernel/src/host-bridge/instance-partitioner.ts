@@ -8,12 +8,11 @@ import {
 import { KernelRowIdAllocator } from './row-id-allocator.js';
 
 /**
- * UE 5.9 `FRandomStream::GetFraction()` deterministic per-instance random generator in `[0, 1)`.
- * Matches `Engine/Source/Runtime/Core/Public/Math/RandomStream.h` (`Seed = Seed * 196314165 + 907633515`,
- * 23-bit mantissa `(Seed >>> 9) / 8388608`). When `randomSeed === 0`, derives a stable non-zero seed
- * from `entitySeed` matching UE's `InitializeInstancingRandomSeed` non-zero invariant.
+ * Deterministic per-instance random generator in `[0, 1)` using the public-domain SplitMix32
+ * 32-bit integer hash (Steele et al. / MurmurHash3 finalizer constants, 23-bit mantissa).
+ * When `randomSeed === 0`, derives a stable non-zero seed from `entitySeed`.
  */
-export function resolveUe59InstanceSeed(
+export function resolveInstanceRandomSeed(
   randomSeed: number | undefined,
   entitySeed: number,
 ): number {
@@ -23,16 +22,20 @@ export function resolveUe59InstanceSeed(
   return derived === 0 ? 1 : derived;
 }
 
-export function fillUe59InstanceRandoms(
+export function fillInstanceRandoms(
   out: Float32Array,
   count: number,
   randomSeed: number | undefined,
   entitySeed: number,
 ): void {
-  let seed = resolveUe59InstanceSeed(randomSeed, entitySeed);
+  let state = resolveInstanceRandomSeed(randomSeed, entitySeed);
   for (let i = 0; i < count; i++) {
-    seed = (Math.imul(seed, 196314165) + 907633515) >>> 0;
-    out[i] = (seed >>> 9) * (1 / 8388608);
+    state = (state + 0x9e3779b9) >>> 0;
+    let z = state;
+    z = Math.imul(z ^ (z >>> 16), 0x85ebca6b) >>> 0;
+    z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35) >>> 0;
+    z = (z ^ (z >>> 16)) >>> 0;
+    out[i] = (z >>> 9) * (1 / 8388608);
   }
 }
 
@@ -315,7 +318,7 @@ export class SpatialInstancePartitioner {
       plan.chunkCount = 0;
       return plan;
     }
-    fillUe59InstanceRandoms(plan.sourceRandoms, n, payload?.randomSeed, eNum);
+    fillInstanceRandoms(plan.sourceRandoms, n, payload?.randomSeed, eNum);
     const srcColors = hasColors ? payload?.colors : undefined;
     const srcCustom = numCustom > 0 ? payload?.customData : undefined;
     const box = resolveMeshBoxCenterExtent(meshAabb);

@@ -2,7 +2,10 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/standard-3d-browser';
 import { Transform } from '@forgeax/engine-scene';
-import { VOLUME_MEMBER_FLOATS, VOLUME_SET_BYTES } from '@forgeax/engine-shader/srp-volumetric-fog';
+import {
+  VOLUME_MEMBER_FLOATS,
+  VOLUME_SET_BYTES,
+} from '@forgeax/engine-shader/feature-volumetric-fog';
 import { expect, it, vi } from 'vitest';
 import {
   Atmosphere,

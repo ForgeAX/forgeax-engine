@@ -1,4 +1,4 @@
-// Zero-allocation 256-slot Float32Array ping-pong stream rows for NDC_ShallowWater impacts.
+// Zero-allocation 256-slot Float32Array ping-pong stream rows for shallow-water transient impact spheres.
 import {
   SHALLOW_WATER_DEFAULT_IMPACT_TRACKER_ACTIVE_FOR_SECONDS,
   type ShallowWaterImpactRecord,

@@ -22,7 +22,7 @@ struct LightFunctionBakeVertexOutput {
 
 const LF_BAKE_PI : f32 = 3.141592653589793;
 const LF_BAKE_TWO_PI : f32 = 6.283185307179586;
-// Bit 8 of texelSizeTimeFlags.w enables UE 5.9 4x bake supersampling (0.25 * texelSize).
+// Bit 8 of texelSizeTimeFlags.w enables 4x bake supersampling (0.25 * texelSize).
 const LF_BAKE_FLAG_SUPERSAMPLE : u32 = 0x100u;
 
 // Fullscreen triangle without a vertex buffer (draw(3, 1, 0, 0)).
@@ -84,7 +84,7 @@ fn fs_main(in : LightFunctionBakeVertexOutput) -> @location(0) vec4<f32> {
   var linearColor : vec3<f32>;
   // Uniform branch on uniform buffer flag keeps textureSample derivative control flow valid.
   if ((flags & LF_BAKE_FLAG_SUPERSAMPLE) != 0u) {
-    // UE 5.9 LightFunctionAtlasRender.usf 4x supersample pattern: +/-0.25 * texelSize.
+    // 4x supersample pattern: +/-0.25 * texelSize.
     let uvOffset = 0.25 * lightFunctionBake.texelSizeTimeFlags.xy;
     linearColor = (
       evaluateLightFunctionSample(uv + uvOffset * vec2<f32>(-1.0, -1.0)) +

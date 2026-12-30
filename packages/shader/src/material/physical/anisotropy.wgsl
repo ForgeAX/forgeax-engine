@@ -10,7 +10,7 @@ struct AnisotropicLobe {
   strength : f32,
 };
 
-// UE 5.8.1 ShadingCommon.ush / BRDF.ush dual-basis anisotropy:
+// / dual-basis anisotropy:
 // 1. Construct a strict unit-orthonormal geometric basis (geomT, geomB, geomN)
 //    for IBL bent-normal fiber direction (geomBitangent), unaffected by
 //    high-frequency normal-map ripples. Without explicit vertex tangents, derive
@@ -156,7 +156,7 @@ fn anisotropicDVisibility(
 }
 
 // Approximate the elliptical environment convolution with one prefiltered
-// sample, bending around the geometric anisotropic bitangent (UE 5.8.1
+// sample, bending around the geometric anisotropic bitangent (
 // ModifyGGXAnisotropicNormalRoughness / Filament KHR_materials_anisotropy).
 fn anisotropicReflectionNormal(
   normal : vec3<f32>, view : vec3<f32>, roughness : f32, lobe : AnisotropicLobe,

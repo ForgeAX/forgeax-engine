@@ -156,6 +156,49 @@ fn sampleStandardTransmissionDispersive(
   ).b;
   return vec3<f32>(sampleR, sampleG, sampleB);
 }
+
+fn sampleStandardTransmissionDispersiveAttenuated(
+    backdrop : texture_2d<f32>, backdropSampler : sampler,
+    screenUv : vec2<f32>, worldPosition : vec3<f32>, worldViewProj : mat4x4<f32>,
+    objectToWorld : mat3x3<f32>, n : vec3<f32>, v : vec3<f32>,
+    ray : StandardRefraction, thickness : f32, thicknessSample : f32, worldThickness : f32,
+    roughness : f32, ior : f32, dispersion : f32, maxLod : f32,
+    attenuationColor : vec3<f32>, attenuationDistance : f32) -> vec3<f32> {
+  if (dispersion <= 1e-4) {
+    let bg = sampleStandardTransmissionBackdrop(
+      backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+      ray, worldThickness, roughness, ior, maxLod,
+    );
+    return bg * standardBeerAttenuation(attenuationColor, attenuationDistance, worldThickness);
+  }
+  let nLen2 = dot(n, n);
+  let nSafe = select(vec3<f32>(0.0, 1.0, 0.0), n * inverseSqrt(nLen2), nLen2 > 1e-12);
+  let halfSpread = (ior - 1.0) * 0.025 * dispersion;
+  let iorR = max(ior - halfSpread, 1.0);
+  let iorB = ior + halfSpread;
+  let dirR = refract(-v, nSafe, 1.0 / iorR);
+  let dirB = refract(-v, nSafe, 1.0 / iorB);
+  let rayR = StandardRefraction(dirR, dot(dirR, dirR), ray.energy);
+  let rayB = StandardRefraction(dirB, dot(dirB, dirB), ray.energy);
+  let thickR = standardTransmissionThickness(objectToWorld, dirR, thickness, thicknessSample);
+  let thickB = standardTransmissionThickness(objectToWorld, dirB, thickness, thicknessSample);
+  let beerR = standardBeerAttenuation(attenuationColor, attenuationDistance, thickR).r;
+  let beerG = standardBeerAttenuation(attenuationColor, attenuationDistance, worldThickness).g;
+  let beerB = standardBeerAttenuation(attenuationColor, attenuationDistance, thickB).b;
+  let sampleR = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    rayR, thickR, roughness, iorR, maxLod,
+  ).r * beerR;
+  let sampleG = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    ray, worldThickness, roughness, ior, maxLod,
+  ).g * beerG;
+  let sampleB = sampleStandardTransmissionBackdrop(
+    backdrop, backdropSampler, screenUv, worldPosition, worldViewProj,
+    rayB, thickB, roughness, iorB, maxLod,
+  ).b * beerB;
+  return vec3<f32>(sampleR, sampleG, sampleB);
+}
 #endif
 
 struct SkylightUniforms {

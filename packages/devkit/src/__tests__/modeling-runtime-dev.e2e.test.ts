@@ -30,8 +30,8 @@ interface ModelingProbeState {
   grounded: boolean;
   minY: number;
   liveCoreAfterScope: number;
-  fullTierHintCode?: string;
-  fullTierHintText?: string;
+  legacyOk: boolean;
+  legacyTriangles: number;
   oldAssetReleased: boolean;
 }
 
@@ -124,15 +124,14 @@ const WASM_STATE_KEY = Symbol.for('@forgeax/modeling-kernel.wasmState');
 function liveSolidHandles() {
   const state = globalThis[WASM_STATE_KEY];
   if (!state) return 0;
-  let live = 0;
-  if (state.solidCachedExports && typeof state.solidCachedExports.mk_solid_live_count === 'function') {
-    live += state.solidCachedExports.mk_solid_live_count();
-  }
   const c = state.cachedExports;
-  if (c && typeof c.mk_live_meshes === 'function') {
+  if (!c) return 0;
+  let live = 0;
+  if (typeof c.mk_live_meshes === 'function') {
     live += c.mk_live_meshes() + c.mk_live_builders() + c.mk_live_images() + c.mk_live_surfaces();
     if (typeof c.mk_live_correspondences === 'function') live += c.mk_live_correspondences();
   }
+  if (typeof c.mk_solid_live_count === 'function') live += c.mk_solid_live_count();
   return live;
 }
 
@@ -191,6 +190,8 @@ export default {
       grounded: false,
       minY: 0,
       liveCoreAfterScope: -1,
+      legacyOk: false,
+      legacyTriangles: 0,
       oldAssetReleased: false,
     };
     const unregister = ctx.gameHost?.gameProjection?.registerRead({
@@ -207,8 +208,8 @@ export default {
         grounded: state.grounded,
         minY: state.minY,
         liveCoreAfterScope: state.liveCoreAfterScope,
-        ...(state.fullTierHintCode === undefined ? {} : { fullTierHintCode: state.fullTierHintCode }),
-        ...(state.fullTierHintText === undefined ? {} : { fullTierHintText: state.fullTierHintText }),
+        legacyOk: state.legacyOk,
+        legacyTriangles: state.legacyTriangles,
         oldAssetReleased: state.oldAssetReleased,
       }),
     });
@@ -251,13 +252,14 @@ export default {
     try {
       await loadModeling();
 
-      // Verify legacy full-tier op under core-only surfaces truthful loader hint (no "TypeScript baseline")
+      // Verify legacy /edit ops work directly on the same unified modeling_kernel.wasm instance.
       const legacy = model();
       legacy.box({ size: [1, 1, 1] });
+      legacy.uv.project({ mode: 'box', scale: 1 });
       const legacyRes = legacy.toMesh();
-      if (!legacyRes.ok) {
-        state.fullTierHintCode = legacyRes.error.code;
-        state.fullTierHintText = legacyRes.error.hint ?? legacyRes.error.message;
+      state.legacyOk = legacyRes.ok;
+      if (legacyRes.ok) {
+        state.legacyTriangles = (legacyRes.value.mesh.indices?.length ?? 0) / 3;
       }
       legacy.dispose();
 
@@ -394,7 +396,7 @@ async function waitForReadyFrames(page: Page, count: number): Promise<void> {
 }
 
 describe('Gate C: consumer dev server runtime composable @forgeax/engine/modeling WebGPU E2E', () => {
-  it('loads lean core WASM only, renders parametric bracket, swaps MeshAsset live, and leaks 0 handles', async () => {
+  it('loads unified modeling_kernel.wasm once, renders parametric bracket, swaps MeshAsset live, and leaks 0 handles', async () => {
     const parent = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-modeling-gate-c-'));
     const root = resolve(parent, 'game');
     let server: ViteDevServer | undefined;
@@ -505,18 +507,18 @@ describe('Gate C: consumer dev server runtime composable @forgeax/engine/modelin
       expect(frame1Probe.holeCount).toBe(4);
       expect(frame1Probe.triangles).toBeGreaterThan(20);
       expect(frame1Probe.liveCoreAfterScope).toBe(0);
-      if (frame1Probe.fullTierHintText !== undefined) {
-        expect(frame1Probe.fullTierHintText).not.toContain('TypeScript baseline');
-        expect(frame1Probe.fullTierHintText).toMatch(/loadModelingKernel|loadModeling/);
-      }
+      expect(frame1Probe.legacyOk).toBe(true);
+      expect(frame1Probe.legacyTriangles).toBe(12);
 
-      // Assert lean core WASM only: 0 requests for full/poly/offline modeling WASM.
+      // Assert unified modeling_kernel.wasm carrier: exactly 1 request and 0 core/poly/offline/full-alias WASM fetches.
       expect(
-        wasmRequests.some((r) => /modeling_kernel_core\.wasm/i.test(r.url) && r.status === 200),
-      ).toBe(true);
+        wasmRequests.filter(
+          (r) => /modeling_kernel\.wasm(?:\?|$)/i.test(r.url) && r.status === 200,
+        ),
+      ).toHaveLength(1);
       expect(
         wasmRequests.filter((r) =>
-          /modeling_kernel(?:_(?:poly|offline|full))?\.wasm(?:\?|$)/i.test(r.url),
+          /modeling_kernel_(?:core|poly|offline|full)\.wasm(?:\?|$)/i.test(r.url),
         ),
       ).toEqual([]);
 

@@ -7,17 +7,17 @@
 
 import { decodeImage } from '@forgeax/engine-rhi-debug';
 import {
+  buildSsgiApplyWgsl,
+  buildSsgiTemporalWgsl,
+  buildSsgiTraceWgsl,
+} from '@forgeax/engine-shader/feature-ssgi';
+import {
   kernelMat4Invert,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   kernelMat4PerspectiveStandard,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  buildSsgiApplyWgsl,
-  buildSsgiTemporalWgsl,
-  buildSsgiTraceWgsl,
-} from '@forgeax/engine-shader/srp-ssgi';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   packSsgiTraceUniforms,

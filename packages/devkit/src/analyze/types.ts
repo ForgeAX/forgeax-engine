@@ -165,6 +165,15 @@ export interface MriArchitectureReport {
   readonly targetMatrix: readonly MriTargetMatrixRow[];
 }
 
+/** One URL requested more than once during the runtime boot probe. */
+export interface MriRepeatedUrlEntry {
+  readonly url: string;
+  readonly count: number;
+  readonly unitBytes: number;
+  readonly totalRawBytes: number;
+  readonly repeatedRawBytes: number;
+}
+
 /** Optional runtime boot telemetry collected under headless Chromium (`--runtime`). */
 export interface MriRuntimeReport {
   readonly bootWireRawBytes: number;
@@ -172,6 +181,7 @@ export interface MriRuntimeReport {
   readonly requestCount: number;
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
+  readonly repeatedUrls?: readonly MriRepeatedUrlEntry[];
   readonly pluginTree?: unknown;
   readonly renderPasses?: readonly string[];
 }

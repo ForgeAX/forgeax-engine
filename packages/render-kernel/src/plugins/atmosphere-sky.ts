@@ -2,7 +2,7 @@ import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine
 import {
   createAtmosphereSkyKernelFeature,
   createOpaqueFogShaderCache,
-} from '@forgeax/engine-shader/srp-atmosphere-sky';
+} from '@forgeax/engine-shader/feature-atmosphere-sky';
 import type {} from '../graph/render-plugin-host.js';
 
 export const atmosphereSkyPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

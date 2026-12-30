@@ -86,19 +86,28 @@ describe('MaterialAsset authoring vocabulary', () => {
     expectTypeOf(material.values?.baseColor).toMatchTypeOf<MaterialValue>();
   });
 
-  it('does not accept retired authored fields or parent inheritance', () => {
+  it('does not accept retired authored fields and enforces parent child field boundaries', () => {
     const parentGuid = new Uint8Array(16) as AssetGuid;
     const retiredField = ['param', 'Values'].join('') as `param${'Values'}`;
     // @ts-expect-error - the authoring contract does not accept the retired field.
     const legacy: MaterialAsset = { kind: 'material', [retiredField]: {} };
     void legacy;
 
-    const legacyParent: MaterialAsset = {
+    const validChild: MaterialAsset = {
       kind: 'material',
-      // @ts-expect-error - parent inheritance is removed; materials are flat explicit definitions.
       parent: parentGuid,
+      staticSwitches: { clearcoat: true },
+      values: { roughness: 0.2 },
     };
-    void legacyParent;
+    void validChild;
+
+    const invalidChild: MaterialAsset = {
+      kind: 'material',
+      parent: parentGuid,
+      // @ts-expect-error - child materials cannot redefine root-owned passes.
+      passes: [{ name: 'forward', program: { module: 'forgeax::standard' } }],
+    };
+    void invalidChild;
 
     const flatPass: MaterialAsset = {
       kind: 'material',

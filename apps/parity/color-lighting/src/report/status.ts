@@ -90,8 +90,8 @@ export interface CrossPipelineAuditInput {
   readonly caseId: string;
   readonly size: { readonly width: number; readonly height: number };
   readonly missingPipelineIds: readonly string[];
-  readonly urp: PipelineAuditObservation;
-  readonly hdrp: PipelineAuditObservation;
+  readonly forward: PipelineAuditObservation;
+  readonly deferred: PipelineAuditObservation;
 }
 
 export interface CrossPipelineAuditResult {
@@ -156,10 +156,10 @@ function auditObservation(
 
 export function auditCrossPipelineEvidence(input: CrossPipelineAuditInput): CrossPipelineAuditResult {
   const reasons = [
-    ...auditObservation(input.caseId, 'forgeax::standard', input.size, input.urp),
-    ...auditObservation(input.caseId, 'forgeax::standard', input.size, input.hdrp),
+    ...auditObservation(input.caseId, 'forgeax::standard', input.size, input.forward),
+    ...auditObservation(input.caseId, 'forgeax::standard', input.size, input.deferred),
   ];
-  const observedPipelineIds = new Set([input.urp.pipelineId, input.hdrp.pipelineId]);
+  const observedPipelineIds = new Set([input.forward.pipelineId, input.deferred.pipelineId]);
   const missingPipelineIds = [
     ...new Set([
       ...input.missingPipelineIds,
@@ -167,7 +167,7 @@ export function auditCrossPipelineEvidence(input: CrossPipelineAuditInput): Cros
     ]),
   ];
   if (missingPipelineIds.length > 0) reasons.push('required pipeline evidence is missing');
-  if (input.urp === input.hdrp || input.urp.evidence === input.hdrp.evidence) reasons.push('same evidence object used for both pipelines');
+  if (input.forward === input.deferred || input.forward.evidence === input.deferred.evidence) reasons.push('same evidence object used for both pipelines');
   return {
     ok: reasons.length === 0,
     missingPipelineIds,

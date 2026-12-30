@@ -1,8 +1,9 @@
+import { SCENE_VELOCITY_WRITER_WGSL } from '@forgeax/engine-shader/feature-scene-velocity';
 import type {
   KernelStandardLightInput,
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   addOpaqueScenePass,
   addTransparentScenePass,
@@ -15,8 +16,7 @@ import {
   WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
   WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
   WGSL_FORWARD_SHADOW_PROJECTION,
-} from '@forgeax/engine-shader/kernel-srp';
-import { SCENE_VELOCITY_WRITER_WGSL } from '@forgeax/engine-shader/srp-scene-velocity';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type {

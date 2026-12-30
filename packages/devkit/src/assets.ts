@@ -859,6 +859,22 @@ export async function checkProjectSources(facts: ProjectFacts) {
         'Fix the listed assets (see detail.failures) and rerun project check; dev start would fail on the same rows.',
         { checked, failures },
       );
+    const { checkProjectInlineWgsl } = await import('./inline-wgsl-check.js');
+    const inlineWgsl = await checkProjectInlineWgsl(facts);
+    if (inlineWgsl.failures.length > 0)
+      return fail(
+        'project-inline-wgsl-invalid',
+        'every inline surfaceWgsl and GpuTextures.bakePbr WGSL snippet to pass offline Naga validation',
+        inlineWgsl.failures
+          .slice(0, 3)
+          .map((f) => `${f.file}:${f.line} (${f.kind}): ${f.hint}`)
+          .join(' | '),
+        {
+          checked: inlineWgsl.checked,
+          skippedDynamic: inlineWgsl.skippedDynamic,
+          failures: inlineWgsl.failures,
+        },
+      );
     const gateway = await packGateway(facts, async () => ok(scanned.value));
     if (!gateway.ok) return gateway;
     const verified = await gateway.value.execute({
@@ -866,7 +882,14 @@ export async function checkProjectSources(facts: ProjectFacts) {
       requestId: randomUUID(),
     });
     return verified.ok
-      ? ok({ packSources: scanned.value.declarations.size, assets: { checked, skipped } })
+      ? ok({
+          packSources: scanned.value.declarations.size,
+          assets: { checked, skipped },
+          inlineWgsl: {
+            checked: inlineWgsl.checked,
+            skippedDynamic: inlineWgsl.skippedDynamic,
+          },
+        })
       : ownerFailure(verified.error);
   } catch (cause) {
     return rejectCommand(projectSourceFailure(cause));

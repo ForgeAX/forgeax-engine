@@ -7,7 +7,7 @@ import {
   type KernelStandardLightInput,
   TemporalHistoryPool,
 } from '@forgeax/engine-render-kernel';
-import { KernelClusterLightingBuilder } from '@forgeax/engine-shader/kernel-srp';
+import { KernelClusterLightingBuilder } from '@forgeax/engine-shader/kernel-frame';
 import { cloudCaps, cloudFrame, volumeLayer } from '../../__tests__/volume.fixture';
 import { cloudMediumModule } from '../../authoring/renderer-program';
 import type { CloudKernelLayer, CloudRenderContext } from '../../kernel-types';

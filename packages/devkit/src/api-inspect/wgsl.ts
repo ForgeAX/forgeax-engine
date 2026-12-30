@@ -257,9 +257,12 @@ export function queryWgslContracts(
   rawQuery: string,
   enginePkgPath: string,
   limit: number,
-  options: { readonly search?: boolean } = {},
+  options: {
+    readonly search?: boolean;
+    readonly cachedContracts?: readonly WgslContractEntry[];
+  } = {},
 ): CommandResult<unknown> {
-  const contracts = loadWgslContracts(enginePkgPath);
+  const contracts = options.cachedContracts ?? loadWgslContracts(enginePkgPath);
   const searchMode = options.search === true;
   const queries = rawQuery
     .split(',')

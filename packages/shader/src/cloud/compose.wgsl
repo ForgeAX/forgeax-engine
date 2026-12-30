@@ -1,4 +1,4 @@
-// VolumetricRenderTarget.usf:ComposeVolumetricRTOverScenePS. Blended into scene
+//:ComposeVolumetricRTOverScenePS. Blended into scene
 // color with source One, destination SourceAlpha. The alpha channel is transmittance.
 @group(0) @binding(2) var volume_color: texture_2d<f32>;
 @group(0) @binding(3) var volume_depth: texture_2d<f32>;
@@ -25,7 +25,7 @@ fn cloud_filtered(uv: vec2f) -> vec4f {
   return cloud_late_fog(uv, cloud_bilinear_depth(uv).x, cloud_bilinear_color(uv));
 }
 
-// RandomPCG.ush:Rand3DPCG16. Perturbations are used by upsampling modes 1 and 3
+//:Rand3DPCG16. Perturbations are used by upsampling modes 1 and 3
 // and the underwater refraction background. STBN for the trace is independent.
 fn cloud_offset(pixel: vec2u, i: u32) -> vec2f {
   let offsets = array<u32, 4>(0u, 8u, 16u, 32u);
@@ -179,7 +179,7 @@ fn cloud_compose(sv: vec2f, sample_index: u32) -> vec4f {
   var water_uv = uv;
   if CLOUD_REFRACTION {
     // The SLW copy has its own paired color/depth extent. The scene extent
-    // is internal resolution, independent of the display or TSR output size.
+    // is internal resolution, independent of the display or TemporalUpscaler output size.
     let extent = vec2f(textureDimensions(scene_depth));
     water_uv *= cloud.scene.xy / extent;
     depth_pixel = clamp(vec2i(water_uv * extent), vec2i(0), vec2i(extent) - 1);
@@ -187,7 +187,7 @@ fn cloud_compose(sv: vec2f, sample_index: u32) -> vec4f {
   let z = cloud_scene_z(depth_pixel, sample_index);
   var pixel_km = cloud_distance_km(cloud.inv_scene, scene_uv, z);
   if CLOUD_REFRACTION && z > 0.0 {
-    // VolumetricRenderTarget.usf:868-887 places the point along a normalized
+    // places the point along a normalized
     // ray at linear view depth. In a perspective view clip W is linear depth.
     let h = cloud.inv_scene * vec4f(cloud_ndc(scene_uv), max(z, 1.0e-12), 1.0);
     pixel_km = min(abs(0.001 / h.w), CLOUD_MAX_KM);

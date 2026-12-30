@@ -1,4 +1,4 @@
-import { kernelMat4Multiply } from '@forgeax/engine-shader/kernel-srp';
+import { kernelMat4Multiply } from '@forgeax/engine-shader/kernel-frame';
 import { err, type MeshDistanceField, ok, type Result } from '@forgeax/engine-types';
 
 export type FieldVec3 = readonly [number, number, number];

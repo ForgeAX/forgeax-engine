@@ -53,7 +53,7 @@ fn decodeSrgb(color: vec3<f32>) -> vec3<f32> {
 fn sampleScene(uv: vec2<f32>) -> vec4<f32> {
   let center = textureSampleLevel(source, sourceSampler, uv, 0.0);
   if (all(output.fringeLut.xy == vec2<f32>(0.0))) { return center; }
-  // The same UE lens-space model as LensEffects; Bloom samples the unshifted
+  // The same lens-space model as LensEffects; Bloom samples the unshifted
   // scene independently and is added only after this scene-color lookup.
   let lens = uv * 2.0 - 1.0;
   let pull = sign(lens) * saturate(abs(lens) - output.fringeLut.z);
@@ -99,7 +99,7 @@ fn linearSource(scene: vec4<f32>, bloom: vec3<f32>, uv: vec2<f32>) -> vec3<f32> 
     if (a <= 0.0) { return vec3<f32>(0.0); }
     color /= a;
   }
-  // PostProcessCommon.ush: VignetteSpace and ComputeVignetteMask. Apply the
+  //VignetteSpace and ComputeVignetteMask. Apply the
   // cosine-fourth falloff to both scene radiance and bloom before tone mapping.
   if (output.vignette.w != 0.0 && output.vignette.x > 0.0) {
     let extent = vec2<f32>(textureDimensions(source));
@@ -234,7 +234,7 @@ fn gradeSrgb(input: FullscreenOutput) -> vec4<f32> {
   return vec4<f32>(saturate(encodeSrgb(linear)), saturate(scene.a));
 }
 
-// PostProcessTonemap.usf::ColorLookupTable. The volume already includes the
+//. The volume already includes the
 // requested display encoding, so only output quantization remains.
 fn gradeLogFilmic(input: FullscreenOutput, bloom: vec3<f32>) -> vec4<f32> {
   let scene = sampleScene(input.uv);

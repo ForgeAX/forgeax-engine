@@ -1,19 +1,11 @@
-// SI-metric & ForgeaX RH Y-up implementation of WaterInfo scene synchronization:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp:641-862
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.cpp:310-648
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp:252-256, 417-452
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyLakeComponent.cpp:165-176
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyRiverComponent.cpp:328-343
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp:54-57, 512-521
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterTerrainComponent.cpp:12-43
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp:632-706
+// SI-metric & ForgeAX RH Y-up ECS synchronizer for orthographic WaterInfo texture capture:
+// collects participating water bodies, terrain/static-mesh ground primitives, and zone windows.
 
 import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { Component, EntityHandle, World } from '@forgeax/engine-ecs';
 import { MeshFilter, type VisibilitySnapshot } from '@forgeax/engine-render';
 import type { KernelError, Result } from '@forgeax/engine-render-kernel';
 import { ChildOf } from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 import {
   type MeshAsset,
   type TerrainAsset,
@@ -28,6 +20,7 @@ import {
   readAssetHandleVersion,
   readAttachedComponentRecord as readAttachedRecord,
   readEntityWorldMatrix as readEntityMatrix,
+  resolveWorldComponent,
 } from '../scene/ecs-helpers.js';
 import type { WaterSystem, WaterZoneSnapshot } from '../system.js';
 import type { WaterZoneViewWindow } from '../zone-view-window.js';
@@ -328,7 +321,7 @@ export function packWaterInfoTerrainHeightfield(
   return { vertices, indices };
 }
 
-/**  WaterInfoRendering.cpp:488-529 (GatherLandscapeLODOverrides). */
+/** Chooses a power-of-two heightfield decimation stride matching WaterInfo texel footprints. */
 export function computeLandscapeOptimalLodStep(
   zoneExtentXZ: readonly [number, number],
   rtSizePx: readonly [number, number],
@@ -374,7 +367,7 @@ function computeBodyWorldBounds(
   worldMatrixM: readonly number[],
   waterMeshView: WaterDependencyMeshView,
 ): { readonly worldBounds: WorldAabb3D; readonly surfaceMinYM: number } | undefined {
-  // B7-02: Strict ForgeaX CalcBounds (Lake:165-173, River:328-343, Ocean:512-521); zero -1.28 m expansion.
+  // Resolve vertical world bounds from mesh extents, channel depth, and maximum wave height.
   const waveOffM = Number.isFinite(asset.maxWaveHeightOffsetM)
     ? (asset.maxWaveHeightOffsetM ?? 0)
     : 0;
@@ -440,7 +433,7 @@ function selectOwningZoneGuid(
 ): string | undefined {
   if (explicitZoneGuid && explicitZoneGuid.length > 0)
     return zones.has(explicitZoneGuid) ? explicitZoneGuid : undefined;
-  //  WaterSystem::FindWaterZone (WaterSubsystem.cpp:632-706): highest OverlapPriority wins.
+  // Select highest-priority overlapping zone when no explicit zone GUID is authored.
   let [bestGuid, bestPri] = [undefined as string | undefined, Number.NEGATIVE_INFINITY];
   for (const [guid, zone] of zones) {
     if (
@@ -486,7 +479,7 @@ function buildZoneCapture(
     maxZ: window.centerXZ[1] + window.extentXZ[1] * 0.5,
   };
 
-  //  WaterZoneActor.cpp:718-775: Accumulate GroundZMin/Max from overlapping ground primitives.
+  // Accumulate vertical ground elevation bounds from overlapping ground primitives.
   let [groundYMinM, groundYMaxM, groundCount] = [Infinity, -Infinity, 0];
   const groundDraws: WI.WaterInfoMeshDraw[] = [];
   for (const cand of groundCandidates) {
@@ -520,11 +513,11 @@ function buildZoneCapture(
     }
   }
   if (groundCount === 0) {
-    //  WaterZoneActor.cpp:771-775: FallbackDepth = 3000.0f cm (30.0 m).
+    // Apply fallback seabed depth (30.0 m) when no ground primitives overlap the zone.
     [groundYMaxM, groundYMinM] = [waterYMaxM, waterYMinM - WI.DEFAULT_WATER_INFO_FALLBACK_DEPTH_M];
   }
 
-  //  WaterZoneActor.cpp:850: CaptureZ = Max(WaterZMax, GroundZMax) + CaptureZOffset (0.64 m).
+  // Place orthographic capture plane above the highest water or ground surface by the capture offset.
   const captureYM = Math.max(waterYMaxM, groundYMaxM) + WI.DEFAULT_WATER_INFO_CAPTURE_Z_OFFSET_M;
   const orderedZoneBodies = [...zoneBodies].sort((a, b) => {
     const rankA = a.bodyType === 'river' ? 1 : 0;
@@ -683,7 +676,7 @@ export class EcsWaterInfoSync {
 
     for (const [zoneGuid, zoneRecord] of zones) {
       const zoneBodies = bodiesByZone.get(zoneGuid);
-      //  WaterZoneActor.cpp:679 (V6-NEW-02): Early exit when 0 AffectsWaterInfo bodies exist.
+      // Early exit when no bodies in this zone participate in WaterInfo capture.
       if (!zoneBodies || zoneBodies.length === 0) continue;
       const capture = buildZoneCapture(
         zoneGuid,
@@ -846,7 +839,7 @@ export class EcsWaterInfoSync {
     for (const body of frameSnapshot.visibleBodies) {
       if (body.fromWaterSystem && body.snapshot.binding.kind === 'zone-unbound') continue;
       const { asset, worldMatrixM } = body;
-      //  WaterZoneActor.cpp:657-660 & WaterBodyCustomComponent.h:25: skip !AffectsWaterInfo().
+      // Skip custom bodies and bodies opted out of WaterInfo or tile-tree participation.
       if (
         asset.type === 'custom' ||
         !asset.flags.affectsWaterInfo ||
@@ -1065,23 +1058,26 @@ export class EcsWaterInfoSync {
       }
     }
 
-    // WaterZone::bAutoIncludeLandscapesAsTerrain = true (WaterZoneActor.h:214, WaterZoneActor.cpp:724-750).
-    const terrainQuery = world.query({
-      read: [(world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain],
-    });
-    if (terrainQuery.ok) {
-      terrainQuery.value.forEach((row) => {
-        if (visibility.effective(row.entity) === 'hidden') return;
-        const rec = readAttachedRecord(world, row.entity, Terrain);
-        if (rec)
-          addHandle(
-            'terrain',
-            Number(row.entity),
-            Number(rec.asset ?? 0),
-            readEntityMatrix(world, row.entity),
-            findProvider(row.entity)?.zoneOverride,
-          );
+    // Automatically include visible Terrain entities as ground providers.
+    const terrainComp = resolveWorldComponent(world, 'Terrain');
+    if (terrainComp !== undefined) {
+      const terrainQuery = world.query({
+        read: [terrainComp],
       });
+      if (terrainQuery.ok) {
+        terrainQuery.value.forEach((row) => {
+          if (visibility.effective(row.entity) === 'hidden') return;
+          const rec = readAttachedRecord(world, row.entity, terrainComp);
+          if (rec)
+            addHandle(
+              'terrain',
+              Number(row.entity),
+              Number(rec.asset ?? 0),
+              readEntityMatrix(world, row.entity),
+              findProvider(row.entity)?.zoneOverride,
+            );
+        });
+      }
     }
 
     if (waterSystem !== undefined) {

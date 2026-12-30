@@ -1,16 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse, validate } from '../../../shader-compiler/src/naga/index';
+import { PHYSICAL_IRIDESCENCE_WGSL } from '../feature-physical-iridescence.js';
+import { STANDARD_TRANSMISSION_WGSL } from '../feature-physical-transmission.js';
 import { buildKernel4BglPbrWgsl, buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
 import { buildKernelDeferredLightingWgsl } from '../kernel/deferred-lighting-wgsl.js';
 import { buildKernel4BglPbrOitWgsl, buildKernelUniformPbrOitWgsl } from '../kernel/oit-pbr-wgsl.js';
-import { buildStandardMaterial4BglWgsl } from '../kernel-srp/standard-material-shader.js';
+import { buildStandardMaterial4BglWgsl } from '../kernel-frame/standard-material-shader.js';
 import {
   registerPhysicalMaterialWgsl,
   resetPhysicalMaterialWgsl,
 } from '../physical-material-registry.js';
-import { PHYSICAL_IRIDESCENCE_WGSL } from '../srp-physical-iridescence.js';
-import { STANDARD_TRANSMISSION_WGSL } from '../srp-physical-transmission.js';
 
 const readAsset = (relPath: string) => readFileSync(new URL(relPath, import.meta.url), 'utf8');
 
@@ -123,7 +123,7 @@ describe('Optical PBR parity: single-Fresnel iridescence, envCubeTint, PMREM mip
       'let _env_tint = max(vec3<f32>(1.0) + u_view.surface_mip_bias.yzw, vec3<f32>(0.0));',
     );
 
-    const oitEval = readAsset('../kernel/pipeline-assets/material/oit/lumen-eval-fs-oit.wgsl');
+    const oitEval = readAsset('../kernel/pipeline-assets/material/oit/dynamic-gi-eval-fs-oit.wgsl');
     expect(oitEval).toContain(
       'let _env_tint = max(vec3<f32>(1.0) + u_view.surface_mip_bias.yzw, vec3<f32>(0.0));',
     );

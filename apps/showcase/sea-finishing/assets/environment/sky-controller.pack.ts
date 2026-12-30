@@ -120,7 +120,7 @@ export const skyController: Plugin = {
       const fogColor = light.fogColor.map((channel, i) => channel * weather.light_tint[i]!) as [number, number, number];
       world.set(fog, Fog, {
         color: fogColor, density: values.fogDensity,
-        heightFalloff: 0.006, maxOpacity: 0.9, skyOpacity: 0, sunScatter: EA.fogSunScatter,
+        heightFalloff: 0.006, maxOpacity: 0.9,
       }).unwrap();
       if (!lastOptics || lastOptics.water_ripple_scale !== weather.water_ripple_scale ||
           lastOptics.water_roughness_scale !== weather.water_roughness_scale ||

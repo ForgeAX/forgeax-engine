@@ -1,15 +1,15 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import {
+  buildSsgiApplyWgsl,
+  buildSsgiTemporalWgsl,
+  buildSsgiTraceWgsl,
+} from '@forgeax/engine-shader/feature-ssgi';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import {
   kernelMat4Ortho,
   kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
   kernelMat4PerspectiveStandard,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  buildSsgiApplyWgsl,
-  buildSsgiTemporalWgsl,
-  buildSsgiTraceWgsl,
-} from '@forgeax/engine-shader/srp-ssgi';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi } from '../contract.js';
 import { ok } from '../errors.js';

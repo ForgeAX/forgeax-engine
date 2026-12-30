@@ -4,7 +4,7 @@ import {
   createPlanarReflectionKernelFeature,
   PLANAR_DEPTH_PREFILTER_WGSL,
   recordPlanarPrefilterMipPasses,
-} from '@forgeax/engine-shader/srp-planar-reflection';
+} from '@forgeax/engine-shader/feature-planar-reflection';
 import type {} from '../graph/render-plugin-host.js';
 
 export const planarReflectionPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

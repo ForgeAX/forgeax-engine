@@ -5,7 +5,7 @@ import {
   type ClusterLodRayTracingProxy,
   DEFAULT_CLUSTER_LOD_RT_PROXY_MAX_TRIANGLES,
   type KernelStandardFrameInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { MeshAsset, Submesh } from '@forgeax/engine-types';
 import { clusterTriangleIds } from '../pipeline/cluster-triangle-ids.js';
 import {
@@ -184,7 +184,7 @@ export function buildExpandedClusterLodMeshFromDecoded(
     boundsMax: decoded.header.boundsMax,
     boundsSphere: decoded.header.boundsSphere,
   };
-  // UE 5.9.0 Nanite::ERayTracingMode::Fallback: when a Cluster LOD asset exceeds the RT proxy
+  // Cluster LOD:ERayTracingMode:Fallback: when a Cluster LOD asset exceeds the RT proxy
   // triangle cap, populate `expandedAsset` (used for BLAS / scene_rt_triangles / ortho Card
   // Capture) with a bounded coarse watertight DAG cut while keeping full-detail `tables` intact.
   const rayTracingProxy = buildClusterLodRayTracingProxy(tables, maxRayTracingProxyTriangles);
@@ -222,7 +222,7 @@ export interface HostViewportAndClusterPlanInput {
   readonly clusterLodDebug?: boolean | undefined;
   readonly virtualShadowMap?:
     | boolean
-    | import('@forgeax/engine-shader/kernel-srp').VirtualShadowMapOptions
+    | import('@forgeax/engine-shader/kernel-frame').VirtualShadowMapOptions
     | undefined;
   readonly visibilityBuffer?: boolean | undefined;
   readonly visibilityBufferShadeMode?: 'surface' | 'fixed-value' | undefined;

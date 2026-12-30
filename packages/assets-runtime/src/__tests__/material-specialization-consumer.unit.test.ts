@@ -116,7 +116,7 @@ describe('material specialization runtime consumer', async () => {
       artifactHash: ready(2, 'key-b', 'variant-b').record.artifactDigest,
     });
   });
-  it('rejects legacy parent-bearing source materials instead of inheriting parent projections', async () => {
+  it('inherits parent cooked projections for parent-bearing source materials', async () => {
     const assets = new AssetRegistry({ shaderRegistry: createShaderRegistry() });
     const record = ready(1, 'key-a', 'variant-a').record;
     const childGuid = '019f0000-0000-7000-8000-000000000202';
@@ -132,7 +132,7 @@ describe('material specialization runtime consumer', async () => {
       },
       {
         guid: childGuid,
-        asset: { kind: 'material', parent: MATERIAL_GUID as never, values: {} },
+        asset: { kind: 'material', parent: MATERIAL_GUID, values: {} },
         refs: [MATERIAL_GUID],
       },
     ]);
@@ -142,7 +142,12 @@ describe('material specialization runtime consumer', async () => {
         runtimeAssets(assets).borrow<MaterialAsset>(root).unwrap(),
       )?.specializationKey,
     ).toBe('key-a');
-    expect((await assets.load(childGuid, 'material')).ok).toBe(false);
+    const child = (await assets.load(childGuid, 'material')).unwrap();
+    expect(
+      assets.getMaterialProjectionForPayload(
+        runtimeAssets(assets).borrow<MaterialAsset>(child).unwrap(),
+      )?.specializationKey,
+    ).toBe('key-a');
   });
   it('keeps the projection attached to an independent copy across same-GUID recook', async () => {
     const assets = new AssetRegistry({ shaderRegistry: createShaderRegistry() });

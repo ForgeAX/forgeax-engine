@@ -15,6 +15,46 @@ pub enum KernelErrorCode {
     CapabilityUnavailable = 10,
     Internal = 11,
     OpNoEffect = 12,
+    Partial = 13,
+    SolverDiverged = 14,
+}
+
+impl KernelErrorCode {
+    /// Single closed table mapping kernel error codes to public `ModelingErrorCode` strings.
+    pub const fn to_modeling_code(self) -> &'static str {
+        match self {
+            Self::InvalidArgument | Self::InvalidValue => "model-invalid-argument",
+            Self::InvalidHandle | Self::Precondition => "model-precondition",
+            Self::Degenerate => "model-degenerate",
+            Self::SelectionEmpty => "model-selection-empty",
+            Self::SelectionCardinality => "model-selection-cardinality",
+            Self::WorkBudget => "model-work-budget",
+            Self::Cancelled => "model-cancelled",
+            Self::CapabilityUnavailable => "model-capability-unavailable",
+            Self::Partial => "model-partial",
+            Self::SolverDiverged => "model-solver-diverged",
+            Self::OpNoEffect => "model-op-no-effect",
+            Self::Internal => "model-internal",
+        }
+    }
+
+    /// Single closed reverse mapping from public `ModelingErrorCode` strings to `KernelErrorCode`.
+    pub fn from_modeling_code(code: &str) -> Self {
+        match code {
+            "model-invalid-argument" => Self::InvalidArgument,
+            "model-precondition" => Self::Precondition,
+            "model-degenerate" => Self::Degenerate,
+            "model-selection-empty" => Self::SelectionEmpty,
+            "model-selection-cardinality" => Self::SelectionCardinality,
+            "model-work-budget" => Self::WorkBudget,
+            "model-cancelled" => Self::Cancelled,
+            "model-capability-unavailable" => Self::CapabilityUnavailable,
+            "model-partial" => Self::Partial,
+            "model-solver-diverged" => Self::SolverDiverged,
+            "model-op-no-effect" => Self::OpNoEffect,
+            _ => Self::Internal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

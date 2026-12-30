@@ -224,7 +224,7 @@ export function packagedProfileMatchesSource(
 
 export function loadPackagedEngineShaderInputs(
   pointShadows: boolean,
-  hdrpSsao: boolean,
+  screenSsao: boolean,
 ): PackagedEngineShaderInputs | null {
   if (process.env.FORGEAX_ENGINE_SHADER_SOURCE_BUILD === '1') return null;
   const require = createRequire(import.meta.url);
@@ -272,7 +272,7 @@ export function loadPackagedEngineShaderInputs(
   if (cached?.digest === digest) {
     return {
       ...cached.input,
-      entries: projectOptionalEngineEntries(cached.input.entries, hdrpSsao),
+      entries: projectOptionalEngineEntries(cached.input.entries, screenSsao),
     };
   }
   const publication = packagedProfilePublication(container, profile);
@@ -305,7 +305,7 @@ export function loadPackagedEngineShaderInputs(
   const input = { ...manifest, imports };
   packagedEngineInputs.set(profile, { digest, input });
   return {
-    entries: projectOptionalEngineEntries(manifest.entries, hdrpSsao),
+    entries: projectOptionalEngineEntries(manifest.entries, screenSsao),
     materialShaders: manifest.materialShaders,
     imports,
     publication: manifest.publication,
@@ -322,11 +322,11 @@ function reportUnavailableProfile(label: string, profile: string, reason: string
 /** The source producer adds SSAO as one independent fullscreen utility. */
 export function projectOptionalEngineEntries<T extends ShaderManifestInput>(
   entries: readonly T[],
-  hdrpSsao: boolean,
+  screenSsao: boolean,
 ): T[] {
   return entries.filter(
     (entry) =>
-      hdrpSsao || !(entry.wgsl.includes('fs_ssao_calc') && entry.wgsl.includes('fs_ssao_blur')),
+      screenSsao || !(entry.wgsl.includes('fs_ssao_calc') && entry.wgsl.includes('fs_ssao_blur')),
   );
 }
 
@@ -446,7 +446,7 @@ export async function loadSharedEngineShaderManifest(
 /** Admit the canonical template producer's explicit consumer handoff. */
 export function loadSharedEngineShaderTemplates(
   manifestPath: string,
-  options: { readonly pointShadows: boolean; readonly hdrpSsao: boolean },
+  options: { readonly pointShadows: boolean; readonly screenSsao: boolean },
 ): ShaderTemplateManifest | undefined {
   const receipt = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
     readonly producer?: string;
@@ -490,6 +490,8 @@ export function loadSharedEngineShaderTemplates(
   const pointShadows = Object.values(wire.library.programs).some(
     ({ engine }) => engine?.pointShadows === true,
   );
-  const hdrpSsao = wire.entries.some(({ role }) => role === 'ssao');
-  return pointShadows === options.pointShadows && hdrpSsao === options.hdrpSsao ? wire : undefined;
+  const screenSsao = wire.entries.some(({ role }) => role === 'ssao');
+  return pointShadows === options.pointShadows && screenSsao === options.screenSsao
+    ? wire
+    : undefined;
 }

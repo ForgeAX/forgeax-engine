@@ -27,7 +27,7 @@ import {
   type ShaderProgramId,
   type TextureId,
   type TextureOrTempId,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { mipDimension, numMipLevels } from '@forgeax/engine-types';
 import {
   TEXTURE_FORMAT_BGRA8_UNORM,

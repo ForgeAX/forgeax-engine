@@ -3,7 +3,7 @@ import {
   resolveDeferredGbufferBytesPerSample,
   resolveMaxColorAttachmentBytesPerSample,
   type StandardTopologyBaseInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type { RenderKernelExecutionTarget } from '../../contract.js';
 import {

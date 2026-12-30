@@ -202,6 +202,8 @@
   --fx-color-action-disabled-fg: var(--fx-ref-color-neutral-400);
   --fx-color-action-danger-bg: var(--fx-ref-color-red-700);
   --fx-color-action-danger-fg: var(--fx-ref-color-neutral-0);
+  --fx-color-action-danger-hover: #9A2B36;
+  --fx-color-action-danger-pressed: #80222B;
   --fx-color-selection-bg: var(--fx-ref-color-neutral-100);
   --fx-color-selection-fg: var(--fx-ref-color-neutral-950);
   --fx-color-selection-indicator: var(--fx-ref-color-neutral-950);
@@ -255,6 +257,8 @@
   --fx-color-action-disabled-fg: var(--fx-ref-color-neutral-500);
   --fx-color-action-danger-bg: var(--fx-ref-color-red-300);
   --fx-color-action-danger-fg: var(--fx-ref-color-neutral-1000);
+  --fx-color-action-danger-hover: #FFC7CB;
+  --fx-color-action-danger-pressed: #FFDCE0;
   --fx-color-selection-bg: var(--fx-ref-color-neutral-800);
   --fx-color-selection-fg: var(--fx-ref-color-neutral-100);
   --fx-color-selection-indicator: var(--fx-ref-color-neutral-300);

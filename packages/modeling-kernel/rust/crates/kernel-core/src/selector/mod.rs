@@ -3,17 +3,27 @@
 //! Matches `@forgeax/engine-modeling`'s `encodeSelectorAst()` / `evaluateSelectorAst()`
 //! byte-for-byte with zero JS callback overhead.
 
+pub mod binding;
+
+pub use binding::{
+    available_selector_hints, bind_selector, check_cardinality, part_tag_name, preview_selector,
+    validate_element_ids, validate_part_name, PartAliases, SelectionBinding, SelectionReport,
+    SelectionVersionStamp, MAX_SELECTION_CANDIDATES, PART_TAG_PREFIX,
+};
+
 use std::collections::{HashMap, HashSet};
 
 use crate::error::KernelError;
 use crate::mesh::geom::{
-    cross, dot, face_area, face_centroid, face_normal, normalize, signed_axis_vector, sub,
+    cross, dot, face_area, face_centroid, face_normal, length, normalize, signed_axis_vector, sub,
     unsigned_axis_vector, Vec3,
 };
-use crate::mesh::{dmath, EditMesh, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE};
+use crate::mesh::rewrite::flag_sharpness;
+use crate::mesh::{dmath, EditMesh, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, FACE_ROLE_MASK, FACE_ROLE_SHIFT, NONE};
 
 pub const FXSL_MAGIC: u32 = 0x4c53_5846; // "FXSL" little-endian
 pub const FXSL_VERSION: u8 = 1;
+pub const MAX_SELECTOR_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Domain {
@@ -72,19 +82,36 @@ pub enum Cardinality {
     NonEmpty,
     Exactly(u32),
     AtLeast(u32),
+    AtMost(u32),
+    Range { min: u32, max: u32 },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SelectorNode {
     All(Domain),
     Tag(String),
+    Part(String),
+    Role(u8),
     CreatedBy {
         label: String,
         role: Option<String>,
     },
+    CreatedRole(String),
     Material(String),
     Mirrored,
     Facing {
+        axis: u8,
+        degrees: f64,
+    },
+    NormalCone {
+        axis: Vec3,
+        degrees: f64,
+    },
+    NormalAxis {
+        axis: u8,
+        degrees: f64,
+    },
+    NormalBand {
         axis: u8,
         degrees: f64,
     },
@@ -112,6 +139,9 @@ pub enum SelectorNode {
         greater: bool,
         degrees: f64,
     },
+    SharpOrDihedral {
+        degrees: f64,
+    },
     MeshBoundary,
     Parallel {
         axis: u8,
@@ -123,6 +153,10 @@ pub enum SelectorNode {
     },
     Concave,
     Sharp,
+    Crease {
+        min: f64,
+        max: f64,
+    },
     Seam,
     Not {
         domain: Domain,
@@ -248,7 +282,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_node(r: &mut Reader<'_>) -> Result<SelectorNode, KernelError> {
+fn read_node(r: &mut Reader<'_>, depth: usize) -> Result<SelectorNode, KernelError> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Err(KernelError::invalid_value(
+            "selector",
+            format!("selector nesting depth exceeds {MAX_SELECTOR_DEPTH}"),
+        ));
+    }
     let op = r.u8()?;
     match op {
         1 => {
@@ -325,23 +365,24 @@ fn read_node(r: &mut Reader<'_>) -> Result<SelectorNode, KernelError> {
         16 => Ok(SelectorNode::Concave),
         17 => Ok(SelectorNode::Sharp),
         18 => Ok(SelectorNode::Seam),
+        19 => Ok(SelectorNode::Part(r.string()?)),
         20 => {
             let domain = Domain::from_u8(r.u8()?)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid not domain"))?;
             Ok(SelectorNode::Not {
                 domain,
-                src: Box::new(read_node(r)?),
+                src: Box::new(read_node(r, depth + 1)?),
             })
         }
-        21 => Ok(SelectorNode::Largest(Box::new(read_node(r)?))),
-        22 => Ok(SelectorNode::Smallest(Box::new(read_node(r)?))),
+        21 => Ok(SelectorNode::Largest(Box::new(read_node(r, depth + 1)?))),
+        22 => Ok(SelectorNode::Smallest(Box::new(read_node(r, depth + 1)?))),
         23 => Ok(SelectorNode::Grow {
             steps: r.u32()?,
-            src: Box::new(read_node(r)?),
+            src: Box::new(read_node(r, depth + 1)?),
         }),
         24 => Ok(SelectorNode::Shrink {
             steps: r.u32()?,
-            src: Box::new(read_node(r)?),
+            src: Box::new(read_node(r, depth + 1)?),
         }),
         25 => {
             let across = r.u8()?;
@@ -353,7 +394,7 @@ fn read_node(r: &mut Reader<'_>) -> Result<SelectorNode, KernelError> {
             }
             Ok(SelectorNode::Connected {
                 smooth: across == 1,
-                src: Box::new(read_node(r)?),
+                src: Box::new(read_node(r, depth + 1)?),
             })
         }
         26 => {
@@ -361,26 +402,45 @@ fn read_node(r: &mut Reader<'_>) -> Result<SelectorNode, KernelError> {
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid inclusion"))?;
             Ok(SelectorNode::ToEdges {
                 include,
-                src: Box::new(read_node(r)?),
+                src: Box::new(read_node(r, depth + 1)?),
             })
         }
-        27 => Ok(SelectorNode::Boundary(Box::new(read_node(r)?))),
+        27 => Ok(SelectorNode::Boundary(Box::new(read_node(r, depth + 1)?))),
         28 => {
             let include = Inclusion::from_u8(r.u8()?)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid inclusion"))?;
             Ok(SelectorNode::ToVerts {
                 include,
-                src: Box::new(read_node(r)?),
+                src: Box::new(read_node(r, depth + 1)?),
             })
         }
-        29 => Ok(SelectorNode::ToFaces(Box::new(read_node(r)?))),
-        30 => Ok(SelectorNode::Loop(Box::new(read_node(r)?))),
-        31 => Ok(SelectorNode::Ring(Box::new(read_node(r)?))),
+        29 => Ok(SelectorNode::ToFaces(Box::new(read_node(r, depth + 1)?))),
+        30 => Ok(SelectorNode::Loop(Box::new(read_node(r, depth + 1)?))),
+        31 => Ok(SelectorNode::Ring(Box::new(read_node(r, depth + 1)?))),
+        32 => Ok(SelectorNode::Role(r.u8()?)),
+        33 => Ok(SelectorNode::Crease {
+            min: r.f64()?,
+            max: r.f64()?,
+        }),
+        34 => Ok(SelectorNode::NormalCone {
+            axis: r.vec3()?,
+            degrees: r.f64()?,
+        }),
+        35 => Ok(SelectorNode::NormalAxis {
+            axis: r.u8()?,
+            degrees: r.f64()?,
+        }),
+        36 => Ok(SelectorNode::NormalBand {
+            axis: r.u8()?,
+            degrees: r.f64()?,
+        }),
+        37 => Ok(SelectorNode::SharpOrDihedral { degrees: r.f64()? }),
+        39 => Ok(SelectorNode::CreatedRole(r.string()?)),
         40 | 41 | 42 => {
             let domain = Domain::from_u8(r.u8()?)
                 .ok_or_else(|| KernelError::invalid_value("selector", "invalid set domain"))?;
-            let a = Box::new(read_node(r)?);
-            let b = Box::new(read_node(r)?);
+            let a = Box::new(read_node(r, depth + 1)?);
+            let b = Box::new(read_node(r, depth + 1)?);
             match op {
                 40 => Ok(SelectorNode::And { domain, a, b }),
                 41 => Ok(SelectorNode::Or { domain, a, b }),
@@ -412,6 +472,18 @@ pub fn decode_fxsl(bytes: &[u8]) -> Result<DecodedSelector, KernelError> {
         0 => Cardinality::NonEmpty,
         1 => Cardinality::Exactly(r.u32()?),
         2 => Cardinality::AtLeast(r.u32()?),
+        3 => Cardinality::AtMost(r.u32()?),
+        4 => {
+            let min = r.u32()?;
+            let max = r.u32()?;
+            if min > max {
+                return Err(KernelError::invalid_value(
+                    "cardinality",
+                    format!("range min ({min}) must be <= max ({max})"),
+                ));
+            }
+            Cardinality::Range { min, max }
+        }
         _ => {
             return Err(KernelError::invalid_value(
                 "selector",
@@ -419,14 +491,286 @@ pub fn decode_fxsl(bytes: &[u8]) -> Result<DecodedSelector, KernelError> {
             ))
         }
     };
-    let root = read_node(&mut r)?;
+    let root = read_node(&mut r, 0)?;
     if r.remaining() != 0 {
         return Err(KernelError::invalid_value(
             "selector",
             "trailing FXSL bytes",
         ));
     }
+    validate_node(&root)?;
     Ok(DecodedSelector { cardinality, root })
+}
+
+fn validate_angle_deg(field: &str, degrees: f64) -> Result<(), KernelError> {
+    if !degrees.is_finite() || !(0.0..=180.0).contains(&degrees) {
+        return Err(KernelError::invalid_value(
+            field,
+            "angle must be finite and within [0, 180]",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_finite_vec3(field: &str, v: Vec3) -> Result<(), KernelError> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return Err(KernelError::invalid_value(
+            field,
+            "coordinates must be finite numbers",
+        ));
+    }
+    Ok(())
+}
+
+fn require_domain(expected: Domain, actual: Domain, op: &str) -> Result<(), KernelError> {
+    if actual != expected {
+        return Err(KernelError::invalid_value(
+            "selector",
+            format!("{op} requires {expected:?} input domain, got {actual:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_node_depth(node: &SelectorNode, depth: usize) -> Result<Domain, KernelError> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Err(KernelError::invalid_value(
+            "selector",
+            format!("selector nesting depth exceeds {MAX_SELECTOR_DEPTH}"),
+        ));
+    }
+    match node {
+        SelectorNode::All(d) => Ok(*d),
+        SelectorNode::Tag(_) | SelectorNode::Material(_) | SelectorNode::Mirrored => {
+            Ok(Domain::Face)
+        }
+        SelectorNode::Part(name) => {
+            validate_part_name(name)?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Role(r) => {
+            if *r > 2 {
+                return Err(KernelError::invalid_value(
+                    "selector.role",
+                    "part role must be 0 (form), 1 (detail), or 2 (tool)",
+                ));
+            }
+            Ok(Domain::Face)
+        }
+        SelectorNode::CreatedBy { .. } | SelectorNode::CreatedRole(_) => Ok(Domain::Face),
+        SelectorNode::Facing { axis, degrees } => {
+            signed_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid signed axis"))?;
+            validate_angle_deg("selector.degrees", *degrees)?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::NormalCone { axis, degrees } => {
+            validate_finite_vec3("selector.axis", *axis)?;
+            if length(*axis) <= 1e-12 {
+                return Err(KernelError::invalid_value(
+                    "selector.axis",
+                    "normal cone axis must be non-zero",
+                ));
+            }
+            validate_angle_deg("selector.degrees", *degrees)?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::NormalAxis { axis, degrees }
+        | SelectorNode::NormalBand { axis, degrees } => {
+            unsigned_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
+            validate_angle_deg("selector.degrees", *degrees)?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Extreme { axis } => {
+            signed_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid signed axis"))?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::InBox { min, max, .. } => {
+            validate_finite_vec3("selector.min", *min)?;
+            validate_finite_vec3("selector.max", *max)?;
+            if (0..3).any(|k| min[k] > max[k]) {
+                return Err(KernelError::invalid_value(
+                    "selector.inBox",
+                    "min coordinates must be <= max coordinates",
+                ));
+            }
+            Ok(Domain::Face)
+        }
+        SelectorNode::Side { point, normal, .. } => {
+            validate_finite_vec3("selector.point", *point)?;
+            validate_finite_vec3("selector.normal", *normal)?;
+            if length(*normal) <= 1e-12 {
+                return Err(KernelError::invalid_value(
+                    "selector.normal",
+                    "side plane normal must be non-zero",
+                ));
+            }
+            Ok(Domain::Face)
+        }
+        SelectorNode::Near { point, count } => {
+            validate_finite_vec3("selector.point", *point)?;
+            if *count < 1 {
+                return Err(KernelError::invalid_value(
+                    "selector.count",
+                    "near count must be >= 1",
+                ));
+            }
+            Ok(Domain::Face)
+        }
+        SelectorNode::Thin { max_width } => {
+            if !max_width.is_finite() || *max_width <= 0.0 {
+                return Err(KernelError::invalid_value(
+                    "selector.maxWidth",
+                    "maxWidth must be finite and > 0",
+                ));
+            }
+            Ok(Domain::Face)
+        }
+        SelectorNode::Dihedral { degrees, .. }
+        | SelectorNode::SharpOrDihedral { degrees } => {
+            validate_angle_deg("selector.degrees", *degrees)?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::Parallel { axis, degrees }
+        | SelectorNode::Perpendicular { axis, degrees } => {
+            unsigned_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
+            validate_angle_deg("selector.degrees", *degrees)?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::MeshBoundary
+        | SelectorNode::Concave
+        | SelectorNode::Sharp
+        | SelectorNode::Seam => Ok(Domain::Edge),
+        SelectorNode::Crease { min, max } => {
+            if min.is_nan() || max.is_nan() || *min < 0.0 || *max < 0.0 || *min > *max {
+                return Err(KernelError::invalid_value(
+                    "selector.crease",
+                    "crease bounds must be non-NaN, >= 0, and satisfy min <= max",
+                ));
+            }
+            Ok(Domain::Edge)
+        }
+        SelectorNode::Not { domain, src } => {
+            let actual = validate_node_depth(src, depth + 1)?;
+            require_domain(*domain, actual, "not")?;
+            Ok(*domain)
+        }
+        SelectorNode::Largest(src) => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "largest",
+            )?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Smallest(src) => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "smallest",
+            )?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Grow { steps, src } => {
+            if *steps < 1 {
+                return Err(KernelError::invalid_value(
+                    "selector.steps",
+                    "grow steps must be >= 1",
+                ));
+            }
+            require_domain(Domain::Face, validate_node_depth(src, depth + 1)?, "grow")?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Shrink { steps, src } => {
+            if *steps < 1 {
+                return Err(KernelError::invalid_value(
+                    "selector.steps",
+                    "shrink steps must be >= 1",
+                ));
+            }
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "shrink",
+            )?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Connected { src, .. } => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "connected",
+            )?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::ToEdges { src, .. } => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "toEdges",
+            )?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::Boundary(src) => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "boundary",
+            )?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::ToVerts { src, .. } => {
+            require_domain(
+                Domain::Face,
+                validate_node_depth(src, depth + 1)?,
+                "toVerts",
+            )?;
+            Ok(Domain::Vert)
+        }
+        SelectorNode::ToFaces(src) => {
+            require_domain(
+                Domain::Edge,
+                validate_node_depth(src, depth + 1)?,
+                "toFaces",
+            )?;
+            Ok(Domain::Face)
+        }
+        SelectorNode::Loop(src) => {
+            require_domain(Domain::Edge, validate_node_depth(src, depth + 1)?, "loop")?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::Ring(src) => {
+            require_domain(Domain::Edge, validate_node_depth(src, depth + 1)?, "ring")?;
+            Ok(Domain::Edge)
+        }
+        SelectorNode::And { domain, a, b }
+        | SelectorNode::Or { domain, a, b }
+        | SelectorNode::Minus { domain, a, b } => {
+            let da = validate_node_depth(a, depth + 1)?;
+            let db = validate_node_depth(b, depth + 1)?;
+            let op = match node {
+                SelectorNode::And { .. } => "and",
+                SelectorNode::Or { .. } => "or",
+                _ => "minus",
+            };
+            require_domain(*domain, da, op)?;
+            require_domain(*domain, db, op)?;
+            Ok(*domain)
+        }
+    }
+}
+
+/// Validate a selector AST expression and return its output domain.
+pub fn validate_node(node: &SelectorNode) -> Result<Domain, KernelError> {
+    validate_node_depth(node, 0)
+}
+
+/// Return the validated output domain of `node` without evaluating against a mesh.
+pub fn node_domain(node: &SelectorNode) -> Result<Domain, KernelError> {
+    validate_node(node)
 }
 
 fn domain_ids(mesh: &EditMesh, domain: Domain) -> Vec<i32> {
@@ -523,7 +867,18 @@ fn edge_loop(mesh: &EditMesh, start_edge: i32) -> Vec<i32> {
     out
 }
 
+/// Evaluate a validated `SelectorNode` in ascending element ID order without checking cardinality.
 pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, KernelError> {
+    validate_node(node)?;
+    eval_node_with_context(mesh, node, None)
+}
+
+/// Evaluate a `SelectorNode` with optional logical part-name aliasing.
+pub fn eval_node_with_context(
+    mesh: &EditMesh,
+    node: &SelectorNode,
+    aliases: Option<&PartAliases>,
+) -> Result<Vec<i32>, KernelError> {
     match node {
         SelectorNode::All(d) => Ok(domain_ids(mesh, *d)),
         SelectorNode::Tag(name) => {
@@ -542,6 +897,40 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                 }
             }
             Ok(out)
+        }
+        SelectorNode::Part(name) => {
+            if let Some(map) = aliases {
+                let Some(tag_name) = map.get(name) else {
+                    return Ok(Vec::new());
+                };
+                return eval_node_with_context(mesh, &SelectorNode::Tag(tag_name.clone()), aliases);
+            }
+            let tag_name = part_tag_name(name);
+            let t = mesh.find_tag_index(&tag_name);
+            let label_idx = mesh.label_names.iter().position(|n| n == name).filter(|&i| i > 0);
+            let part_role_idx = mesh.role_names.iter().position(|n| n == "part").filter(|&i| i > 0);
+            let mut out = Vec::new();
+            for f in mesh.faces() {
+                let by_tag = t >= 0 && mesh.has_tag(f, t);
+                let by_label = label_idx
+                    .zip(part_role_idx)
+                    .is_some_and(|(li, ri)| {
+                        mesh.f_label[f as usize] == li as i32
+                            && mesh.f_role[f as usize] == ri as i32
+                    });
+                if by_tag || by_label {
+                    out.push(f);
+                }
+            }
+            Ok(out)
+        }
+        SelectorNode::Role(role_bits) => {
+            let want = *role_bits;
+            Ok(mesh
+                .faces()
+                .into_iter()
+                .filter(|&f| ((mesh.f_flags[f as usize] & FACE_ROLE_MASK) >> FACE_ROLE_SHIFT) == want)
+                .collect())
         }
         SelectorNode::CreatedBy { label, role } => {
             let Some(l) = mesh.label_names.iter().position(|n| n == label) else {
@@ -572,6 +961,20 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                 }
             }
         }
+        SelectorNode::CreatedRole(role_name) => {
+            let Some(r) = mesh.role_names.iter().position(|n| n == role_name) else {
+                return Ok(Vec::new());
+            };
+            if r == 0 {
+                return Ok(Vec::new());
+            }
+            let ri = r as i32;
+            Ok(mesh
+                .faces()
+                .into_iter()
+                .filter(|&f| mesh.f_role[f as usize] == ri)
+                .collect())
+        }
         SelectorNode::Material(slot) => {
             let Some(m) = mesh.material_names.iter().position(|n| n == slot) else {
                 return Ok(Vec::new());
@@ -595,7 +998,54 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(mesh
                 .faces()
                 .into_iter()
-                .filter(|&f| dot(face_normal(mesh, f), dir) >= limit - 1e-12)
+                .filter(|&f| {
+                    let n = face_normal(mesh, f);
+                    dot(n, n) >= 0.5 && dot(n, dir) >= limit - 1e-12
+                })
+                .collect())
+        }
+        SelectorNode::NormalCone { axis, degrees } => {
+            let dir = normalize(*axis);
+            if dot(dir, dir) < 0.5 {
+                return Err(KernelError::invalid_value(
+                    "selector.axis",
+                    "normal cone axis must be non-zero",
+                ));
+            }
+            let limit = dmath::cos(dmath::radians(*degrees));
+            Ok(mesh
+                .faces()
+                .into_iter()
+                .filter(|&f| {
+                    let n = face_normal(mesh, f);
+                    dot(n, n) >= 0.5 && dot(n, dir) >= limit - 1e-12
+                })
+                .collect())
+        }
+        SelectorNode::NormalAxis { axis, degrees } => {
+            let dir = unsigned_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
+            let limit = dmath::cos(dmath::radians(*degrees));
+            Ok(mesh
+                .faces()
+                .into_iter()
+                .filter(|&f| {
+                    let n = face_normal(mesh, f);
+                    dot(n, n) >= 0.5 && dot(n, dir).abs() >= limit - 1e-12
+                })
+                .collect())
+        }
+        SelectorNode::NormalBand { axis, degrees } => {
+            let dir = unsigned_axis_vector(*axis)
+                .ok_or_else(|| KernelError::invalid_value("selector", "invalid axis"))?;
+            let limit = dmath::sin(dmath::radians(*degrees));
+            Ok(mesh
+                .faces()
+                .into_iter()
+                .filter(|&f| {
+                    let n = face_normal(mesh, f);
+                    dot(n, n) >= 0.5 && dot(n, dir).abs() <= limit + 1e-12
+                })
                 .collect())
         }
         SelectorNode::Extreme { axis } => {
@@ -677,12 +1127,40 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                     if a == NONE || b == NONE {
                         return false;
                     }
-                    let c = dot(face_normal(mesh, a), face_normal(mesh, b));
+                    let na = face_normal(mesh, a);
+                    let nb = face_normal(mesh, b);
+                    if dot(na, na) < 0.5 || dot(nb, nb) < 0.5 {
+                        return false;
+                    }
+                    let c = dot(na, nb);
                     if *greater {
                         c < limit - 1e-12
                     } else {
                         c > limit + 1e-12
                     }
+                })
+                .collect())
+        }
+        SelectorNode::SharpOrDihedral { degrees } => {
+            let limit = dmath::cos(dmath::radians(*degrees));
+            Ok(mesh
+                .edges()
+                .into_iter()
+                .filter(|&e| {
+                    if (mesh.e_flags[e as usize] & EDGE_SHARP) != 0 {
+                        return true;
+                    }
+                    let a = mesh.h_face[(e * 2) as usize];
+                    let b = mesh.h_face[(e * 2 + 1) as usize];
+                    if a == NONE || b == NONE {
+                        return true;
+                    }
+                    let na = face_normal(mesh, a);
+                    let nb = face_normal(mesh, b);
+                    if dot(na, na) < 0.5 || dot(nb, nb) < 0.5 {
+                        return true;
+                    }
+                    dot(na, nb) <= limit + 1e-12
                 })
                 .collect())
         }
@@ -701,7 +1179,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                 .filter(|&e| {
                     let [a, b] = mesh.edge_vertices(e);
                     let d = normalize(sub(mesh.position(b), mesh.position(a)));
-                    dot(d, dir).abs() >= limit - 1e-12
+                    dot(d, d) >= 0.5 && dot(d, dir).abs() >= limit - 1e-12
                 })
                 .collect())
         }
@@ -715,7 +1193,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
                 .filter(|&e| {
                     let [a, b] = mesh.edge_vertices(e);
                     let d = normalize(sub(mesh.position(b), mesh.position(a)));
-                    dot(d, dir).abs() <= limit + 1e-12
+                    dot(d, d) >= 0.5 && dot(d, dir).abs() <= limit + 1e-12
                 })
                 .collect())
         }
@@ -739,13 +1217,21 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             .into_iter()
             .filter(|&e| (mesh.e_flags[e as usize] & EDGE_SHARP) != 0)
             .collect()),
+        SelectorNode::Crease { min, max } => Ok(mesh
+            .edges()
+            .into_iter()
+            .filter(|&e| {
+                let s = flag_sharpness(mesh.e_flags[e as usize], true);
+                s >= *min && s <= *max
+            })
+            .collect()),
         SelectorNode::Seam => Ok(mesh
             .edges()
             .into_iter()
             .filter(|&e| (mesh.e_flags[e as usize] & EDGE_SEAM) != 0)
             .collect()),
         SelectorNode::Not { domain, src } => {
-            let excluded: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let excluded: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             Ok(domain_ids(mesh, *domain)
                 .into_iter()
                 .filter(|id| !excluded.contains(id))
@@ -759,7 +1245,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             } else {
                 f64::INFINITY
             };
-            for f in eval_node(mesh, src)? {
+            for f in eval_node_with_context(mesh, src, aliases)? {
                 let area = face_area(mesh, f);
                 if if largest {
                     area > best_area
@@ -773,7 +1259,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(if best == NONE { Vec::new() } else { vec![best] })
         }
         SelectorNode::Grow { steps, src } => {
-            let mut set: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let mut set: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             for _ in 0..*steps {
                 let snapshot: Vec<i32> = set.iter().copied().collect();
                 for f in snapshot {
@@ -787,7 +1273,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(out)
         }
         SelectorNode::Shrink { steps, src } => {
-            let mut set: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let mut set: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             for _ in 0..*steps {
                 let current = set;
                 set = current
@@ -806,7 +1292,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(out)
         }
         SelectorNode::Connected { smooth, src } => {
-            let mut set: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let mut set: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             let mut stack: Vec<i32> = set.iter().copied().collect();
             while let Some(f) = stack.pop() {
                 for g in face_neighbors(mesh, f, *smooth) {
@@ -820,7 +1306,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(out)
         }
         SelectorNode::ToEdges { include, src } => {
-            let faces: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let faces: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             let mut out = HashSet::new();
             for &f in &faces {
                 for h in mesh.face_halves(f) {
@@ -835,7 +1321,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(sorted)
         }
         SelectorNode::Boundary(src) => {
-            let faces: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let faces: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             let mut out = Vec::new();
             for e in mesh.edges() {
                 let a = faces.contains(&mesh.h_face[(e * 2) as usize]);
@@ -847,7 +1333,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(out)
         }
         SelectorNode::ToVerts { include, src } => {
-            let faces: HashSet<i32> = eval_node(mesh, src)?.into_iter().collect();
+            let faces: HashSet<i32> = eval_node_with_context(mesh, src, aliases)?.into_iter().collect();
             let mut out = HashSet::new();
             for &f in &faces {
                 for v in mesh.face_vertices(f) {
@@ -870,7 +1356,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         }
         SelectorNode::ToFaces(src) => {
             let mut out = HashSet::new();
-            for e in eval_node(mesh, src)? {
+            for e in eval_node_with_context(mesh, src, aliases)? {
                 for h in [e * 2, e * 2 + 1] {
                     let f = mesh.h_face[h as usize];
                     if f != NONE {
@@ -884,7 +1370,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         }
         SelectorNode::Loop(src) => {
             let mut out = HashSet::new();
-            for e in eval_node(mesh, src)? {
+            for e in eval_node_with_context(mesh, src, aliases)? {
                 for x in edge_loop(mesh, e) {
                     out.insert(x);
                 }
@@ -895,7 +1381,7 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
         }
         SelectorNode::Ring(src) => {
             let mut out = HashSet::new();
-            for e in eval_node(mesh, src)? {
+            for e in eval_node_with_context(mesh, src, aliases)? {
                 for x in edge_ring(mesh, e) {
                     out.insert(x);
                 }
@@ -905,22 +1391,22 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
             Ok(sorted)
         }
         SelectorNode::And { a, b, .. } => {
-            let b_set: HashSet<i32> = eval_node(mesh, b)?.into_iter().collect();
-            Ok(eval_node(mesh, a)?
+            let b_set: HashSet<i32> = eval_node_with_context(mesh, b, aliases)?.into_iter().collect();
+            Ok(eval_node_with_context(mesh, a, aliases)?
                 .into_iter()
                 .filter(|id| b_set.contains(id))
                 .collect())
         }
         SelectorNode::Or { a, b, .. } => {
-            let mut combined = eval_node(mesh, a)?;
-            combined.extend(eval_node(mesh, b)?);
+            let mut combined = eval_node_with_context(mesh, a, aliases)?;
+            combined.extend(eval_node_with_context(mesh, b, aliases)?);
             combined.sort_unstable();
             combined.dedup();
             Ok(combined)
         }
         SelectorNode::Minus { a, b, .. } => {
-            let b_set: HashSet<i32> = eval_node(mesh, b)?.into_iter().collect();
-            Ok(eval_node(mesh, a)?
+            let b_set: HashSet<i32> = eval_node_with_context(mesh, b, aliases)?.into_iter().collect();
+            Ok(eval_node_with_context(mesh, a, aliases)?
                 .into_iter()
                 .filter(|id| !b_set.contains(id))
                 .collect())
@@ -928,39 +1414,30 @@ pub fn eval_node(mesh: &EditMesh, node: &SelectorNode) -> Result<Vec<i32>, Kerne
     }
 }
 
+/// Evaluate and enforce cardinality for a `SelectorNode` with optional part-name aliases.
+pub fn resolve_selector_with_context(
+    mesh: &EditMesh,
+    node: &SelectorNode,
+    cardinality: Cardinality,
+    aliases: Option<&PartAliases>,
+) -> Result<Vec<i32>, KernelError> {
+    let domain = validate_node(node)?;
+    let ids = eval_node_with_context(mesh, node, aliases)?;
+    check_cardinality(mesh, domain, &ids, cardinality, aliases)?;
+    Ok(ids)
+}
+
+/// Evaluate and enforce cardinality for a `SelectorNode`.
+pub fn resolve_selector(
+    mesh: &EditMesh,
+    node: &SelectorNode,
+    cardinality: Cardinality,
+) -> Result<Vec<i32>, KernelError> {
+    resolve_selector_with_context(mesh, node, cardinality, None)
+}
+
 /// Decode FXSL v1 bytes, evaluate on `mesh`, and check the encoded cardinality contract.
 pub fn resolve_fxsl(mesh: &EditMesh, bytes: &[u8]) -> Result<Vec<i32>, KernelError> {
     let decoded = decode_fxsl(bytes)?;
-    let ids = eval_node(mesh, &decoded.root)?;
-    if ids.is_empty()
-        && !matches!(
-            decoded.cardinality,
-            Cardinality::Exactly(0) | Cardinality::AtLeast(0)
-        )
-    {
-        return Err(KernelError::selection_empty(
-            "selector",
-            "selector matched 0 elements",
-        ));
-    }
-    match decoded.cardinality {
-        Cardinality::NonEmpty => {}
-        Cardinality::Exactly(n) => {
-            if ids.len() != n as usize {
-                return Err(KernelError::selection_count(
-                    "selector",
-                    format!("expected exactly {n} elements, matched {}", ids.len()),
-                ));
-            }
-        }
-        Cardinality::AtLeast(n) => {
-            if ids.len() < n as usize {
-                return Err(KernelError::selection_count(
-                    "selector",
-                    format!("expected at least {n} elements, matched {}", ids.len()),
-                ));
-            }
-        }
-    }
-    Ok(ids)
+    resolve_selector(mesh, &decoded.root, decoded.cardinality)
 }

@@ -7,7 +7,7 @@ import type {
   KernelSceneSource,
   KernelStandardLightInput,
   KernelStandardSkylightInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { ok, type Result } from '@forgeax/engine-types';
 import {
   type CustomGeometryGroup,

@@ -146,4 +146,4 @@ export {
   SORT_NONE,
   STORE_OP_DISCARD,
   STORE_OP_STORE,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

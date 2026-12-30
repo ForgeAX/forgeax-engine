@@ -45,7 +45,8 @@ describe('perspective factory type-level', () => {
     expectTypeOf(pod.top).toBeNumber();
     expectTypeOf(pod.tonemap).toBeNumber();
     expectTypeOf(pod.exposure).toBeNumber();
-    expectTypeOf(pod.whitePoint).toBeNumber();
+    expectTypeOf(pod.minBrightness).toBeNumber();
+    expectTypeOf(pod.maxBrightness).toBeNumber();
   });
 });
 

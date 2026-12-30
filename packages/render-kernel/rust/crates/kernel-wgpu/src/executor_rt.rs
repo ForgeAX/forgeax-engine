@@ -72,7 +72,7 @@ pub(crate) fn parse_rt_and_sc_config_from_phys_cmds(
                 f32::from_bits(phys_cmds[cursor + 4]),
                 f32::from_bits(phys_cmds[cursor + 5]),
             ];
-            let mut cfg = SceneRtCullConfig::ue5_default(cam_pos);
+            let mut cfg = SceneRtCullConfig::default_for_camera(cam_pos);
             let mut sc = crate::surface_cache::SurfaceCacheScalabilityConfig::default();
             let mut extra_views = [[0.0f32; 3]; 3];
             let mut extra_view_mask = [0u8; 3];
@@ -901,7 +901,7 @@ impl WgpuKernelExecutor {
     }
 
     /// Whether the active native device supports 32-bpp `Rg11b10Ufloat` both as render target
-    /// and write-only storage texture (enabling UE 5.9.0 32-bpp Surface Cache lighting atlases).
+    /// and write-only storage texture (enabling compact 32-bpp Surface Cache lighting atlases).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn supports_rg11b10_storage(&self) -> bool {
         let feats = self.device_features;
@@ -921,7 +921,7 @@ impl WgpuKernelExecutor {
         })
     }
 
-    /// Whether the active native device supports 16-bit UNORM (`R16Unorm`, UE `PF_G16`) as a
+    /// Whether the active native device supports 16-bit UNORM (`R16Unorm`) as a
     /// Surface Cache depth atlas target with `RenderAttachment | TextureBinding | CopySrc | CopyDst`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn supports_r16unorm_depth(&self) -> bool {
@@ -2116,7 +2116,7 @@ mod tests {
         ];
 
         // Frame 1: initial build of both dynamic BLASes (must build regardless of budget) + FAST_BUILD.
-        let mut cfg = SceneRtCullConfig::ue5_default([0.0, 0.0, 0.0]);
+        let mut cfg = SceneRtCullConfig::default_for_camera([0.0, 0.0, 0.0]);
         cfg.max_dynamic_blas_updates_per_frame = 2; // allows only 1 of the two 2-tri meshes per frame
         cfg.tlas_build_mode = TLAS_BUILD_MODE_FAST_BUILD;
         exec.set_rt_cull_config(cfg);

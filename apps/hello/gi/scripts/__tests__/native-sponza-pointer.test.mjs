@@ -59,10 +59,10 @@ test('GI keys select explicit modes; exposure uses bounded public Camera authori
   assert.equal(commandForKey('KeyW'), undefined);
   assert.equal(commandForKey('KeyF'), 'toggle-exposure');
   assert.equal(commandForKey('KeyH'), undefined);
-  assert.deepEqual(exposureForControls(true, 0), { kind: 'auto', fallback: 1, compensationEv: 0, rangeEv: [-4, 8], rates: [2, 1] });
+  assert.deepEqual(exposureForControls(true, 0), { kind: 'auto', fallback: 1, compensationEv: 0, minBrightness: -4, maxBrightness: 8, rates: [2, 1] });
   assert.deepEqual(exposureForControls(true, 0, true), {
-    kind: 'auto', adaptation: 'ue-eye-adaptation', fallback: 1,
-    compensationEv: 0, rangeEv: [-20, 11], rates: [3, 1],
+    kind: 'auto', adaptation: 'histogram-eye-adaptation', fallback: 1,
+    compensationEv: 0, minBrightness: -20, maxBrightness: 11, rates: [3, 1],
   });
   assert.deepEqual(exposureForControls(false, 1), { kind: 'manual', multiplier: 2 });
   assert.equal(exposureForControls(true, 99).compensationEv, 8);

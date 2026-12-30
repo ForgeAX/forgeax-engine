@@ -5,6 +5,10 @@ import {
   type InspectField,
   openReplay,
   type ReadbackSubresource,
+  type ReplayBenchmark,
+  type ReplayBenchmarkOptions,
+  type ReplayComparison,
+  type ReplayComparisonOptions,
   type ReplayReadbackResult,
   type ReplaySession,
   RHITAPE_MIME,
@@ -18,11 +22,42 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { createContext, useContext } from 'react';
 import type { InspectWork, ViewerArtifactRef, ViewerModel } from './viewer-model';
 
+export const TBDR_OVERLAP_RATIO_THRESHOLD = 1.3;
+export const DEFAULT_BENCHMARK_WARMUP = 2;
+export const DEFAULT_BENCHMARK_REPEAT = 5;
+
 export interface ViewerGpuTimingState {
   readonly status: 'idle' | 'measuring' | 'ready' | 'unavailable' | 'error';
   readonly tapeHasTimestamps: boolean;
   readonly timing: FrameTiming | null;
+  readonly benchmark?: ReplayBenchmark | null;
+  readonly isolate?: boolean;
   readonly error: string | null;
+}
+
+/** True when summed pass spans significantly exceed the union frame GPU span (TBDR overlap). */
+export function hasTbdrPassOverlap(sumNs: number, unionNs: number): boolean {
+  return unionNs > 0 && Number.isFinite(sumNs) && sumNs / unionNs > TBDR_OVERLAP_RATIO_THRESHOLD;
+}
+
+/** Project a `ReplayBenchmark` onto `FrameTiming` using union p50 as the authoritative frame total. */
+export function benchmarkToFrameTiming(benchmark: ReplayBenchmark): FrameTiming {
+  return {
+    totalGpuNanoseconds: benchmark.base.frame.union.p50,
+    passes: benchmark.passes.map((pass) => ({
+      passIndex: pass.passIndex,
+      kind: pass.kind,
+      label: pass.label,
+      workIndices: pass.workIndices,
+      gpuNanoseconds: pass.gpu?.p50 ?? null,
+    })),
+  };
+}
+
+export interface DiagnosticsStatusSnapshot {
+  readonly playRunning: boolean;
+  readonly rhiCapture: boolean;
+  readonly source?: 'live-dev' | 'view-play' | 'none';
 }
 
 export function tapeContainsTimestamps(tape: Tape | null): boolean {
@@ -44,6 +79,15 @@ export interface ViewerReplay {
   readonly inspectWork: InspectWork;
   readonly readResource: ReadResource;
   readonly timePasses?: (signal?: AbortSignal) => Promise<Result<FrameTiming, RhiDebugError>>;
+  readonly benchmarkPasses?: (
+    options?: ReplayBenchmarkOptions,
+    signal?: AbortSignal,
+  ) => Promise<Result<ReplayBenchmark, RhiDebugError>>;
+  readonly compareWith?: (
+    candidate: ReplaySession,
+    options?: ReplayComparisonOptions,
+    signal?: AbortSignal,
+  ) => Promise<Result<ReplayComparison, RhiDebugError>>;
   readonly capability: ViewerShellCapability;
   readonly error: RhiDebugError | null;
   readonly dispose: () => Promise<void>;
@@ -68,7 +112,9 @@ export interface ViewerContextValue {
   readonly readResource: ReadResource;
   readonly capability?: ViewerShellCapability;
   readonly gpuTiming?: ViewerGpuTimingState;
-  readonly measureGpuTiming?: () => void;
+  readonly isolatePasses?: boolean;
+  readonly setIsolatePasses?: (isolate: boolean) => void;
+  readonly measureGpuTiming?: (options?: { readonly isolate?: boolean }) => void;
 }
 
 export interface ViewerSelectionSnapshot {
@@ -149,6 +195,8 @@ function activeReplay(session: ReplaySession, releaseBackend: () => void): Viewe
     readResource: (resourceId, subresource, signal) =>
       session.readResource(resourceId, subresource, signal),
     timePasses: (signal) => session.timePasses(signal),
+    benchmarkPasses: (options, signal) => session.benchmarkPasses(options, signal),
+    compareWith: (candidate, options, signal) => session.compareWith(candidate, options, signal),
     dispose: () =>
       (disposal ??= (async () => {
         try {

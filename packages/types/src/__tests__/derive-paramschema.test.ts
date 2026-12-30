@@ -341,7 +341,7 @@ describe('derive(schema) — bgl visibility = FRAGMENT', () => {
 // counterpart of the build-time superset gate -- a user shader that samples a
 // user-region material texture (baseColorTexture / metallicRoughnessTexture /
 // normalTexture) but omits it from paramSchema would let extract silently drop
-// the handle and bind the default white texture (LO 4.3 blending demo grass +
+// the handle and bind the default white texture (alpha-blending grass +
 // windows turned opaque white). See docs/handover/2026-06-19-blending-
 // transparency-regression-bisect.md.
 describe('findUndeclaredSampledTextures', () => {

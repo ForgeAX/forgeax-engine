@@ -2,7 +2,7 @@ import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine
 import {
   addVisibilityBufferGBufferPasses,
   VisibilityBufferController,
-} from '@forgeax/engine-shader/srp-vis-buffer';
+} from '@forgeax/engine-shader/feature-vis-buffer';
 import type {} from '../graph/render-plugin-host.js';
 
 export const visBufferPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

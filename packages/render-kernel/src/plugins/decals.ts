@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createProjectedDecalKernelFeature } from '@forgeax/engine-shader/srp-decals';
+import { createProjectedDecalKernelFeature } from '@forgeax/engine-shader/feature-decals';
 import type {} from '../graph/render-plugin-host.js';
 
 export const decalsPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

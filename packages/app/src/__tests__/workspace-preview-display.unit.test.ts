@@ -1,10 +1,11 @@
-import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { createWorldContext, Disabled, World } from '@forgeax/engine-ecs';
 import {
   buildMeshCollision,
   copyMeshAttribute,
   createBoxGeometry,
   createWireframeGeometry,
   deriveVertexLayoutProjection,
+  interleavedMesh,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
 import { Materials, MeshFilter, MeshRenderer, readEditorAssistance } from '@forgeax/engine-render';
@@ -16,6 +17,8 @@ import type { EngineWorkspacePreview } from '../workspace';
 import { workspaceAssetFacts, workspaceMeshTriangles } from '../workspace-asset-facts';
 import {
   createWorkspaceMeshDisplay,
+  notifyWorkspacePreviewViewportOutput,
+  refreshWorkspacePreviewDisplay,
   workspaceMeshDisplayPlugin,
 } from '../workspace-preview-display';
 import { publishWorkspaceAssets } from './workspace-asset-fixture';
@@ -482,6 +485,185 @@ describe('preview binding facts and display ownership', () => {
       await context.fiber.dispose();
       for (const entity of entities) world.despawn(entity).unwrap();
       observer.dispose();
+      assets.dispose();
+    }
+  });
+
+  it('derives vertexCount for interleaved meshes when building wireframe carriers', async () => {
+    const assets = new AssetRegistry({});
+    publishWorkspaceAssets(assets, []);
+    const world = new World({ assets });
+    const interleaved = interleavedMesh(createBoxGeometry(1, 1, 1).unwrap());
+    const meshRef = assets.create(interleaved).unwrap();
+    const material = assets.create(Materials.unlit([1, 1, 1, 1])).unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshRef } },
+        { component: MeshRenderer, data: { materials: [material] } },
+      )
+      .unwrap();
+    const context = await createWorldContext(world, [assetsPlugin(assets)]);
+    try {
+      const fiber = context.plugin(workspaceMeshDisplayPlugin, { mesh: interleaved, entity });
+      await fiber.await();
+      const display = fiber.ctx.get('engineWorkspacePreviewDisplay');
+      if (!display) throw new Error('Missing preview display service');
+      expect((await display.get()).capabilities.wireframe).toBe(true);
+      expect(await display.set({ mode: 'wireframe' })).toMatchObject({ mode: 'wireframe' });
+      const wireHandle = world.get(entity, MeshFilter).unwrap().assetHandle;
+      expect(wireHandle).not.toBe(meshRef);
+      const wire = assets.read(wireHandle).unwrap();
+      expect(wire.submeshes[0]?.topology).toBe('line-list');
+      // 6 faces * (4 perimeter + 1 diagonal) = 18 unique edges * 2 endpoints = 36 line vertices.
+      expect(wire.submeshes[0]?.vertexCount).toBe(36);
+      await fiber.dispose();
+    } finally {
+      await context.fiber.dispose();
+      world.despawn(entity).unwrap();
+      assets.dispose();
+    }
+  });
+
+  it('isolates wireframe overlay from non-lit debug output modes and suppresses overlays in overview', async () => {
+    const assets = new AssetRegistry({});
+    publishWorkspaceAssets(assets, []);
+    const world = new World({ assets });
+    const box = createBoxGeometry(1, 1, 1).unwrap();
+    const mesh = { ...box, collision: buildMeshCollision(box).unwrap() };
+    const meshRef = assets.create(mesh).unwrap();
+    const material = assets.create(Materials.unlit([1, 0, 0, 1])).unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshRef } },
+        { component: MeshRenderer, data: { materials: [material] } },
+      )
+      .unwrap();
+    const context = await createWorldContext(world, [assetsPlugin(assets)]);
+    let outputMode = 'world-normal';
+    const overlayMeshes = () =>
+      (readEditorAssistance(world)?.snapshot()?.primitives ?? []).flatMap((row) =>
+        row.kind === 'mesh' ? [assets.read(row.mesh).unwrap()] : [],
+      );
+    try {
+      const fiber = context.plugin(workspaceMeshDisplayPlugin, {
+        mesh,
+        entity,
+        getViewportOutputMode: () => outputMode,
+      });
+      await fiber.await();
+      const display = fiber.ctx.get('engineWorkspacePreviewDisplay');
+      if (!display) throw new Error('Missing preview display service');
+
+      // Non-lit debug mode + wireframe must never feed line-list mesh into GBuffer MeshFilter.
+      await display.set({ mode: 'wireframe', bounds: true, collision: true });
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(meshRef);
+      expect(world.hasComponent(entity, Disabled)).toBe(true);
+      expect(overlayMeshes().every((m) => m.submeshes[0]?.topology === 'line-list')).toBe(true);
+      expect(overlayMeshes()).toHaveLength(3);
+
+      // Switching to lit moves wireframe back to hardware line-list carrier and enables entity.
+      outputMode = 'lit';
+      notifyWorkspacePreviewViewportOutput(display, outputMode);
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).not.toBe(meshRef);
+      expect(world.hasComponent(entity, Disabled)).toBe(false);
+      expect(overlayMeshes()).toHaveLength(2);
+
+      // Switching back to world-normal isolates wireframe into overlay again.
+      outputMode = 'world-normal';
+      notifyWorkspacePreviewViewportOutput(display, outputMode);
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(meshRef);
+      expect(world.hasComponent(entity, Disabled)).toBe(true);
+      expect(overlayMeshes()).toHaveLength(3);
+
+      // Overview (9-grid) suppresses cross-cell 3D overlays and restores the solid subject.
+      outputMode = 'overview';
+      notifyWorkspacePreviewViewportOutput(display, outputMode);
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(meshRef);
+      expect(world.hasComponent(entity, Disabled)).toBe(false);
+      expect(overlayMeshes()).toHaveLength(0);
+
+      // Returning to lit restores wireframe carrier and bounds/collision overlays.
+      outputMode = 'lit';
+      notifyWorkspacePreviewViewportOutput(display, outputMode);
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).not.toBe(meshRef);
+      expect(world.hasComponent(entity, Disabled)).toBe(false);
+      expect(overlayMeshes()).toHaveLength(2);
+
+      await fiber.dispose();
+      expect(world.hasComponent(entity, Disabled)).toBe(false);
+      expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(meshRef);
+    } finally {
+      await context.fiber.dispose();
+      world.despawn(entity).unwrap();
+      assets.dispose();
+    }
+  });
+
+  it('rebuilds bounds, wireframe, and binding metadata after in-place mesh replacement', async () => {
+    const assets = new AssetRegistry({});
+    publishWorkspaceAssets(assets, []);
+    const world = new World({ assets });
+    const initial = createBoxGeometry(1, 1, 1).unwrap();
+    const replaced = createBoxGeometry(2, 4, 6).unwrap();
+    const meshRef = assets.create(initial).unwrap();
+    const material = assets.create(Materials.unlit([1, 1, 1, 1])).unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshRef } },
+        { component: MeshRenderer, data: { materials: [material] } },
+      )
+      .unwrap();
+    const context = await createWorldContext(world, [assetsPlugin(assets)]);
+    const boundsAabb = () => {
+      const primitive = (readEditorAssistance(world)?.snapshot()?.primitives ?? []).find(
+        (row) => row.kind === 'mesh',
+      );
+      return primitive?.kind === 'mesh'
+        ? Array.from(assets.read(primitive.mesh).unwrap().aabb ?? [])
+        : undefined;
+    };
+    try {
+      const fiber = context.plugin(workspaceMeshDisplayPlugin, { mesh: initial, entity });
+      await fiber.await();
+      const display = fiber.ctx.get('engineWorkspacePreviewDisplay');
+      if (!display) throw new Error('Missing preview display service');
+      await display.set({ bounds: true, mode: 'wireframe' });
+      expect(boundsAabb()).toEqual([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]);
+
+      assets.replace(meshRef, replaced).unwrap();
+      const refreshedBinding = refreshWorkspacePreviewDisplay(display);
+      expect(refreshedBinding?.meta).toMatchObject({ aabb: [-1, -2, -3, 1, 2, 3] });
+
+      expect(boundsAabb()).toEqual([-1, -2, -3, 1, 2, 3]);
+      const wireHandle = world.get(entity, MeshFilter).unwrap().assetHandle;
+      expect(Array.from(assets.read(wireHandle).unwrap().aabb ?? [])).toEqual([
+        -1, -2, -3, 1, 2, 3,
+      ]);
+      // Lit wireframe uses high-contrast dark charcoal lines against the studio backdrop.
+      const litWireMatHandle = world.get(entity, MeshRenderer).unwrap().materials[0];
+      if (!litWireMatHandle) throw new Error('Missing lit wireframe material handle');
+      const litWireColor = ((
+        assets.read(litWireMatHandle).unwrap() as {
+          values?: { baseColor?: readonly number[] };
+        }
+      ).values?.baseColor ?? []) as readonly number[];
+      expect(litWireColor).toEqual([0.08, 0.1, 0.14, 1]);
+      expect((await display.get({ uvChannel: 0 })).uv?.layout?.assetBinding.meta).toMatchObject({
+        aabb: [-1, -2, -3, 1, 2, 3],
+      });
+
+      // Second in-place replace without calling refresh() explicitly still refreshes on get().
+      assets.replace(meshRef, createBoxGeometry(4, 2, 2).unwrap()).unwrap();
+      expect((await display.get({ uvChannel: 0 })).uv?.layout?.assetBinding.meta).toMatchObject({
+        aabb: [-2, -1, -1, 2, 1, 1],
+      });
+      await fiber.dispose();
+    } finally {
+      await context.fiber.dispose();
+      world.despawn(entity).unwrap();
       assets.dispose();
     }
   });

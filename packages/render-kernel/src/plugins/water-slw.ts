@@ -1,13 +1,13 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { SSR_HIT_COLOR_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/srp-ssr';
+import { SSR_HIT_COLOR_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/feature-ssr';
 import {
   WATER_REFLECTION_COMPOSITE_WGSL,
   WATER_SSR_TRACE_COMPACT_TILED_WGSL,
   WATER_SSR_TRACE_FULL_TILED_WGSL,
   WATER_TILE_CLASSIFY_WGSL,
-} from '@forgeax/engine-shader/srp-water';
+} from '@forgeax/engine-shader/feature-water';
 import type {} from '../graph/render-plugin-host.js';
-import { createKernelWaterSlwShaders } from '../srp/stages/targets.js';
+import { createKernelWaterSlwShaders } from '../render-paths/stages/targets.js';
 
 export const waterSlwPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(
   {

@@ -156,7 +156,7 @@ const VOLUME_CLOUD_SHADOW_HELPERS_WGSL = /*#__PURE__*/ (() =>
   }`,
   ))();
 
-/** UE 5.9 3D froxel Volumetric Fog shaders (MaterialSetup -> LightScattering+Temporal -> FinalIntegration -> Composite). */
+/** 3D froxel Volumetric Fog shaders (MaterialSetup -> LightScattering+Temporal -> FinalIntegration -> Composite). */
 export const VOLUME_INJECT_3D_WGSL = /*#__PURE__*/ (() =>
   joinWgsl(VOLUME_VIEW_STRUCT_WGSL, withoutImportPath(volumeInject3dSource)))();
 

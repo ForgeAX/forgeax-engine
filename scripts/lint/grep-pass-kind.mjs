@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/lint/grep-pass-kind.mjs - feat-20260612-hdrp-deferred-shading-learn-render-5-8 M1 / w8.
+// scripts/lint/grep-pass-kind.mjs - deferred-shading pass-kind regression gate.
 //
 // Reverse grep gate: detects 'shadow-depth-only' string literals in readable source
 // files under packages/ and apps/ (excluding dist/ and node_modules). Binary files
@@ -74,9 +74,7 @@ if (output.length > 0) {
     for (const line of lines) {
       console.log(`::error::  ${line}`);
     }
-    console.log(
-      "Use 'shadow-caster' instead (renamed in feat-20260612-hdrp-deferred-shading-learn-render-5-8 M1 / w7).",
-    );
+    console.log("Use 'shadow-caster' instead (renamed from 'shadow-depth-only').");
     process.exit(1);
   }
 }

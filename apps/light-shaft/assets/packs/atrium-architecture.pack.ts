@@ -180,7 +180,7 @@ function hall() {
   beam(steel, [2.59, 9.75, 9.95], [5.55, 10.78, 0.6], 0.09, 0.12);
   beam(concrete, [-3.05, 10.55, 10.0], [-6.45, 11.35, 1.2], 1.35, 0.78, [0.95, 0.93, 0.88], 0.05);
 
-  // 2. Tapered atrium drum (roofY = 11.55m -> rear header at v = 0.275, 1:1 UE5 Ref Fig 2)
+  // 2. Tapered atrium drum (roofY = 11.55m -> rear header at v = 0.275)
   const r0 = 9.55,
     slope = 0.145;
   const radiusAt = (y: number) => r0 - y * slope;
@@ -332,7 +332,7 @@ function hall() {
 function skyline() {
   const city = new Surface(),
     rand = mulberry32(829);
-  // Subtle misty architectural accents visible through the lower window glass (UE5 Ref Fig 2)
+  // Subtle misty architectural accents visible through the lower window glass
   beam(city, polar(-2.53, 185, -80), polar(-2.53, 185, 14.5), 15, 12, [0.48, 0.56, 0.66], 0.6);
   beam(city, polar(-2.50, 180, -45), polar(-2.50, 180, 7.8), 18, 12, [0.44, 0.52, 0.62], 0.5);
   beam(city, polar(-1.42, 240, -85), polar(-1.14, 240, -1.8), 25, 17, [0.54, 0.63, 0.74], 0.8);

@@ -18,10 +18,10 @@ import { debugDrawPlugin } from './debug-draw.js';
 import { decalsPlugin } from './decals.js';
 import { deferredPipelinePlugin } from './deferred-pipeline.js';
 import { dofPlugin } from './dof.js';
+import { dynamicGiPlugin } from './dynamic-gi.js';
 import { hzbPlugin } from './hzb.js';
 import { iblPmremPlugin } from './ibl-pmrem.js';
 import { lightShaftsPlugin } from './light-shafts.js';
-import { lumenHwrtPlugin } from './lumen-hwrt.js';
 import { morphGeometryPlugin } from './morph-geometry.js';
 import { motionBlurPlugin } from './motion-blur.js';
 import { occlusionCullPlugin } from './occlusion-cull.js';
@@ -38,7 +38,7 @@ import { ssrPlugin } from './ssr.js';
 import { sssPlugin } from './sss.js';
 import { stereoXrPlugin } from './stereo-xr.js';
 import { taaPlugin } from './taa.js';
-import { tsrPlugin } from './tsr.js';
+import { temporalUpscalerPlugin } from './temporal-upscaler.js';
 import { vfxRenderPlugin } from './vfx.js';
 import { visBufferPlugin } from './vis-buffer.js';
 import { volumetricFogPlugin } from './volumetric-fog.js';
@@ -53,9 +53,9 @@ export const STANDARD_3D_PLUGINS: readonly DescribedPlugin<Plugin.Object>[] =
     physicalMaterialExtensionsPlugin,
     hzbPlugin,
     ssaoPlugin,
-    lumenHwrtPlugin,
+    dynamicGiPlugin,
     ssgiPlugin,
-    tsrPlugin,
+    temporalUpscalerPlugin,
     taaPlugin,
     smaaPlugin,
     vsmPlugin,
@@ -87,7 +87,7 @@ export const STANDARD_3D_PLUGINS: readonly DescribedPlugin<Plugin.Object>[] =
     sceneVelocityPlugin,
   ]);
 
-/** Full Standard 3D plugin bundle using `selectFallbackPlugin` to drop unsupported backends (e.g. Lumen HWRT without 'ray-query'). */
+/** Full Standard 3D plugin bundle using `selectFallbackPlugin` to drop unsupported backends (e.g. DynamicGi HWRT without 'ray-query'). */
 export function standard3dPlugin(
   capabilities:
     | ReadonlySet<TargetCapability>

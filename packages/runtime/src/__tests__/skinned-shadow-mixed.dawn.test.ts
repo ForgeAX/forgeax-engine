@@ -251,7 +251,6 @@ function spawnMixedScene(
       normalBias: 0.05,
       shadowDistance: 50,
       shadowFilter: 2,
-      shadowAngularRadius: 0.00465,
       maxPenumbraTexels: 32,
     },
   });

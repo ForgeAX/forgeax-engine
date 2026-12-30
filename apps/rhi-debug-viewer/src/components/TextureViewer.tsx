@@ -18,19 +18,25 @@ import { useSelection } from '../selection-context';
 import {
   capabilityAnchor,
   drawCallViewerAnchor,
+  readbackDomainAnchor,
   rtStatusAnchor,
   texelInfoAnchor,
   textureSliceAnchor,
   textureZoomAnchor,
 } from '../selectors';
 import {
+  classifyReadbackDomain,
   DEFAULT_TEXTURE_VIEW_STATE,
   type DecodedTextureReadback,
+  formatStatValue,
   MAX_EXPOSURE_EV,
   MIN_EXPOSURE_EV,
   type ProjectedTexturePreview,
+  pointerToTexelCoords,
   projectTexturePreview,
+  readTexelSample,
   summarizeImageStats,
+  type TexelHoverSample,
   type TextureChannel,
   type TextureTonemap,
   type TextureViewState,
@@ -297,25 +303,61 @@ function TextureStatusOverlay(props: {
   );
 }
 
+function formatDomainLabel(
+  domain: ReturnType<typeof classifyReadbackDomain>,
+  t: Translate,
+): string {
+  switch (domain) {
+    case 'linear-hdr':
+      return t('domainLinearHdr');
+    case 'depth-stencil':
+      return t('domainDepthStencil');
+    case 'integer':
+      return t('domainInteger');
+    default:
+      return t('domainUnormSrgb');
+  }
+}
+
 function TextureReadout(props: {
   readonly preview: ProjectedTexturePreview | null;
+  readonly hoverSample: TexelHoverSample | null;
   readonly pixelStatus: PixelStatus;
   readonly t: Translate;
 }) {
-  const { preview, pixelStatus, t } = props;
+  const { preview, hoverSample, pixelStatus, t } = props;
   const statsSummary = preview?.stats ? summarizeImageStats(preview.stats) : null;
-  return (
-    <div className="flex flex-wrap items-center gap-x-fx-12 gap-y-fx-4 text-caption text-muted-foreground">
-      <span {...{ [texelInfoAnchor()]: '' }}>
-        {preview === null
-          ? pixelStatus === 'loading'
-            ? t('automaticReadback')
-            : t('noTexels')
-          : t('firstTexel', {
+  const readoutText =
+    preview === null
+      ? pixelStatus === 'loading'
+        ? t('automaticReadback')
+        : t('noTexels')
+      : hoverSample !== null
+        ? hoverSample.floatRgba !== null
+          ? t('hoverTexelFloat', {
               width: preview.width,
               height: preview.height,
-              values: Array.from(preview.rgba.slice(0, 4)).join(', '),
-            })}
+              x: hoverSample.x,
+              y: hoverSample.y,
+              rgba8: hoverSample.rgba8.join(', '),
+              floatValues: hoverSample.floatRgba.map(formatStatValue).join(', '),
+            })
+          : t('hoverTexel', {
+              width: preview.width,
+              height: preview.height,
+              x: hoverSample.x,
+              y: hoverSample.y,
+              rgba8: hoverSample.rgba8.join(', '),
+            })
+        : t('firstTexel', {
+            width: preview.width,
+            height: preview.height,
+            values: Array.from(preview.rgba.slice(0, 4)).join(', '),
+          });
+  return (
+    <div className="flex flex-wrap items-center gap-x-fx-12 gap-y-fx-4 text-caption text-muted-foreground">
+      <span className="font-mono" {...{ [texelInfoAnchor()]: '' }}>
+        {readoutText}
       </span>
       {statsSummary !== null && (
         <span className="font-mono">
@@ -459,7 +501,7 @@ function TextureResourceList(props: {
 }) {
   const { t, textures, explicitResourceId, onSelect } = props;
   return (
-    <div className="space-y-fx-4">
+    <div className="shrink-0 space-y-fx-4">
       <div className="flex items-center justify-between">
         <div className="text-caption font-medium text-muted-foreground">{t('drawTextures')}</div>
         <span className="text-caption text-muted-foreground">{textures.length}</span>
@@ -467,16 +509,17 @@ function TextureResourceList(props: {
       {textures.length === 0 ? (
         <p className="text-muted-foreground">{t('noTextures')}</p>
       ) : (
-        <div className="grid max-h-44 grid-cols-2 gap-fx-4 overflow-auto pr-fx-4">
+        <div className="grid max-h-48 grid-cols-2 gap-fx-4 overflow-y-auto pr-fx-4 pb-fx-4">
           {textures.map((resource, index) => (
             <button
               type="button"
               key={resource.resourceId}
               className={
                 explicitResourceId === resource.resourceId
-                  ? 'rounded border border-border bg-muted px-fx-8 py-fx-6 text-left text-code text-foreground'
-                  : 'rounded border border-border px-fx-8 py-fx-6 text-left text-code text-muted-foreground hover:bg-muted hover:text-foreground'
+                  ? 'truncate rounded border border-border bg-muted px-fx-8 py-fx-6 text-left text-code text-foreground'
+                  : 'truncate rounded border border-border px-fx-8 py-fx-6 text-left text-code text-muted-foreground hover:bg-muted hover:text-foreground'
               }
+              title={resource.resourceId}
               onClick={() => onSelect(resource.resourceId)}
               data-forgeax-texture-thumbnail={String(index)}
             >
@@ -485,6 +528,32 @@ function TextureResourceList(props: {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function TextureResourceBadge(props: {
+  readonly resourceId: string;
+  readonly isResourceReadback: boolean;
+  readonly activeFormat: string | null;
+  readonly readbackDomain: ReturnType<typeof classifyReadbackDomain>;
+  readonly t: Translate;
+}) {
+  const { resourceId, isResourceReadback, activeFormat, readbackDomain, t } = props;
+  return (
+    <div className="flex flex-wrap items-center gap-x-fx-8 gap-y-fx-4 text-code text-foreground">
+      <span>
+        {t(isResourceReadback ? 'resource' : 'attachment')} · {resourceId}
+      </span>
+      <span
+        className="rounded border border-border bg-muted px-fx-6 py-fx-2 text-caption text-muted-foreground"
+        {...{
+          [readbackDomainAnchor()]: `${isResourceReadback ? 'resource' : 'attachment'}:${readbackDomain}`,
+        }}
+      >
+        {t(isResourceReadback ? 'domainResource' : 'domainAttachment')}
+        {activeFormat !== null ? ` · ${activeFormat}` : ''} · {formatDomainLabel(readbackDomain, t)}
+      </span>
     </div>
   );
 }
@@ -510,6 +579,9 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
   const [viewState, setViewState] = useState<TextureViewState>(DEFAULT_TEXTURE_VIEW_STATE);
   const [pan, setPan] = useState<TexturePan>(ZERO_TEXTURE_PAN);
   const [dragging, setDragging] = useState(false);
+  const [hoverCoords, setHoverCoords] = useState<{ readonly x: number; readonly y: number } | null>(
+    null,
+  );
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<TextureDrag | null>(null);
   const works = model?.works ?? [];
@@ -538,6 +610,34 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
     () => (rawReadback === null ? null : projectTexturePreview(rawReadback, viewState)),
     [rawReadback, viewState],
   );
+  const hoverSample = useMemo(
+    () =>
+      pixels === null || hoverCoords === null
+        ? null
+        : readTexelSample(pixels, hoverCoords.x, hoverCoords.y),
+    [hoverCoords, pixels],
+  );
+  const activeFormat = rawReadback?.format ?? textureFacts.format;
+  const readbackDomain = classifyReadbackDomain(activeFormat);
+  const handleCanvasPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (dragging || pixels === null) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      const coords = pointerToTexelCoords({
+        clientX: event.clientX,
+        clientY: event.clientY,
+        rect,
+        imageWidth: pixels.width,
+        imageHeight: pixels.height,
+        objectFitContain: viewState.zoom === 'fit',
+      });
+      setHoverCoords(coords);
+    },
+    [dragging, pixels, viewState.zoom],
+  );
+  const handleCanvasPointerLeave = useCallback(() => {
+    setHoverCoords(null);
+  }, []);
 
   const paintCanvas = useCallback(() => {
     if (pixels === null || canvasRef.current === null) return;
@@ -720,6 +820,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
         return;
       }
       setRawReadback(nextReadback);
+      setHoverCoords(null);
       setStatus('ok');
     },
     [
@@ -766,10 +867,13 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
           </div>
           {selectedTexture !== undefined && (
             <div className="space-y-fx-4">
-              <div className="text-code text-foreground">
-                {t(explicitTexture === undefined ? 'attachment' : 'resource')} ·{' '}
-                {selectedTexture.resourceId}
-              </div>
+              <TextureResourceBadge
+                resourceId={selectedTexture.resourceId}
+                isResourceReadback={explicitTexture !== undefined}
+                activeFormat={activeFormat}
+                readbackDomain={readbackDomain}
+                t={t}
+              />
               <details>
                 <summary className="text-caption text-muted-foreground">
                   {t('textureDescriptor')}
@@ -811,6 +915,8 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
                   data-forgeax-rt-canvas=""
                   ref={canvasRef}
                   className="image-pixelated"
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerLeave={handleCanvasPointerLeave}
                   style={
                     viewState.zoom === 'fit'
                       ? {
@@ -834,7 +940,12 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
               <TextureStatusOverlay pixelStatus={pixelStatus} readbackError={readbackError} t={t} />
             </div>
           </div>
-          <TextureReadout preview={pixels} pixelStatus={pixelStatus} t={t} />
+          <TextureReadout
+            preview={pixels}
+            hoverSample={hoverSample}
+            pixelStatus={pixelStatus}
+            t={t}
+          />
           <TextureResourceList
             t={t}
             textures={textures}

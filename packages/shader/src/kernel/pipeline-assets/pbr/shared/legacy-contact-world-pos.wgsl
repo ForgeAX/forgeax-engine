@@ -13,4 +13,7 @@
         if (dir_sp.y > 0.5) {
           atten = mix(1.0, dir_sp.x, dir_sh.x);
         }
-      }__FX_TPL_0__
+      }
+#ifdef KERNEL_LEGACY_CONTACT
+KERNEL_LEGACY_CONTACT_STMT
+#endif

@@ -143,8 +143,8 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
       expect(obR - obB).toBeGreaterThan(80);
       expect(onB).toBeGreaterThan(200);
 
-      // Verify all Lumen diagnostic modes (including 3D RC spheres, surface RC, and 2D RC atlas)
-      // render cleanly even with dummy fallback bindings when Lumen is inactive.
+      // Verify all DynamicGi diagnostic modes (including 3D RC spheres, surface RC, and 2D RC atlas)
+      // render cleanly even with dummy fallback bindings when DynamicGi is inactive.
       for (const [idx, diagMode] of (
         [
           'indirect-gi',
@@ -159,7 +159,7 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
         expect(px.byteLength).toBe(128 * 128 * 4);
       }
 
-      // With Lumen inactive, gi-history reads 0 accumulated frames -> red/orange fresh heatmap on sphere.
+      // With DynamicGi inactive, gi-history reads 0 accumulated frames -> red/orange fresh heatmap on sphere.
       const giHistPx = await renderMode('gi-history', 615);
       const [ghR, ghG, ghB] = samplePixel(giHistPx, 128, 64, 64);
       expect(ghR).toBeGreaterThan(180);
@@ -215,7 +215,7 @@ describe('KernelRenderHost Wave 6 parity (ViewportOutput, 2D Sprites, Custom WGS
       // Verify AutoExposure decoupling:
       // 1. Non-photometric views (gi-history) bypass AE and stay un-clipped red/orange.
       // 2. Photometric views (lighting-only) consume adapted AE from real lit HDR.
-      host.enableAutoExposure({ mode: 'auto', rangeEv: [-10, 8], fallback: 32 });
+      host.enableAutoExposure({ mode: 'auto', minBrightness: -8, maxBrightness: 10, fallback: 32 });
       const giHistAutoPx = await renderMode('gi-history', 618);
       const [ghaR, ghaG, ghaB] = samplePixel(giHistAutoPx, 128, 64, 64);
       expect(ghaR).toBeGreaterThan(180);

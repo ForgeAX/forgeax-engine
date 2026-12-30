@@ -79,18 +79,18 @@ export const FINE_CAPABILITIES: readonly CapabilityDefinition[] = [
     patterns: [/\/(?:ssao|gtao)(?:[-_/]|$|\.)/i],
   },
   {
-    id: 'lumen-hwrt',
+    id: 'dynamic-gi',
     displayName: 'Hardware Ray Traced GI',
     group: 'lighting',
     patterns: [
-      /\/(?:hwrt|ray-?query|radiance-?cache|surface-?cache|global-?illumination)(?:[-_/]|$|\.)/i,
+      /\/(?:hybrid-?gi|hwrt|ray-?query|radiance-?cache|surface-?cache|global-?illumination)(?:[-_/]|$|\.)/i,
     ],
   },
   {
-    id: 'tsr',
-    displayName: 'Temporal Upsampling (TSR / TAA)',
+    id: 'temporal-upscaler',
+    displayName: 'Temporal Upsampling (Temporal Upscaler / TAA)',
     group: 'anti-aliasing',
-    patterns: [/\/(?:tsr|taa)(?:[-_/]|$|\.)/i],
+    patterns: [/\/(?:temporal-?upscaler|taa)(?:[-_/]|$|\.)/i],
   },
   {
     id: 'vsm',
@@ -103,6 +103,12 @@ export const FINE_CAPABILITIES: readonly CapabilityDefinition[] = [
     displayName: 'Cluster LOD / Meshlets',
     group: 'geometry',
     patterns: [/\/(?:cluster-?lod|virtual-?geom|meshlet)(?:[-_/]|$|\.)/i],
+  },
+  {
+    id: 'modeling',
+    displayName: 'Procedural Modeling',
+    group: 'geometry',
+    patterns: [/\/(?:engine-)?modeling(?:-kernel)?(?:[-_/]|$|\.)/i],
   },
   {
     id: 'vis-buffer',
@@ -262,8 +268,35 @@ function stripQueryAndHash(id: string): string {
   return index >= 0 ? id.slice(0, index) : id;
 }
 
-function formatHop(rawId: string, projectRoot: string): string {
-  if (rawId.startsWith('\0')) return `virtual:${rawId.slice(1)}`;
+function sanitizeVirtualHop(raw: string, projectRoot: string): string {
+  const labeled = raw.startsWith('virtual:') ? raw : `virtual:${raw}`;
+  const qIndex = labeled.indexOf('?');
+  if (qIndex < 0) return labeled;
+  const base = labeled.slice(0, qIndex);
+  const rootNorm = normalizePath(projectRoot).replace(/\/+$/, '');
+  try {
+    const params = new URLSearchParams(labeled.slice(qIndex + 1));
+    const cleaned: string[] = [];
+    for (const [k, v] of params) {
+      let value = normalizePath(v);
+      if (rootNorm.length > 0) value = value.replaceAll(`${rootNorm}/`, '');
+      value = value.replace(/\/(?:Users|home|tmp|var|private)\/[^"',\]\s]+/g, (segment) => {
+        const pkgIdx = segment.lastIndexOf('/packages/');
+        if (pkgIdx >= 0) return segment.slice(pkgIdx + 1);
+        const nmIdx = segment.lastIndexOf('/node_modules/');
+        if (nmIdx >= 0) return segment.slice(nmIdx + '/node_modules/'.length);
+        return segment.split('/').filter(Boolean).slice(-2).join('/');
+      });
+      cleaned.push(`${k}=${value}`);
+    }
+    return cleaned.length > 0 ? `${base}?${cleaned.join('&')}` : base;
+  } catch {
+    return base;
+  }
+}
+
+export function formatHop(rawId: string, projectRoot: string): string {
+  if (rawId.startsWith('\0')) return sanitizeVirtualHop(rawId.slice(1), projectRoot);
   const normalized = normalizePath(rawId);
   const rootPrefix = `${normalizePath(projectRoot).replace(/\/+$/, '')}/`;
   const nmIndex = normalized.lastIndexOf('/node_modules/');
@@ -286,16 +319,21 @@ function classifyModuleOwner(
   knownEngineSet: ReadonlySet<string>,
 ): { readonly name: string; readonly kind: MriPackageKind } {
   if (rawId.startsWith('\0')) {
-    const label = rawId.slice(1).split(/[/:]/)[0];
+    const stripped = rawId.slice(1).replace(/^virtual:/, '');
+    const label = stripped.split(/[/:]/)[0];
     return { name: label && label.length > 0 ? label : 'virtual', kind: 'virtual' };
   }
   const cleaned = normalizePath(stripQueryAndHash(rawId));
-  const nmMatch = /\/node_modules\/(@[^/]+\/[^/]+|[^/]+)(?:\/|$)/.exec(cleaned);
-  if (nmMatch?.[1]) {
-    const pkgName = nmMatch[1];
-    const kind: MriPackageKind =
-      pkgName.startsWith('@forgeax/engine') || knownEngineSet.has(pkgName) ? 'engine' : 'npm';
-    return { name: pkgName, kind };
+  const nmIndex = cleaned.lastIndexOf('/node_modules/');
+  if (nmIndex >= 0) {
+    const afterNm = cleaned.slice(nmIndex + '/node_modules/'.length);
+    const nmMatch = /^(@[^/]+\/[^/]+|[^/]+)(?:\/|$)/.exec(afterNm);
+    if (nmMatch?.[1]) {
+      const pkgName = nmMatch[1];
+      const kind: MriPackageKind =
+        pkgName.startsWith('@forgeax/engine') || knownEngineSet.has(pkgName) ? 'engine' : 'npm';
+      return { name: pkgName, kind };
+    }
   }
 
   const rootPrefix = `${normalizePath(projectRoot).replace(/\/+$/, '')}/`;
@@ -452,8 +490,61 @@ function normalizedBasenameStem(path: string): string {
   return base.replace(HASHED_SUFFIX_PATTERN, '');
 }
 
-const RENDER_WASM_FAMILY_PATTERN = /^render_wasm(?:_(?:webgpu|webgl2|composer))?_bg\.wasm$/i;
-const RENDER_WASM_FALLBACK_GROUP = 'forgeax.kernel.render-wasm';
+const WASM_FALLBACK_FAMILIES: readonly {
+  readonly pattern: RegExp;
+  readonly fallbackGroup: string;
+  readonly stem: string;
+}[] = [
+  {
+    pattern: /^render_wasm(?:_(?:webgpu|webgl2|composer))?_bg\.wasm$/i,
+    fallbackGroup: 'forgeax.kernel.render-wasm',
+    stem: 'render_wasm_bg.wasm',
+  },
+  {
+    pattern: /^rapier(?:-simd)?(?:_bg)?\.wasm$/i,
+    fallbackGroup: 'forgeax.physics.rapier-wasm',
+    stem: 'rapier.wasm',
+  },
+];
+
+function stripCompressionSuffix(path: string): string {
+  return path.replace(/\.(?:br|gz)$/i, '');
+}
+
+function classifyWasmPeerFamily(
+  peers: readonly MriFileEntry[],
+  fallbackGroup: string,
+  stem: string,
+  warnings: string[],
+  fallbackPeers: MriFallbackPeerGroup[],
+): void {
+  if (peers.length < 2) return;
+  const bySize = new Map<number, MriFileEntry[]>();
+  for (const peer of peers) {
+    const group = bySize.get(peer.rawBytes) ?? [];
+    group.push(peer);
+    bySize.set(peer.rawBytes, group);
+  }
+  for (const [size, sameSizePeers] of bySize) {
+    if (sameSizePeers.length < 2) continue;
+    warnings.push(
+      `Duplicate WASM artifact "${stem}" (${size} B) emitted ${sameSizePeers.length} times: ${sameSizePeers
+        .map((entry) => entry.path)
+        .sort()
+        .join(', ')}`,
+    );
+  }
+  if (bySize.size >= 2) {
+    fallbackPeers.push({
+      fallbackGroup,
+      stem,
+      reason: 'fallback-peer',
+      peers: [...peers]
+        .sort((a, b) => a.path.localeCompare(b.path))
+        .map((peer) => ({ path: peer.path, rawBytes: peer.rawBytes })),
+    });
+  }
+}
 
 function classifyWasmDuplicates(files: readonly MriFileEntry[]): {
   readonly warnings: readonly string[];
@@ -462,13 +553,17 @@ function classifyWasmDuplicates(files: readonly MriFileEntry[]): {
   const warnings: string[] = [];
   const fallbackPeers: MriFallbackPeerGroup[] = [];
   const wasmByStem = new Map<string, MriFileEntry[]>();
-  const renderWasmPeers: MriFileEntry[] = [];
+  const peersByFamily = new Map<string, MriFileEntry[]>();
 
   for (const file of files) {
     if (file.category !== 'wasm') continue;
-    const stem = normalizedBasenameStem(file.path).toLowerCase();
-    if (RENDER_WASM_FAMILY_PATTERN.test(stem)) renderWasmPeers.push(file);
-    else {
+    const stem = normalizedBasenameStem(stripCompressionSuffix(file.path)).toLowerCase();
+    const family = WASM_FALLBACK_FAMILIES.find((entry) => entry.pattern.test(stem));
+    if (family) {
+      const list = peersByFamily.get(family.fallbackGroup) ?? [];
+      list.push(file);
+      peersByFamily.set(family.fallbackGroup, list);
+    } else {
       const list = wasmByStem.get(stem) ?? [];
       list.push(file);
       wasmByStem.set(stem, list);
@@ -483,32 +578,10 @@ function classifyWasmDuplicates(files: readonly MriFileEntry[]): {
         .join(', ')}`,
     );
   }
-  if (renderWasmPeers.length < 2) return { warnings, fallbackPeers };
-
-  const bySize = new Map<number, MriFileEntry[]>();
-  for (const peer of renderWasmPeers) {
-    const group = bySize.get(peer.rawBytes) ?? [];
-    group.push(peer);
-    bySize.set(peer.rawBytes, group);
-  }
-  for (const [size, sameSizePeers] of bySize) {
-    if (sameSizePeers.length < 2) continue;
-    warnings.push(
-      `Duplicate WASM artifact "render_wasm_bg.wasm" (${size} B) emitted ${sameSizePeers.length} times: ${sameSizePeers
-        .map((entry) => entry.path)
-        .sort()
-        .join(', ')}`,
-    );
-  }
-  if (bySize.size >= 2) {
-    fallbackPeers.push({
-      fallbackGroup: RENDER_WASM_FALLBACK_GROUP,
-      stem: 'render_wasm_bg.wasm',
-      reason: 'fallback-peer',
-      peers: [...renderWasmPeers]
-        .sort((a, b) => a.path.localeCompare(b.path))
-        .map((peer) => ({ path: peer.path, rawBytes: peer.rawBytes })),
-    });
+  for (const family of WASM_FALLBACK_FAMILIES) {
+    const peers = peersByFamily.get(family.fallbackGroup);
+    if (peers)
+      classifyWasmPeerFamily(peers, family.fallbackGroup, family.stem, warnings, fallbackPeers);
   }
   return { warnings, fallbackPeers };
 }
@@ -638,6 +711,13 @@ function buildPackageEntries(
 
 function buildCapabilityEntries(input: BuildModularityMriInput): readonly MriCapabilityEntry[] {
   const entries: MriCapabilityEntry[] = [];
+  const rootPrefix = `${normalizePath(input.project.root).replace(/\/+$/, '')}/`;
+  const capabilityMatchPath = (rawId: string): string => {
+    const normalized = normalizePath(stripQueryAndHash(rawId));
+    return normalized.startsWith(rootPrefix)
+      ? `/${normalized.slice(rootPrefix.length)}`
+      : normalized;
+  };
 
   for (const def of FINE_CAPABILITIES) {
     const matchedModuleIds = new Set<string>();
@@ -647,8 +727,8 @@ function buildCapabilityEntries(input: BuildModularityMriInput): readonly MriCap
     for (const chunk of input.chunks) {
       let chunkMatched = false;
       for (const mod of chunk.modules) {
-        const normalized = normalizePath(mod.id);
-        if (def.patterns.some((pattern) => pattern.test(normalized))) {
+        const matchPath = capabilityMatchPath(mod.id);
+        if (def.patterns.some((pattern) => pattern.test(matchPath))) {
           matchedModuleIds.add(mod.id);
           rawBytes += mod.renderedLength;
           chunkMatched = true;
@@ -667,9 +747,9 @@ function buildCapabilityEntries(input: BuildModularityMriInput): readonly MriCap
       }
     }
 
-    const bundled = matchedModuleIds.size > 0 || matchedFiles.size > 0;
+    const bundled = rawBytes > 0 && (matchedModuleIds.size > 0 || matchedFiles.size > 0);
     const pullChain =
-      matchedModuleIds.size > 0
+      bundled && matchedModuleIds.size > 0
         ? buildPullChain(input.modules, matchedModuleIds, def.id, input.project.root)
         : undefined;
 
@@ -678,7 +758,7 @@ function buildCapabilityEntries(input: BuildModularityMriInput): readonly MriCap
       displayName: def.displayName,
       group: def.group,
       status: bundled ? 'bundled' : 'pruned',
-      fileCount: matchedFiles.size,
+      fileCount: bundled ? matchedFiles.size : 0,
       rawBytes,
       ...(pullChain ? { pullChain } : {}),
     });

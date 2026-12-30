@@ -18,8 +18,7 @@ describe('material derived built-in integration contract', () => {
     for (const source of sources) {
       expect(source).toContain('evaluateStandardClusterLights');
       expect(source).not.toContain('evaluate_cluster_lights');
-      expect(source).not.toContain('forgeax_hdrp');
-      expect(source).not.toContain('forgeax_urp');
+      expect(source).not.toContain('forgeax_screen::');
     }
 
     for (const source of sources) {

@@ -263,7 +263,6 @@ function spawnScene(
       normalBias,
       shadowDistance: 50,
       shadowFilter: pcf === 1 ? 1 : pcf === 3 ? 2 : 3,
-      shadowAngularRadius: 0.00465,
       maxPenumbraTexels: 32,
     },
   });

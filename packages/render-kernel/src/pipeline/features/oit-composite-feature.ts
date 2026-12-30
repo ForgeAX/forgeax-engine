@@ -38,4 +38,4 @@ export {
   registerOitCompositeShader,
   resolveOitWeightFormat,
   type StandardOitCompositePassInput,
-} from '@forgeax/engine-shader/srp-oit';
+} from '@forgeax/engine-shader/feature-oit';

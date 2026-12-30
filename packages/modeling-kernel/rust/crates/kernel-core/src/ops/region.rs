@@ -388,22 +388,22 @@ fn region_normal(mesh: &EditMesh, faces: &[i32]) -> Vec3 {
     normalize(sum)
 }
 
-/// Extrude `faces` along their region normal. Returns `(top_count, side_count)`.
-pub fn extrude(
+/// Extrude `faces` along their region normal and return the directly generated `(top, side)` face IDs.
+pub fn extrude_faces(
     mesh: &mut EditMesh,
     faces: &[i32],
     distance: f64,
     mode: RegionMode,
     label: i32,
-) -> Result<(usize, usize), KernelError> {
+) -> Result<(Vec<i32>, Vec<i32>), KernelError> {
     if !distance.is_finite() || distance == 0.0 {
         return Err(KernelError::invalid_value(
             "distance",
             "must be finite and non-zero",
         ));
     }
-    let mut top_count = 0usize;
-    let mut side_count = 0usize;
+    let mut top_faces = Vec::new();
+    let mut side_faces = Vec::new();
     for group in region_groups(mesh, faces, mode) {
         let normal = region_normal(mesh, &group);
         if length(normal) == 0.0 {
@@ -416,16 +416,30 @@ pub fn extrude(
         let (moved, walls) = extrude_region(mesh, &group, |_v, orig| add(orig, offset))?;
         mark_role(mesh, &moved, label, "top");
         mark_role(mesh, &walls, label, "side");
-        top_count += moved.len();
-        side_count += walls.len();
+        top_faces.extend(moved);
+        side_faces.extend(walls);
     }
-    Ok((top_count, side_count))
+    Ok((top_faces, side_faces))
+}
+
+/// Extrude `faces` along their region normal. Returns `(top_count, side_count)`.
+pub fn extrude(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    distance: f64,
+    mode: RegionMode,
+    label: i32,
+) -> Result<(usize, usize), KernelError> {
+    let (top, side) = extrude_faces(mesh, faces, distance, mode, label)?;
+    Ok((top.len(), side.len()))
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtrudeReport {
     pub top: usize,
     pub side: usize,
+    pub top_faces: Vec<i32>,
+    pub side_faces: Vec<i32>,
     pub displaced_groups: Vec<(usize, f64)>,
     pub volume_warn: bool,
     pub volume_change: f64,
@@ -497,6 +511,8 @@ pub fn extrude_report(
 
     let mut top_count = 0usize;
     let mut side_count = 0usize;
+    let mut top_faces: Vec<i32> = Vec::new();
+    let mut side_faces: Vec<i32> = Vec::new();
     let mut displaced_groups: Vec<(usize, f64)> = Vec::new();
 
     for group in region_groups(mesh, faces, mode) {
@@ -518,6 +534,8 @@ pub fn extrude_report(
         mark_role(mesh, &walls, label, "side");
         top_count += moved.len();
         side_count += walls.len();
+        top_faces.extend(moved);
+        side_faces.extend(walls);
     }
 
     let mut volume_warn = false;
@@ -532,6 +550,8 @@ pub fn extrude_report(
     Ok(ExtrudeReport {
         top: top_count,
         side: side_count,
+        top_faces,
+        side_faces,
         displaced_groups,
         volume_warn,
         volume_change,
@@ -613,6 +633,35 @@ fn inset_targets(
     Ok(targets)
 }
 
+/// Inset `faces` inside their own plane and return the directly generated `(inner, rim)` face IDs.
+pub fn inset_faces(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    thickness: f64,
+    mode: RegionMode,
+    label: i32,
+) -> Result<(Vec<i32>, Vec<i32>), KernelError> {
+    if !thickness.is_finite() || thickness <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "thickness",
+            "must be finite and > 0",
+        ));
+    }
+    let mut inner_faces = Vec::new();
+    let mut rim_faces = Vec::new();
+    for group in region_groups(mesh, faces, mode) {
+        let targets = inset_targets(mesh, &group, thickness)?;
+        let (moved, walls) = extrude_region(mesh, &group, |v, orig| {
+            targets.get(&v).copied().unwrap_or(orig)
+        })?;
+        mark_role(mesh, &moved, label, "inner");
+        mark_role(mesh, &walls, label, "rim");
+        inner_faces.extend(moved);
+        rim_faces.extend(walls);
+    }
+    Ok((inner_faces, rim_faces))
+}
+
 /// Inset `faces` inside their own plane. Returns `(inner_count, rim_count)`.
 pub fn inset(
     mesh: &mut EditMesh,
@@ -621,23 +670,59 @@ pub fn inset(
     mode: RegionMode,
     label: i32,
 ) -> Result<(usize, usize), KernelError> {
-    if !thickness.is_finite() || thickness <= 0.0 {
-        return Err(KernelError::invalid_value(
-            "thickness",
-            "must be finite and > 0",
-        ));
+    let (inner, rim) = inset_faces(mesh, faces, thickness, mode, label)?;
+    Ok((inner.len(), rim.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::primitives::{append_box, set_material_faces, Attribution};
+
+    #[test]
+    fn inset_faces_tracks_direct_inner_ids_without_rescan_or_label_pollution() {
+        let mut mesh = EditMesh::new();
+        let alloy = mesh.name_index_material("alloy");
+        append_box(
+            &mut mesh,
+            [1.0, 1.0, 1.0],
+            [1, 1, 1],
+            [0.0, 0.0, 0.0],
+            Attribution {
+                label: 0,
+                material: alloy,
+                tag: -1,
+            },
+        )
+        .unwrap();
+        let front: Vec<i32> = mesh
+            .faces()
+            .into_iter()
+            .filter(|&f| face_normal(&mesh, f)[2] > 0.9)
+            .collect();
+        assert_eq!(front.len(), 1);
+        let (inner1, _rim1) = inset_faces(&mut mesh, &front, 0.12, RegionMode::Merged, 0).unwrap();
+        assert_eq!(inner1.len(), 1);
+        assert!(mesh.label_names.iter().all(|s| s != "__solid_inset"));
+
+        // Second inset on the top face must never move or recolor the historical front inner face.
+        let top: Vec<i32> = mesh
+            .faces()
+            .into_iter()
+            .filter(|&f| face_normal(&mesh, f)[1] > 0.9)
+            .collect();
+        let (inner2, _rim2) = inset_faces(&mut mesh, &top, 0.1, RegionMode::Merged, 0).unwrap();
+        let (recess_top, _side) =
+            extrude_faces(&mut mesh, &inner2, -0.08, RegionMode::Merged, 0).unwrap();
+        set_material_faces(&mut mesh, &recess_top, "glass").unwrap();
+
+        let glass = mesh.material_names.iter().position(|s| s == "glass").unwrap() as i32;
+        let glass_faces: Vec<i32> = mesh
+            .faces()
+            .into_iter()
+            .filter(|&f| mesh.f_material[f as usize] == glass)
+            .collect();
+        assert_eq!(glass_faces, recess_top);
+        assert_eq!(mesh.f_material[inner1[0] as usize], alloy);
     }
-    let mut inner_count = 0usize;
-    let mut rim_count = 0usize;
-    for group in region_groups(mesh, faces, mode) {
-        let targets = inset_targets(mesh, &group, thickness)?;
-        let (moved, walls) = extrude_region(mesh, &group, |v, orig| {
-            targets.get(&v).copied().unwrap_or(orig)
-        })?;
-        mark_role(mesh, &moved, label, "inner");
-        mark_role(mesh, &walls, label, "rim");
-        inner_count += moved.len();
-        rim_count += walls.len();
-    }
-    Ok((inner_count, rim_count))
 }

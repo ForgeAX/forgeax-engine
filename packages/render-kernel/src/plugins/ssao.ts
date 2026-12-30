@@ -1,9 +1,9 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
 import {
   createGtaoKernelFeature,
-  createKernelHdrpAoShaders,
+  createKernelScreenAoShaders,
   WGSL_KERNEL_SSAO_FULL_DEPTH,
-} from '@forgeax/engine-shader/srp-gtao';
+} from '@forgeax/engine-shader/feature-gtao';
 import type {} from '../graph/render-plugin-host.js';
 
 export const ssaoPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(
@@ -22,7 +22,7 @@ export const ssaoPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePl
     apply(ctx) {
       ctx.renderSlots.register('ssao', {
         createFeature: createGtaoKernelFeature,
-        createHdrpAoShaders: createKernelHdrpAoShaders,
+        createScreenAoShaders: createKernelScreenAoShaders,
         ssaoFullDepthWgsl: WGSL_KERNEL_SSAO_FULL_DEPTH,
       });
       ctx.renderSlots.markPluginInstalled('forgeax.render.ssao');

@@ -1,11 +1,8 @@
-__FX_TPL_1__
 fn d_ggx(ndoth: f32, alpha_r: f32) -> f32 {
   let a2 = max(alpha_r * alpha_r, 1e-6);
   let denom = (ndoth * a2 - ndoth) * ndoth + 1.0;
   return min(a2 / max(PI * denom * denom, 1e-12), 65000.0);
 }
-
-__FX_TPL_2__
 
 fn v_ggx_smith_correlated(ndotv: f32, ndotl: f32, alpha_r: f32) -> f32 {
   if (__FX_MOBILE_BRDF__) {
@@ -27,7 +24,7 @@ fn f_schlick(cos_theta: f32, f0: vec3<f32>, f90: f32) -> vec3<f32> {
 }
 
 fn pbr_multiscatter_comp(f0: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
-  // Turquin (2019) / UE EnergyConservation direct-light GGX multiple-scattering factor:
+  // Turquin (2019) / EnergyConservation direct-light GGX multiple-scattering factor:
   // 1 + F0 * (1 / Ess - 1), reusing the analytic split-sum DFG integral.
   return pbr_comp_from_energy(f0, directDfgTerms(roughness, ndotv).energy);
 }
@@ -79,8 +76,6 @@ fn eval_pbr_brdf(
   let kd = pbr_dielectric_kd(f0, spec_f90, base, metallic, hdotv);
   return (kd * base * (1.0 / PI) + spec) * ndotl;
 }
-
-__FX_TPL_3__
 
 fn eval_rect_area_light(
   n: vec3<f32>,
@@ -209,11 +204,8 @@ fn eval_pbr_brdf_standard(
   );
   return split.diffuse_irr * base + split.specular;
 }
-__FX_TPL_4__
-__FX_BRDF_ANISOTROPY__
-__FX_BRDF_SHEEN__
-__FX_BRDF_EXTENDED__
-__FX_BRDF_SHEEN_LIGHTING__
+
+#ifdef KERNEL_BRDF_PHYSICAL
 fn eval_physical_brdf(
   n: vec3<f32>,
   v: vec3<f32>,
@@ -247,8 +239,47 @@ fn eval_physical_brdf(
     return vec3<f32>(0.0);
   }
   let base_diff = base * (1.0 - transmission);
-__FX_BRDF_BASE__
-__FX_BRDF_DIRECT_SHEEN__
-__FX_BRDF_DIRECT_COAT__
+#ifdef KERNEL_BRDF_ANISOTROPY
+  var out = eval_pbr_brdf_ext(
+    n, v, l, spec_l, spec_energy, base_diff, f0, spec_f90, roughness, ndotv,
+    ms_comp, kd_f0_d, kd_one_minus_m, anisotropy, aniso_t, aniso_b,
+  );
+#else
+  var out = eval_pbr_brdf_standard(n,v,l,spec_l,spec_energy,base_diff,f0,spec_f90,roughness,ndotv,ms_comp,kd_f0_d,kd_one_minus_m);
+#endif
+#ifdef KERNEL_BRDF_SHEEN
+  if (sheen > 0.0) {
+    let h_raw = spec_l + v;
+    let h_len = length(h_raw);
+    let h = select(n, h_raw / h_len, h_len > 1e-5);
+    let ndoth = max(dot(n, h), 0.0);
+    let sheen_brdf = sheen_color * sheen * d_charlie(sheen_rough, ndoth) * v_neubelt(ndotv, max(ndotl, 1e-4)) * ndotl;
+    let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+    let sheen_albedo = max(ibl_sheen_brdf(ndotv, sheen_rough), ibl_sheen_brdf(ndotl, sheen_rough));
+    let albedo_scale = saturate(1.0 - sheen * sheen_max * sheen_albedo);
+    out = out * albedo_scale + sheen_brdf;
+  }
+#endif
+#ifdef KERNEL_BRDF_CLEARCOAT
+  if (clearcoat > 0.0) {
+    // Clearcoat computes its
+    // own representative-point direction & energy normalization from cc_rough.
+    let cc_r = max(cc_rough, 0.045);
+    let cc_a = cc_r * cc_r;
+    let cc_ps = punctual_specular_source(l, cc_to_light, cc_source_ext, n, v, cc_a);
+    let cc_h_raw = cc_ps.l + v;
+    let cc_h_len = length(cc_h_raw);
+    let cc_h = select(n, cc_h_raw / cc_h_len, cc_h_len > 1e-5);
+    let cc_ndoth = max(dot(n, cc_h), 0.0);
+    let cc_hdotv = max(dot(cc_h, v), 0.0);
+    let cc_ndotl = max(dot(n, cc_ps.l), 0.0);
+    let cc_d = d_ggx(cc_ndoth, cc_a);
+    let cc_v = 1.0 / (4.0 * cc_hdotv * cc_hdotv + 1e-5);
+    let cc_f = 0.04 + 0.96 * pow(saturate(1.0 - cc_hdotv), 5.0);
+    let cc_spec = cc_d * cc_v * cc_f * cc_ps.energy * cc_ndotl;
+    out = out * (1.0 - clearcoat * cc_f) + vec3<f32>(clearcoat * cc_spec);
+  }
+#endif
   return out;
 }
+#endif

@@ -1036,7 +1036,7 @@ export const TOPOLOGY_SCRIPT = `
     });
 
     if (!state.topoSelected && filteredPlugins.length > 0) {
-      state.topoSelected = 'plugin:' + (idx.byId['forgeax.render.lumen-hwrt'] ? 'forgeax.render.lumen-hwrt' : filteredPlugins[0].id);
+      state.topoSelected = 'plugin:' + (idx.byId['forgeax.render.dynamic-gi'] ? 'forgeax.render.dynamic-gi' : filteredPlugins[0].id);
     }
 
     var split = el('div', { className: 'topo-split' });

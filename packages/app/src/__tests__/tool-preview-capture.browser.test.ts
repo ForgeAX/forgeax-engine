@@ -1,6 +1,7 @@
 import { Camera, perspective } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
+import { attachBrowserGpuDeviceRecorder } from '../host-adapter';
 import { createToolPreviewHost } from '../tool-preview/bootstrap';
 import { createToolPreviewRecipe } from '../tool-preview/recipe';
 
@@ -10,7 +11,10 @@ it('captures a preview frame from the kernel-owned device and replays it on a fr
   const created = await createToolPreviewHost({
     recipe: createToolPreviewRecipe({ viewport: { width: 64, height: 64 }, frames: 3 }),
     snapshot: { revision: 1, digest: `sha256:${'0'.repeat(64)}` },
-    bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+    bundler: {
+      shaderManifestUrl: '/shaders/manifest.json',
+      attachGpuDeviceRecorder: attachBrowserGpuDeviceRecorder,
+    },
     prepare(app) {
       app.world
         .spawn(

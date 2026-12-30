@@ -1,10 +1,15 @@
 
+#ifndef CAPSULE_SHADOW_CONSTANTS
+const CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES: u32 = 64u;
+const CAPSULE_SHADOW_FALLBACK_MAX_CAPSULE_VECS: u32 = 128u;
+#endif
+
 struct CapsuleShadowFallbackUniform {
   inv_view_proj: mat4x4<f32>,
   to_light_cone: vec4<f32>,
   // x: capsuleCount, y: 0, z: ambientFloor, w: enabled (0|1)
   tile_params: vec4<f32>,
-  capsules: array<vec4<f32>, __FX_TPL_0__>,
+  capsules: array<vec4<f32>, CAPSULE_SHADOW_FALLBACK_MAX_CAPSULE_VECS>,
 };
 
 struct VsOut {
@@ -19,8 +24,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
   return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
 }
 
-__FX_TPL_1__
-
 @group(0) @binding(0) var<uniform> u_cap: CapsuleShadowFallbackUniform;
 @group(0) @binding(1) var t_color: texture_2d<f32>;
 @group(0) @binding(2) var t_depth: texture_depth_2d;
@@ -33,7 +36,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   if (u_cap.tile_params.w < 0.5) {
     return base_col;
   }
-  let count = min(u32(max(u_cap.tile_params.x, 0.0) + 0.5), __FX_TPL_2__u);
+  let count = min(u32(max(u_cap.tile_params.x, 0.0) + 0.5), CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES);
   if (count == 0u) {
     return base_col;
   }

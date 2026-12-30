@@ -1,5 +1,5 @@
 // View.PreExposure uses the last valid submitted GPU eye adaptation value without stalling.
-// Keeps SceneColor centered around display middle gray (~0.18) so FP16 scene color, Lumen Screen
+// Keeps SceneColor centered around display middle gray (~0.18) so FP16 scene color, DynamicGi Screen
 // Probes, and post-processing avoid binary16 subnormal precision loss in dark interiors while
 // canceling algebraically in AutoExposure (OneOverPreExposure) and Grade/Tonemap.
 
@@ -7,7 +7,7 @@ import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
 import type {
   KernelStandardFrameInput,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BufferId } from '../handles.js';

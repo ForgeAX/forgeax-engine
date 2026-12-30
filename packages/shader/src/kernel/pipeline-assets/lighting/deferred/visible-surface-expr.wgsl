@@ -1,31 +1,11 @@
-__FX_TPL_0__
-__FX_TPL_1__
-__FX_TPL_2__
-__FX_TPL_3__
+#ifdef DEFERRED_VS_PRIMITIVE_INDEX
+enable primitive_index;
+#endif
+
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 @group(3) @binding(1) var<storage, read> s_prev_objects: array<PrevObjectTemporalGpu>;
 @group(3) @binding(2) var<uniform> u_temporal_view: TemporalViewUniform;
 @group(3) @binding(7) var<storage, read> visibleSurfaceRows: array<u32>;
-
-__FX_TPL_4__
-
-__FX_TPL_5__
-
-__FX_TPL_6__
-
-__FX_TPL_7__
-
-__FX_TPL_8__
-
-__FX_TPL_9__
-
-__FX_TPL_10__
-
-__FX_TPL_11__
-
-__FX_TPL_12__
-
-__FX_TPL_13__
 
 struct DeferredVisibleSurfaceGBufferOut {
   @location(0) hdr_emissive: vec4<f32>,
@@ -38,8 +18,16 @@ struct DeferredVisibleSurfaceGBufferOut {
   @location(7) temporal: vec4<f32>,
 };
 
+#ifdef DEFERRED_VS_SKINNED
 @fragment
-fn __FX_TPL_14__(__FX_TPL_15__) -> DeferredVisibleSurfaceGBufferOut {
+fn fs_gbuffer_uncovered(in: VsOut, @builtin(front_facing) is_front: bool) -> DeferredVisibleSurfaceGBufferOut {
+#elif DEFERRED_VS_PRIMITIVE_INDEX
+@fragment
+fn fs_gbuffer(in: VsOut, @builtin(front_facing) is_front: bool, @builtin(primitive_index) prim_idx: u32) -> DeferredVisibleSurfaceGBufferOut {
+#else
+@fragment
+fn fs_gbuffer(in: VsOut, @builtin(front_facing) is_front: bool) -> DeferredVisibleSurfaceGBufferOut {
+#endif
   let mat_uv = transform_mat_uv(in.uv);
   let dpos_dx = dpdx(in.world_pos);
   let dpos_dy = dpdy(in.world_pos);
@@ -51,7 +39,28 @@ fn __FX_TPL_14__(__FX_TPL_15__) -> DeferredVisibleSurfaceGBufferOut {
   let tri_geom_n = raw_tri_geom * select(-1.0, 1.0, is_front);
   let vs_valid = in.vs_meta.x != 0u && dot(raw_tri_geom, raw_tri_geom) > 0.0;
   let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-__FX_TPL_16__
+#ifdef DEFERRED_VS_UNTEXTURED
+  let tex = vec4<f32>(1.0);
+  let mr_tex = vec4<f32>(1.0);
+  let occ_tex = 1.0;
+  let eff_tex_a = 1.0;
+  let emissive_tex = vec3<f32>(1.0);
+#else
+  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
+  let tex = textureSample(t_albedo, s_albedo, sample_uv);
+  let n_sample_raw = textureSample(t_normal, s_albedo, mat_uv).xyz;
+  let mr_tex = textureSample(t_metallic_roughness, s_albedo, mat_uv);
+  let occ_tex_raw = textureSample(t_occlusion, s_albedo, mat_uv);
+  let occ_tex = select(occ_tex_raw.r, 1.0, (mat_flags & 32768u) != 0u);
+  let alpha_ch = (mat_flags >> 16u) & 3u;
+  let ind_alpha = select(
+    select(occ_tex_raw.r, occ_tex_raw.g, alpha_ch == 1u),
+    select(occ_tex_raw.b, occ_tex_raw.a, alpha_ch == 3u),
+    alpha_ch >= 2u,
+  );
+  let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
+  let emissive_tex = textureSample(t_emissive, s_albedo, mat_uv).rgb;
+#endif
   let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
   let base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
@@ -66,8 +75,21 @@ __FX_TPL_16__
   let eff_front = is_front != ((mat_flags & 4096u) != 0u);
   let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
   var n = geom_n;
-__FX_TPL_17__
+#ifndef DEFERRED_VS_UNTEXTURED
+  let _bump_h0 = textureSampleGrad(t_normal, s_albedo, mat_uv, duv_dx, duv_dy).r;
+  let _bump_hx = textureSampleGrad(t_normal, s_albedo, mat_uv + duv_dx, duv_dx, duv_dy).r;
+  let _bump_hy = textureSampleGrad(t_normal, s_albedo, mat_uv + duv_dy, duv_dx, duv_dy).r;
+  let _bump_n = perturbBumpNormal(in.world_pos, geom_n, u_mat.physical2.w * vec2<f32>(_bump_hx - _bump_h0, _bump_hy - _bump_h0), select(-1.0, 1.0, eff_front));
+  if ((mat_flags & 4u) != 0u) {
+    n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, duv_dx, duv_dy, eff_front);
+  } else if ((mat_flags & 16384u) != 0u) {
+    n = _bump_n;
+  }
+#endif
   let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
+#ifdef DEFERRED_VS_NO_DISCARD
+  let hdr_alpha = select(1.0, alpha, (mat_flags & (1u | 2048u)) != 0u);
+#else
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
   let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.618033989);
   alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
@@ -102,12 +124,16 @@ __FX_TPL_17__
   if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
     discard;
   }
+  // Single-sampled deferred G-buffer surfaces are opaque after coverage discard
+  // unless explicitly marked transparent (1u) or no-blending (2048u).
+  let hdr_alpha = select(1.0, alpha, (mat_flags & (1u | 2048u)) != 0u);
   if (!is_front && u_view.clip_meta.z > 0.5 && (has_cp0 || has_cp1)) {
     let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
     let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;
     let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
     n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
   }
+#endif
   let curr_clip_f = u_temporal_view.curr_vp * vec4<f32>(in.world_pos, 1.0);
   let temporal_out = packSceneTemporalV1WithValidity(
     curr_clip_f,
@@ -116,10 +142,26 @@ __FX_TPL_17__
     f32(in.vs_meta.y & 1u),
     (in.vs_meta.y & 2u) == 0u,
   );
-  let visible_surface_out = __FX_TPL_18__;
+#ifdef DEFERRED_VS_SKINNED
+  let visible_surface_out = vec4<u32>(0u, 0u, 0u, 0u);
+#elif DEFERRED_VS_PRIMITIVE_INDEX
+  let visible_surface_out = vec4<u32>(
+    in.vs_meta.x,
+    prim_idx,
+    encodeStandardNormalRoughness(tri_geom_n, 0.0),
+    select(0u, select(1u, 3u, is_front), vs_valid),
+  );
+#else
+  let visible_surface_out = vec4<u32>(
+    in.vs_meta.x,
+    0u,
+    encodeStandardNormalRoughness(tri_geom_n, 0.0),
+    select(0u, select(1u, 3u, is_front), vs_valid),
+  );
+#endif
   var out: DeferredVisibleSurfaceGBufferOut;
   if ((mat_flags & 8u) != 0u) {
-    out.hdr_emissive = vec4<f32>(kernel_sanitize_signed_hdr(base * u_view.camera_pos_exposure.w), alpha);
+    out.hdr_emissive = vec4<f32>(kernel_sanitize_signed_hdr(base * u_view.camera_pos_exposure.w), hdr_alpha);
     out.normal_packed = vec2<u32>(0u, 0u);
     out.specular_packed = 0u;
     out.albedo_packed = 0u;
@@ -139,7 +181,7 @@ __FX_TPL_17__
   let f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);
   let spec_f90 = saturate(specular_intensity);
   let emissive = u_mat.emissive_occ.rgb * emissive_tex;
-  out.hdr_emissive = vec4<f32>(kernel_sanitize_hdr(emissive * u_view.camera_pos_exposure.w), alpha);
+  out.hdr_emissive = vec4<f32>(kernel_sanitize_hdr(emissive * u_view.camera_pos_exposure.w), hdr_alpha);
   out.normal_packed = encodeStandardGBufferNormal(n, roughness, ao, false);
   out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);
   out.albedo_packed = encodeStandardReflectance(base, metallic);

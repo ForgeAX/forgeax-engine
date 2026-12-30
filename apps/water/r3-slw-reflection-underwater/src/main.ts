@@ -13,7 +13,7 @@ import {
   ANTIALIAS_MSAA,
   ANTIALIAS_NONE,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
@@ -106,8 +106,8 @@ function waterDemoAntialias(mode: string | null) {
       return ANTIALIAS_NONE;
     case 'msaa':
       return ANTIALIAS_MSAA;
-    case 'tsr':
-      return ANTIALIAS_TSR;
+    case 'temporal-upscaler':
+      return ANTIALIAS_TEMPORAL_UPSCALER;
     default:
       return ANTIALIAS_TAA;
   }
@@ -118,7 +118,7 @@ function waterDemoOptions(search: string) {
   const initialAa = waterDemoAntialias(query.get('aa'));
   return {
     initialAa,
-    temporal: initialAa === ANTIALIAS_TAA || initialAa === ANTIALIAS_TSR,
+    temporal: initialAa === ANTIALIAS_TAA || initialAa === ANTIALIAS_TEMPORAL_UPSCALER,
     reflections: query.get('ssr') !== 'off',
     renderPath: query.get('pipeline') === 'forward' ? 'forward' : 'deferred',
     startView: query.get('view') === 'surface' ? 'surface' : 'overview',

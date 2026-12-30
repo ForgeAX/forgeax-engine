@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import {
@@ -30,18 +29,7 @@ function requiredValue<T>(value: T | null | undefined): T {
 
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] as const;
 
-const riverMeshBodySetupEvidence = JSON.parse(
-  readFileSync(new URL('./fixtures/river-mesh-bodysetup.json', import.meta.url), 'utf8'),
-) as {
-  readonly engine: string;
-  readonly units: string;
-  readonly convexCount: number;
-  readonly convexElements: readonly Readonly<{
-    index: number;
-    identityTransform: boolean;
-    localVerticesCm: readonly (readonly [number, number, number])[];
-  }>[];
-};
+const EXPECTED_RIVER_SEGMENT_CONVEX_COUNT = 4;
 
 const makePoint = (
   inputKey: number,
@@ -151,8 +139,7 @@ describe(' Water R1 Body Geometry, Spline Compilation, Pack Cooking & Physics Ca
     expect(oceanGeom.queryFootprint.holes).toHaveLength(1);
   });
 
-  it('emits one River spline mesh & BodySetup-compatible convex hull set per control-point segment', () => {
-    expect(riverMeshBodySetupEvidence.convexCount).toBeGreaterThan(0);
+  it('emits one River spline mesh & convex hull set per control-point segment', () => {
     const threePointRiver = makeBodySource(
       'river',
       [
@@ -180,7 +167,7 @@ describe(' Water R1 Body Geometry, Spline Compilation, Pack Cooking & Physics Ca
     });
     expect(geom.collisionDescriptor?.riverSegmentConvexes).toHaveLength(2);
     expect(geom.collisionDescriptor?.riverSegmentConvexes?.[0]?.length).toBe(
-      riverMeshBodySetupEvidence.convexCount,
+      EXPECTED_RIVER_SEGMENT_CONVEX_COUNT,
     );
   });
 
@@ -278,7 +265,7 @@ describe(' Water R1 Body Geometry, Spline Compilation, Pack Cooking & Physics Ca
     expect(lakeGeom.visibleMesh).toBeDefined();
     expect(lakeGeom.waterInfoMesh).toBeDefined();
     expect(lakeGeom.dilatedWaterInfoMesh).toBeDefined();
-    // ULakeCollisionComponent encloses the full [-10..10, -10..10] concave spline XZ bounds (expanded by auto-tangent bulge)
+    // Lake collision hull encloses the full [-10..10, -10..10] concave spline XZ bounds (expanded by auto-tangent bulge)
     const colXs = requiredValue(lakeGeom.collisionDescriptor).footprint.outer.map((pt) => pt[0]);
     const colZs = requiredValue(lakeGeom.collisionDescriptor).footprint.outer.map((pt) => pt[1]);
     expect(Math.min(...colXs)).toBeLessThanOrEqual(-10);

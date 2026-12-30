@@ -17,7 +17,7 @@ import {
 import { KernelRenderHost } from '../kernel-render-host';
 import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
-it('autowires UE 5.9 SMAA 3-pass pipeline from ECS Camera.antialias = ANTIALIAS_SMAA on Forward and Deferred with zero validation errors', async () => {
+it('autowires SMAA 3-pass pipeline from ECS Camera.antialias = ANTIALIAS_SMAA on Forward and Deferred with zero validation errors', async () => {
   const { kernel, native } = await createOwnedHeadlessKernelWithDevice({ validation: true });
   const width = 64;
   const height = 64;

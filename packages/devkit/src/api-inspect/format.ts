@@ -11,6 +11,8 @@ import {
   MAX_DECL_CHARS,
   type ResolvedSymbol,
   type SearchMatch,
+  SINGLE_CONCISE_TARGET_CHARS,
+  SINGLE_SECONDARY_CAP_CHARS,
   type WgslContractEntry,
 } from './types.js';
 
@@ -53,9 +55,103 @@ function formatCompactJson(value: unknown): string {
   );
 }
 
+const RESULT_RETURN_RE = /\)\s*:\s*(?:Promise<\s*)?Result\s*</;
+const CONTAINER_DECL_RE =
+  /^(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(?:class|interface)\b|^(?:export\s+)?(?:declare\s+)?const\s+[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*\{/;
+const CONTAINER_RESULT_METHOD_RE =
+  /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>\n]*>)?\s*\([^;\n]*\)\s*:\s*(?:Promise<\s*)?Result\s*</g;
+
+/**
+ * Returns a concise header comment identifying `Result<T, E>` return semantics:
+ * - For multi-member classes/interfaces/namespaces: lists the exact methods returning `Result`
+ *   so callers never misapply `.unwrap()` to constructors or plain-returning methods.
+ * - For single functions/methods: emits a single `// returns Result` reminder.
+ */
+export function formatResultReturnHint(name: string, declaration: string): string | undefined {
+  if (name === 'Result' || name === 'ok' || name === 'err') return undefined;
+  const trimmed = declaration.trim();
+  if (CONTAINER_DECL_RE.test(trimmed)) {
+    const methods: string[] = [];
+    for (const match of trimmed.matchAll(CONTAINER_RESULT_METHOD_RE)) {
+      const methodName = match[1];
+      if (methodName && methodName !== 'constructor' && !methods.includes(methodName)) {
+        methods.push(methodName);
+      }
+    }
+    if (methods.length === 0) return undefined;
+    return `// Result-returning methods (check .ok / .unwrap()): ${methods.join(', ')}`;
+  }
+  if (RESULT_RETURN_RE.test(trimmed)) {
+    return '// returns Result — check r.ok or call r.unwrap()';
+  }
+  return undefined;
+}
+
+function compactSingleDeclaration(decl: string): string {
+  if (isCompactComponentDeclaration(decl) || decl.length < 360) return decl;
+  return packDeclarationWhitespace(decl, 110);
+}
+
+function declaredTypeName(decl: string): string | undefined {
+  const m = decl.match(
+    /^(?:export\s+)?(?:declare\s+)?(?:interface|type|class|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/,
+  );
+  return m?.[1];
+}
+
+function collectExtendsTargets(decls: readonly string[]): Set<string> {
+  const targets = new Set<string>();
+  for (const decl of decls) {
+    for (const m of decl.matchAll(/\bextends\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/g)) {
+      if (m[1]) targets.add(m[1]);
+    }
+  }
+  return targets;
+}
+
+function formatCompactRelatedTypes(
+  relatedTypes: readonly string[],
+  budgetBytes: number,
+  secondaryCapBytes: number,
+): { readonly kept: readonly string[]; readonly omitted: number } {
+  const packedAll = relatedTypes.map((rel) =>
+    rel.length >= 120 ? packDeclarationWhitespace(rel, 110) : rel,
+  );
+  // Prioritize base interfaces referenced by `extends` ahead of trailing secondary aliases
+  // so option bases (e.g. `StandardOpts` via `DefaultStandardOptions extends StandardOpts`)
+  // are never crowded out by small auxiliary types.
+  const extendsTargets = collectExtendsTargets(packedAll.slice(0, 6));
+  const isCore = (rel: string, idx: number): boolean => {
+    if (idx === 0) return true;
+    const name = declaredTypeName(rel);
+    return name !== undefined && extendsTargets.has(name);
+  };
+  const coreEntries = packedAll.filter((rel, idx) => isCore(rel, idx));
+  const restEntries = packedAll.filter((rel, idx) => !isCore(rel, idx));
+  const kept: string[] = [];
+  let usedBytes = 0;
+  for (const packed of coreEntries) {
+    const sepBytes = kept.length > 0 ? 2 : 0;
+    const addBytes = sepBytes + utf8Bytes(packed);
+    if (kept.length > 0 && usedBytes + addBytes > budgetBytes) continue;
+    kept.push(packed);
+    usedBytes += addBytes;
+  }
+  const restBudget = Math.min(budgetBytes, Math.max(usedBytes + 1_200, secondaryCapBytes));
+  for (const packed of restEntries) {
+    const sepBytes = kept.length > 0 ? 2 : 0;
+    const addBytes = sepBytes + utf8Bytes(packed);
+    if (kept.length > 0 && usedBytes + addBytes > restBudget) continue;
+    kept.push(packed);
+    usedBytes += addBytes;
+  }
+  return { kept, omitted: relatedTypes.length - kept.length };
+}
+
 function formatResolvedSymbolBlocks(
   m: ResolvedSymbol,
   includeRelatedTypes = true,
+  compactSingle = false,
 ): readonly string[] {
   const blocks: string[] = [];
   const header =
@@ -65,7 +161,12 @@ function formatResolvedSymbolBlocks(
   if (m.alsoExportedFrom && m.alsoExportedFrom.length > 0) {
     header.push(`// also exported from: ${m.alsoExportedFrom.join(', ')}`);
   }
-  blocks.push(`${header.join('\n')}\n${m.declaration}`);
+  const resultHint = formatResultReturnHint(m.name, m.declaration);
+  if (resultHint !== undefined) {
+    header.push(resultHint);
+  }
+  const declaration = compactSingle ? compactSingleDeclaration(m.declaration) : m.declaration;
+  blocks.push(`${header.join('\n')}\n${declaration}`);
   // Compact ECS Component declarations already include every field's type and default value inline.
   if (m.runtimeValue !== undefined && !isCompactComponentDeclaration(m.declaration)) {
     const json = formatCompactJson(m.runtimeValue);
@@ -74,7 +175,29 @@ function formatResolvedSymbolBlocks(
     blocks.push(`// --- Runtime Value (--values) ---\n${clipped}`);
   }
   if (includeRelatedTypes && m.relatedTypes && m.relatedTypes.length > 0) {
-    blocks.push(`// --- Related Types ---\n${m.relatedTypes.join('\n\n')}`);
+    if (!compactSingle) {
+      blocks.push(`// --- Related Types ---\n${m.relatedTypes.join('\n\n')}`);
+    } else {
+      const headerOverhead = utf8Bytes(blocks.join('\n\n')) + 120;
+      const relatedBudget = Math.max(1_200, SINGLE_CONCISE_TARGET_CHARS - headerOverhead);
+      const secondaryCap = Math.max(1_200, SINGLE_SECONDARY_CAP_CHARS - headerOverhead);
+      const { kept, omitted } = formatCompactRelatedTypes(
+        m.relatedTypes,
+        relatedBudget,
+        secondaryCap,
+      );
+      if (kept.length > 0) {
+        const footer =
+          omitted > 0
+            ? `\n\n// (+${omitted} related ${omitted === 1 ? 'type' : 'types'} omitted for concise output; pass --expand for full definitions)`
+            : '';
+        blocks.push(`// --- Related Types ---\n${kept.join('\n\n')}${footer}`);
+      } else if (omitted > 0) {
+        blocks.push(
+          `// (+${omitted} related ${omitted === 1 ? 'type' : 'types'} omitted for concise output; pass --expand for full definitions)`,
+        );
+      }
+    }
   }
   return blocks;
 }
@@ -500,8 +623,9 @@ export function formatApiInspectOutput(value: unknown): string {
   if (Array.isArray(v.symbols) && typeof v.importPath === 'string') return formatFacadeSymbols(v);
   if (typeof v.search === 'string' && Array.isArray(v.matches)) return formatSearchMatches(v);
   if (Array.isArray(v.matches)) {
+    const compactSingle = v.expanded !== true && v.docs !== true;
     return (v.matches as readonly ResolvedSymbol[])
-      .flatMap((m) => formatResolvedSymbolBlocks(m))
+      .flatMap((m) => formatResolvedSymbolBlocks(m, true, compactSingle))
       .join('\n\n');
   }
   return JSON.stringify(value);

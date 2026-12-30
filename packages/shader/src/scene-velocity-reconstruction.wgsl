@@ -1,7 +1,7 @@
 const SKY_TEMPORAL_DEPTH : f32 = 32.0;
 
-// Only native TAA reprojects the sky via pure camera rotation (matching UE 5.9
-// TAA/TSR RotationalClipToPrevClip). Geometry consumers such as TSR dilation
+// Only native TAA reprojects the sky via pure camera rotation (matching
+// TAA/TemporalUpscaler RotationalClipToPrevClip). Geometry consumers such as TemporalUpscaler dilation
 // retain the temporal-v1 clear sentinel at uncovered samples.
 fn taaSkyTemporal(pixel : vec2<i32>, size : vec2<i32>, view : View) -> vec4<f32> {
   if (view.temporalProjection.z >= 0.5) {

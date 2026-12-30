@@ -22,4 +22,3 @@ fn eval_tier1_slot_uv(
   let transformed = (materialUvLinear(raw_uv, rec0, rec2) + materialUvOffset(rec0, rec2, frame_time)) * rec1.zw;
   return select(transformed, vec2<f32>(transformed.x, 1.0 - transformed.y), rec1.y > 0.5);
 }
-__FX_TPL_0__

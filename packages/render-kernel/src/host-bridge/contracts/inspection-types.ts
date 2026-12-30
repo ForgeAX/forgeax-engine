@@ -83,9 +83,9 @@ export type RenderFeatureGraphInspection = Readonly<
     readonly compileChangedDependencies: Readonly<Record<string, number>>;
     readonly unsubmittedGraphReuses?: number;
   };
-export const LUMEN_HWRT_FEATURE_IDENTITY = 'kernel.lumen-hwrt' as const;
-export type GiRequestedMode = 'off' | 'lumen-hwrt';
-export type GiEffectiveMode = 'off' | 'lumen-hwrt';
+export const DYNAMIC_GI_FEATURE_IDENTITY = 'kernel.dynamic-gi' as const;
+export type GiRequestedMode = 'off' | 'dynamic-gi';
+export type GiEffectiveMode = 'off' | 'dynamic-gi';
 type GiFallbackReasonU0 = 'disabled-by-config' | 'backend-has-no-ray-query';
 type GiFallbackReasonU1 = 'adapter-lacks-feature' | 'native-tlas-unavailable';
 export type GiFallbackReason =
@@ -96,7 +96,7 @@ export type GiFallbackReason =
 export interface GiDiagnostics {
   readonly requestedMode: GiRequestedMode;
   readonly effectiveMode: GiEffectiveMode;
-  readonly gather: import('./standard-profile.js').StandardGiLumenMode | null;
+  readonly gather: import('./standard-profile.js').StandardDynamicGiMode | null;
   readonly fallbackReason: GiFallbackReason | null;
   readonly active: boolean;
   readonly activePasses: readonly string[];

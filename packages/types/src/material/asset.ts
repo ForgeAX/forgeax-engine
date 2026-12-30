@@ -14,9 +14,9 @@ import {
   createMaterialError,
   MATERIAL_ERROR_EXPECTED,
   MATERIAL_ERROR_HINTS,
+  type MaterialChildContractInvalidDetail,
   type MaterialError,
   type MaterialLightFunctionContractInvalidDetail,
-  type MaterialParentUnsupportedDetail,
 } from './errors.js';
 import {
   isMaterialLightFunctionDeclaration,
@@ -152,8 +152,8 @@ export interface MaterialTextureCoordinates {
     readonly scale?: readonly [number, number];
     readonly rotation?: number;
     /**
-     * Constant offset velocity in transformed UV units per second (Unreal's
-     * Panner, Godot's animated `uv1_offset`). The GPU adds `fract(scroll * t)`
+     * Constant offset velocity in transformed UV units per second (constant UV
+     * panning). The GPU adds `fract(scroll * t)`
      * for the View's render elapsed seconds `t`, so a scrolling material costs
      * no per-frame CPU work. Use a repeating sampler.
      */
@@ -286,13 +286,59 @@ export interface MaterialRootAsset {
 }
 
 /**
- * One authored material subject. Materials are explicit flat definitions;
- * compose shared fields in TypeScript instead of parent-chain inheritance.
- * Values and module slots are runtime data with a closed compiler context.
- * Static switches select compiled features; compiler macros are derived from
- * that selection.
+ * Parent-bearing material instance contract. The ancestor root supplies domain,
+ * color space, passes, shader declarations, and parameter schemas during
+ * resolution; a child overrides values and/or static switches without breaking
+ * shared shader authority.
  */
-export type MaterialAsset = MaterialRootAsset;
+export interface MaterialChildAsset {
+  readonly domain?: never;
+  readonly subsurfaceProfile?: string;
+  readonly kind: 'material';
+  /** Source GUID of the parent MaterialAsset; resolved at cook/load boundaries. */
+  readonly parent: AssetGuid | string;
+  readonly colorSpace?: never;
+  readonly passes?: never;
+  readonly parameters?: never;
+  readonly staticSwitches?: MaterialStaticSwitches;
+  readonly values?: Readonly<Record<string, MaterialValue | null>>;
+  readonly particleInputs?: readonly MaterialParticleInput[];
+  readonly surface?: never;
+  readonly lightFunction?: never;
+}
+
+/**
+ * One authored material subject (master root or derived child instance).
+ * Pack publishes the resolved contract; runtime and render consume read-only
+ * projections. Values and module slots are runtime data with a closed compiler
+ * context. Static switches select compiled features; compiler macros are
+ * derived from that selection.
+ */
+export type MaterialAsset = MaterialRootAsset | MaterialChildAsset;
+
+/** Maximum parent hops allowed in one material inheritance chain (root + 8 derived levels). */
+export const MAX_MATERIAL_INHERITANCE_DEPTH = 8;
+
+export const MATERIAL_CHILD_FORBIDDEN_FIELDS = [
+  'domain',
+  'colorSpace',
+  'passes',
+  'parameters',
+  'surface',
+  'lightFunction',
+] as const;
+export type MaterialChildForbiddenField = (typeof MATERIAL_CHILD_FORBIDDEN_FIELDS)[number];
+
+/** Return the root-owned fields that make a parent-bearing child invalid. */
+export function materialChildForbiddenFields(
+  asset: MaterialAsset,
+): readonly MaterialChildForbiddenField[] {
+  if (asset.parent === undefined) return [];
+  const raw = asset as unknown as Readonly<Record<string, unknown>>;
+  return MATERIAL_CHILD_FORBIDDEN_FIELDS.filter(
+    (field) => Object.hasOwn(raw, field) && raw[field] !== undefined,
+  );
+}
 
 function materialParentText(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -330,17 +376,17 @@ export class MaterialAssetContractError extends Error {
   }
 }
 
-/** Structured loading-boundary failure for a legacy parent-bearing material. */
-export class MaterialParentUnsupportedError extends Error {
-  readonly code = 'material-parent-unsupported' as const;
-  readonly expected = MATERIAL_ERROR_EXPECTED['material-parent-unsupported'];
-  readonly hint = MATERIAL_ERROR_HINTS['material-parent-unsupported'];
-  readonly detail: MaterialParentUnsupportedDetail;
+/** Structured loading-boundary failure for a child material carrying root-owned fields. */
+export class MaterialChildContractError extends Error {
+  readonly code = 'material-child-contract-invalid' as const;
+  readonly expected = MATERIAL_ERROR_EXPECTED['material-child-contract-invalid'];
+  readonly hint = MATERIAL_ERROR_HINTS['material-child-contract-invalid'];
+  readonly detail: MaterialChildContractInvalidDetail;
 
-  constructor(detail: Omit<MaterialParentUnsupportedDetail, 'code'>) {
-    super(`${detail.material}: material parent inheritance is not supported`);
-    this.name = 'MaterialParentUnsupportedError';
-    this.detail = { code: 'material-parent-unsupported', ...detail };
+  constructor(detail: Omit<MaterialChildContractInvalidDetail, 'code'>) {
+    super(`${detail.material}: parent-bearing material contains forbidden fields`);
+    this.name = 'MaterialChildContractError';
+    this.detail = { code: 'material-child-contract-invalid', ...detail };
   }
 }
 
@@ -371,6 +417,7 @@ const MATERIAL_ASSET_FIELDS = [
   'subsurfaceProfile',
   'kind',
   'colorSpace',
+  'parent',
   'passes',
   'parameters',
   'staticSwitches',
@@ -715,15 +762,33 @@ export function assertMaterialAsset(
   if (!isRecord(value) || value.kind !== 'material') {
     throw new Error(`${context}: expected a material asset`);
   }
-  if (Object.hasOwn(value, 'parent') && value.parent !== undefined) {
-    throw new MaterialParentUnsupportedError({
-      material: context,
-      parent: materialParentText(value.parent),
-      action: 'inline-material',
-    });
-  }
   assertKnownMaterialFields(value);
   assertMaterialStaticSwitches(value.staticSwitches);
+  if (Object.hasOwn(value, 'parent') && value.parent !== undefined) {
+    const validParent =
+      (typeof value.parent === 'string' && value.parent.trim().length > 0) ||
+      (value.parent instanceof Uint8Array && value.parent.byteLength === 16);
+    if (!validParent) {
+      throw new Error(`${context}: invalid material parent GUID`);
+    }
+    const forbidden = materialChildForbiddenFields(value as unknown as MaterialAsset);
+    if (forbidden.length > 0) {
+      throw new MaterialChildContractError({
+        material: context,
+        parent: materialParentText(value.parent),
+        forbidden,
+        action: 'remove-forbidden-fields',
+      });
+    }
+    if (value.values !== undefined && !isRecord(value.values)) {
+      throw new Error(`${context}: material values must be an object`);
+    }
+    if (value.subsurfaceProfile !== undefined && typeof value.subsurfaceProfile !== 'string') {
+      throw new Error(`${context}: invalid subsurfaceProfile`);
+    }
+    assertMaterialParticleInputs(value.particleInputs, context);
+    return;
+  }
   if (
     value.colorSpace !== undefined &&
     value.colorSpace !== 'srgb' &&

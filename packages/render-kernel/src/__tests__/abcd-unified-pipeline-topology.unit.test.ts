@@ -2,12 +2,20 @@ import {
   buildKernelUniformPbrOitWgsl,
   WGSL_KERNEL_UNIFORM_PBR_SKINNED_OIT,
 } from '@forgeax/engine-shader';
+import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/feature-atmosphere-sky';
+import {
+  addStandardTypedShadowPasses,
+  KernelTypedShadowArrayPool,
+} from '@forgeax/engine-shader/feature-csm-shadow';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/feature-hzb';
+import { partitionFallbackTransparentOitDraws } from '@forgeax/engine-shader/feature-oit';
+import { createKernelDeferredSsrShaders } from '@forgeax/engine-shader/feature-ssr';
 import type {
   KernelStandardCameraInput,
   KernelStandardFrameInput,
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   addOpaqueScenePass,
   buildStandardTopologyKey,
@@ -23,15 +31,7 @@ import {
   packStandardViewTailUniforms,
   SKIN_UNIFORM_TASK_BYTE_LENGTH,
   SKIN_UNIFORM_TASK_MAX_JOINTS,
-} from '@forgeax/engine-shader/kernel-srp';
-import { createOpaqueFogShaderCache } from '@forgeax/engine-shader/srp-atmosphere-sky';
-import {
-  addStandardTypedShadowPasses,
-  KernelTypedShadowArrayPool,
-} from '@forgeax/engine-shader/srp-csm-shadow';
-import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
-import { partitionFallbackTransparentOitDraws } from '@forgeax/engine-shader/srp-oit';
-import { createKernelDeferredSsrShaders } from '@forgeax/engine-shader/srp-ssr';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it, vi } from 'vitest';
 import type { KernelAssetApi, KernelShaderProgramDesc, KernelTextureDesc } from '../contract.js';
 import { ok } from '../errors.js';
@@ -78,7 +78,7 @@ import {
   ATMOSPHERE_SKY_FEATURE_NAME,
   type KernelGraphAtmosphereBundle,
 } from '../pipeline/features/atmosphere-sky-feature.js';
-import { createKernelHdrpAoShaders } from '../pipeline/features/gtao-feature.js';
+import { createKernelScreenAoShaders } from '../pipeline/features/gtao-feature.js';
 import {
   OIT_ACCUM_TARGET_NAME,
   OIT_ACCUMULATE_PASS_NAME,
@@ -343,7 +343,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(namesC.indexOf('standard-grade')).toBeLessThan(namesC.indexOf('standard-ldr-readback'));
     expect(namesC.indexOf('standard-ldr-readback')).toBeLessThan(namesC.indexOf('standard-encode'));
 
-    // UE 5.9 SMAA feature runs cleanly in the after-tonemap stage over encoded LDR output.
+    // SMAA feature runs cleanly in the after-tonemap stage over encoded LDR output.
     const smaaStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: 'kernel.smaa',
       stage: 'after-tonemap',
@@ -376,14 +376,14 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     }
   });
 
-  it('Wave B + D: emits exact Deferred Lane order (GBuffer -> Decals -> Shared HZB -> GTAO -> Lighting -> SSS pre-SSR -> tsr-measure-opaque -> Deferred SSR -> forward-only -> Opaque Fog -> Clouds -> Deferred SLW -> OIT -> Transparents -> Volumetric Fog)', () => {
+  it('Wave B + D: emits exact Deferred Lane order (GBuffer -> Decals -> Shared HZB -> GTAO -> Lighting -> SSS pre-SSR -> temporal-upscaler-measure-opaque -> Deferred SSR -> forward-only -> Opaque Fog -> Clouds -> Deferred SLW -> OIT -> Transparents -> Volumetric Fog)', () => {
     const { assets } = createMockAssets();
     const depthPyramidShaders = createKernelDepthPyramidShaders(assets, true);
-    const hdrpAoShaders = createKernelHdrpAoShaders(assets, 'rgba16float', true);
+    const screenAoShaders = createKernelScreenAoShaders(assets, 'rgba16float', true);
     const deferredSsrShaders = createKernelDeferredSsrShaders(assets, 'rgba16float', true);
     const opaqueFogShaders = createOpaqueFogShaderCache(assets);
-    expect(depthPyramidShaders.ok && hdrpAoShaders.ok && deferredSsrShaders.ok).toBe(true);
-    if (!depthPyramidShaders.ok || !hdrpAoShaders.ok || !deferredSsrShaders.ok) return;
+    expect(depthPyramidShaders.ok && screenAoShaders.ok && deferredSsrShaders.ok).toBe(true);
+    if (!depthPyramidShaders.ok || !screenAoShaders.ok || !deferredSsrShaders.ok) return;
 
     let slwSawRequiredTargets = false;
     const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
@@ -408,12 +408,14 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
         },
       },
       {
-        name: 'kernel.tsr.opaque',
+        name: 'kernel.temporalUpscaler.opaque',
         stage: 'after-opaque',
         install(builder, t) {
-          const outRes = builder.createTexture('tsr-opaque-measure-out', { format: 'rgba16float' });
+          const outRes = builder.createTexture('temporal-upscaler-opaque-measure-out', {
+            format: 'rgba16float',
+          });
           if (!outRes.ok) return outRes;
-          return builder.addRasterPass('tsr-measure-opaque', {
+          return builder.addRasterPass('temporal-upscaler-measure-opaque', {
             reads: [t.sceneColor],
             colorAttachments: [
               { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
@@ -481,7 +483,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           slots: testSlots,
           historyPool: createMockHistoryPool(),
           depthPyramidShaders: depthPyramidShaders.value,
-          hdrpAoShaders: hdrpAoShaders.value,
+          screenAoShaders: screenAoShaders.value,
           deferredSsrShaders: deferredSsrShaders.value,
           opaqueFogShaders,
         },
@@ -501,8 +503,8 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(idx('gtao')).toBeGreaterThan(idx('hzb'));
     expect(idx('standard-deferred-lighting')).toBeGreaterThan(idx('gtao'));
     expect(idx('subsurface-scatter-pass')).toBeGreaterThan(idx('standard-deferred-lighting'));
-    expect(idx('tsr-measure-opaque')).toBeGreaterThan(idx('subsurface-scatter-pass'));
-    expect(idx('ssr')).toBeGreaterThan(idx('tsr-measure-opaque'));
+    expect(idx('temporal-upscaler-measure-opaque')).toBeGreaterThan(idx('subsurface-scatter-pass'));
+    expect(idx('ssr')).toBeGreaterThan(idx('temporal-upscaler-measure-opaque'));
     expect(idx('standard-deferred-forward-opaque')).toBeGreaterThan(idx('ssr'));
     expect(idx('analytic-fog')).toBeGreaterThan(idx('standard-deferred-forward-opaque'));
     expect(idx('clouds-compose')).toBeGreaterThan(idx('analytic-fog'));
@@ -518,7 +520,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(texNames).toContain(OIT_WEIGHT_TARGET_NAME);
     // SSS must never double-install
     expect(names.filter((n) => n === 'subsurface-scatter-pass')).toHaveLength(1);
-    expect(names.filter((n) => n === 'tsr-measure-opaque')).toHaveLength(1);
+    expect(names.filter((n) => n === 'temporal-upscaler-measure-opaque')).toHaveLength(1);
   });
 
   it('Wave B: supports Fused Forward Screen Pass Route A & Route B, honors compositeOnly/hasExternalDepthTarget guards, retires legacy Forward mrtGBuffer SSR, and splits Forward opaque fog + main-unfogged', () => {
@@ -880,7 +882,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
 
     // Non-compute Deferred (`!supportsCompute`) compiles purely with raster/fragment passes (HZB, GTAO, PORTABLE_FRAGMENT SSR, OIT)
     const webgl2DepthPyramid = createKernelDepthPyramidShaders(mock.assets, false);
-    const webgl2Ao = createKernelHdrpAoShaders(mock.assets, 'rgba16float', false);
+    const webgl2Ao = createKernelScreenAoShaders(mock.assets, 'rgba16float', false);
     const webgl2Ssr = createKernelDeferredSsrShaders(mock.assets, 'rgba16float', false);
     const webgl2RouteB = createForwardScreenDataShaders(mock.assets);
     expect(webgl2DepthPyramid.ok && webgl2Ao.ok && webgl2Ssr.ok && webgl2RouteB.ok).toBe(true);
@@ -908,7 +910,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             slots: testSlots,
             historyPool: createMockHistoryPool(),
             depthPyramidShaders: webgl2DepthPyramid.value,
-            hdrpAoShaders: webgl2Ao.value,
+            screenAoShaders: webgl2Ao.value,
             deferredSsrShaders: webgl2Ssr.value,
           },
         ),
@@ -950,7 +952,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
             slots: testSlots,
             depthPyramidShaders: webgl2DepthPyramid.value,
             forwardRouteBShaders: webgl2RouteB.value,
-            hdrpAoShaders: webgl2Ao.value,
+            screenAoShaders: webgl2Ao.value,
           },
         ),
         [],
@@ -1458,13 +1460,13 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect('WGSL_KERNEL_TONEMAP_LINEAR_LDR_LUT_AE_TEX' in kernelShaders).toBe(false);
   });
 
-  it('defers subsurface-scatter after lumen-hwrt and populates deferred forward-only GBuffer before Lumen', () => {
+  it('defers subsurface-scatter after dynamic-gi and populates deferred forward-only GBuffer before DynamicGi', () => {
     const { assets } = createMockAssets();
     const depthPyramidShaders = createKernelDepthPyramidShaders(assets, true);
-    const hdrpAoShaders = createKernelHdrpAoShaders(assets);
+    const screenAoShaders = createKernelScreenAoShaders(assets);
     const opaqueFogShaders = createOpaqueFogShaderCache(assets);
-    expect(depthPyramidShaders.ok && hdrpAoShaders.ok).toBe(true);
-    if (!depthPyramidShaders.ok || !hdrpAoShaders.ok) return;
+    expect(depthPyramidShaders.ok && screenAoShaders.ok).toBe(true);
+    if (!depthPyramidShaders.ok || !screenAoShaders.ok) return;
 
     const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
       {
@@ -1478,11 +1480,11 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
         },
       },
       {
-        name: 'kernel.lumen-hwrt',
+        name: 'kernel.dynamic-gi',
         stage: 'after-opaque',
         before: [SUBSURFACE_SCATTER_FEATURE_NAME],
         install(builder, t) {
-          return builder.addRasterPass('lumen-hwrt-apply', {
+          return builder.addRasterPass('dynamic-gi-apply', {
             colorAttachments: [{ target: t.sceneColor, loadOp: 'load', storeOp: 'store' }],
             encode() {},
           });
@@ -1503,7 +1505,7 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
           slots: testSlots,
           historyPool: createMockHistoryPool(),
           depthPyramidShaders: depthPyramidShaders.value,
-          hdrpAoShaders: hdrpAoShaders.value,
+          screenAoShaders: screenAoShaders.value,
           opaqueFogShaders,
         },
       ),
@@ -1521,8 +1523,8 @@ describe('Unified Waves A+B+C+D Pipeline Core Wiring', () => {
     expect(idx('standard-deferred-forward-only-gbuffer')).toBeGreaterThan(
       idx('standard-deferred-forward-opaque'),
     );
-    expect(idx('lumen-hwrt-apply')).toBeGreaterThan(idx('standard-deferred-forward-only-gbuffer'));
-    expect(idx('subsurface-scatter-pass')).toBeGreaterThan(idx('lumen-hwrt-apply'));
+    expect(idx('dynamic-gi-apply')).toBeGreaterThan(idx('standard-deferred-forward-only-gbuffer'));
+    expect(idx('subsurface-scatter-pass')).toBeGreaterThan(idx('dynamic-gi-apply'));
     expect(names.filter((n) => n === 'subsurface-scatter-pass')).toHaveLength(1);
   });
 });

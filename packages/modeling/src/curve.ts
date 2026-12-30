@@ -57,6 +57,15 @@ export interface ParametricCurveOptions {
 }
 
 /**
+ * Explicit knot parametrization for Catmull-Rom splines.
+ *
+ * - `'centripetal'` (default in `curve.ts`): Barry-Goldman knots (`alpha = 0.5`), preventing
+ *   cusps and self-loops within a span on non-uniform control point spacing.
+ * - `'uniform'`: evenly spaced knots (`alpha = 0`), matching legacy uniform sampling.
+ */
+export type CatmullRomParametrization = 'centripetal' | 'uniform';
+
+/**
  * A 3D path specification. Smooth kinds can be sampled by an explicit segment count
  * or adaptively by geometric chord tolerance, decoupled from display mesh density.
  */
@@ -67,13 +76,15 @@ export type PathSpec =
       readonly bend?: PathBend;
     }
   | {
-      /** Centripetal Catmull-Rom through `points` (no cusps or self-loops on spans). */
+      /** Catmull-Rom spline through `points` (defaults to `'centripetal'`). */
       readonly kind: 'catmullRom';
       readonly points: readonly Tuple3[];
       /** Samples per control span (>= 1); omit to sample by geometric tolerance. */
       readonly segments?: number;
       /** Geometric chord tolerance in meters when `segments` is omitted. */
       readonly tolerance?: number;
+      /** Explicit knot strategy (`'centripetal'` default or `'uniform'`). */
+      readonly parametrization?: CatmullRomParametrization;
     }
   | {
       /** Circular arc about `axis` through `center`, right-handed by default. */
@@ -544,11 +555,87 @@ function filletCornersTable(
   return ok({ points: out, params, smoothSpan, explicitVertex });
 }
 
+/**
+ * Evaluate a single 3D Catmull-Rom span `[p1, p2]` at `u` in `[0, 1]` using an explicit
+ * knot parametrization strategy (`'centripetal'` or `'uniform'`).
+ */
+export function evalCatmullRomPoint(
+  p0: Tuple3,
+  p1: Tuple3,
+  p2: Tuple3,
+  p3: Tuple3,
+  u: number,
+  parametrization: CatmullRomParametrization = 'centripetal',
+): Result<Tuple3, ModelingError> {
+  if (!Number.isFinite(u)) {
+    return invalidArgument('Catmull-Rom parameter u must be finite', { u });
+  }
+  if (parametrization === 'uniform') {
+    const t2 = u * u;
+    const t3 = t2 * u;
+    const coord = (c: 0 | 1 | 2): number =>
+      0.5 *
+      (2 * p1[c] +
+        (-p0[c] + p2[c]) * u +
+        (2 * p0[c] - 5 * p1[c] + 4 * p2[c] - p3[c]) * t2 +
+        (-p0[c] + 3 * p1[c] - 3 * p2[c] + p3[c]) * t3);
+    return ok([coord(0), coord(1), coord(2)]);
+  }
+  const t1 = Math.sqrt(length(sub(p1, p0)));
+  const t2 = t1 + Math.sqrt(length(sub(p2, p1)));
+  const t3 = t2 + Math.sqrt(length(sub(p3, p2)));
+  if (t1 === 0 || t2 === t1 || t3 === t2) {
+    return degenerateGeometry('consecutive path points differ', {
+      reason: 'zero-length-span',
+    });
+  }
+  if (u <= 0) return ok([...p1]);
+  if (u >= 1) return ok([...p2]);
+  const lerp = (a: Tuple3, b: Tuple3, ta: number, tb: number, t: number): Tuple3 =>
+    add(scale(a, (tb - t) / (tb - ta)), scale(b, (t - ta) / (tb - ta)));
+  const t = t1 + (t2 - t1) * u;
+  const a1 = lerp(p0, p1, 0, t1, t);
+  const a2 = lerp(p1, p2, t1, t2, t);
+  const a3 = lerp(p2, p3, t2, t3, t);
+  const b1 = lerp(a1, a2, 0, t2, t);
+  const b2 = lerp(a2, a3, t1, t3, t);
+  return ok(lerp(b1, b2, t1, t2, t));
+}
+
+/**
+ * Sample an open or closed 3D Catmull-Rom spline with `segments` samples per control span
+ * using an explicit parametrization strategy. Single authority shared by `curve.ts` and
+ * composable `Solid` path builders.
+ */
+export function sampleCatmullRomPoints(
+  points: readonly Tuple3[],
+  closed: boolean,
+  segments: number,
+  parametrization: CatmullRomParametrization = 'centripetal',
+): Result<readonly (readonly [number, number, number])[], ModelingError> {
+  const checkedPts = requirePoints('path.points', points, closed ? 3 : 2);
+  if (!checkedPts.ok) return checkedPts;
+  const checkedSegs = requireSegments('path.segments', segments, 1);
+  if (!checkedSegs.ok) return checkedSegs;
+  const table = catmullRomTable(
+    points,
+    closed,
+    checkedSegs.value,
+    DEFAULT_SAMPLE_TOLERANCE,
+    parametrization,
+  );
+  if (!table.ok) return table;
+  return ok(
+    Object.freeze(table.value.points.map((p) => Object.freeze([p[0], p[1], p[2]] as const))),
+  );
+}
+
 function catmullRomTable(
   points: readonly Tuple3[],
   closed: boolean,
   segments: number | undefined,
   tolerance: number,
+  parametrization: CatmullRomParametrization = 'centripetal',
 ): Result<RawSampledTable, ModelingError> {
   const n = points.length;
   const spans = closed ? n : n - 1;
@@ -558,33 +645,24 @@ function catmullRomTable(
     if (i >= n) return sub(scale(points[n - 1] as Tuple3, 2), points[n - 2] as Tuple3);
     return points[i] as Tuple3;
   };
-  const lerp = (a: Tuple3, b: Tuple3, ta: number, tb: number, t: number): Tuple3 =>
-    add(scale(a, (tb - t) / (tb - ta)), scale(b, (t - ta) / (tb - ta)));
 
   const evalSpan = (i: number, u: number): Result<Tuple3, ModelingError> => {
-    const p0 = control(i - 1);
-    const p1 = control(i);
-    const p2 = control(i + 1);
-    const p3 = control(i + 2);
-    const t1 = Math.sqrt(length(sub(p1, p0)));
-    const t2 = t1 + Math.sqrt(length(sub(p2, p1)));
-    const t3 = t2 + Math.sqrt(length(sub(p3, p2)));
-    if (t1 === 0 || t2 === t1 || t3 === t2) {
+    const res = evalCatmullRomPoint(
+      control(i - 1),
+      control(i),
+      control(i + 1),
+      control(i + 2),
+      u,
+      parametrization,
+    );
+    if (!res.ok) {
       return degenerateGeometry('consecutive path points differ', {
         reason: 'zero-length-span',
         span: i,
         range: [i / spans, (i + 1) / spans],
       });
     }
-    if (u <= 0) return ok([...p1]);
-    if (u >= 1) return ok([...p2]);
-    const t = t1 + (t2 - t1) * u;
-    const a1 = lerp(p0, p1, 0, t1, t);
-    const a2 = lerp(p1, p2, t1, t2, t);
-    const a3 = lerp(p2, p3, t2, t3, t);
-    const b1 = lerp(a1, a2, 0, t2, t);
-    const b2 = lerp(a2, a3, t1, t3, t);
-    return ok(lerp(b1, b2, t1, t2, t));
+    return res;
   };
 
   if (segments !== undefined) {
@@ -594,34 +672,10 @@ function catmullRomTable(
     const params: number[] = [];
     for (let i = 0; i < spans; i++) {
       const last = !closed && i === spans - 1 ? segments : segments - 1;
-      const p0 = control(i - 1);
-      const p1 = control(i);
-      const p2 = control(i + 1);
-      const p3 = control(i + 2);
-      const t1 = Math.sqrt(length(sub(p1, p0)));
-      const t2 = t1 + Math.sqrt(length(sub(p2, p1)));
-      const t3 = t2 + Math.sqrt(length(sub(p3, p2)));
-      if (t1 === 0 || t2 === t1 || t3 === t2) {
-        return degenerateGeometry('consecutive path points differ', {
-          reason: 'zero-length-span',
-          span: i,
-          range: [i / spans, (i + 1) / spans],
-        });
-      }
       for (let k = 0; k <= last; k++) {
-        if (k === 0) {
-          out.push([...p1]);
-        } else if (k === segments) {
-          out.push([...p2]);
-        } else {
-          const t = t1 + ((t2 - t1) * k) / segments;
-          const a1 = lerp(p0, p1, 0, t1, t);
-          const a2 = lerp(p1, p2, t1, t2, t);
-          const a3 = lerp(p2, p3, t2, t3, t);
-          const b1 = lerp(a1, a2, 0, t2, t);
-          const b2 = lerp(a2, a3, t1, t3, t);
-          out.push(lerp(b1, b2, t1, t2, t));
-        }
+        const pt = evalSpan(i, k / segments);
+        if (!pt.ok) return pt;
+        out.push(pt.value);
         params.push((i + k / segments) / spans);
       }
     }
@@ -741,6 +795,7 @@ function sampleCatmullRomSpec(
     closed,
     useTolerance ? undefined : spec.segments,
     spec.tolerance ?? tolerance,
+    spec.parametrization ?? 'centripetal',
   );
 }
 
@@ -822,7 +877,9 @@ function sampleHelixSpec(
   const perTurn = resolveSegments(
     'segments',
     spec.segments,
-    spec.tolerance ?? (preferTolerance ? tolerance : undefined),
+    spec.segments === undefined
+      ? (spec.tolerance ?? (preferTolerance ? tolerance : undefined))
+      : spec.tolerance,
     spec.radius,
     3,
   );
@@ -1950,7 +2007,13 @@ export const path = {
     bend === undefined ? { kind: 'polyline', points } : { kind: 'polyline', points, bend },
   catmullRom: (
     points: readonly Tuple3[],
-    segmentsOrOptions?: number | { readonly segments?: number; readonly tolerance?: number },
+    segmentsOrOptions?:
+      | number
+      | {
+          readonly segments?: number;
+          readonly tolerance?: number;
+          readonly parametrization?: CatmullRomParametrization;
+        },
   ): PathSpec => {
     if (typeof segmentsOrOptions === 'number') {
       return { kind: 'catmullRom', points, segments: segmentsOrOptions };
@@ -1964,6 +2027,9 @@ export const path = {
       ...(segmentsOrOptions?.tolerance === undefined
         ? {}
         : { tolerance: segmentsOrOptions.tolerance }),
+      ...(segmentsOrOptions?.parametrization === undefined
+        ? {}
+        : { parametrization: segmentsOrOptions.parametrization }),
     };
   },
   arc: (options: Omit<Extract<PathSpec, { kind: 'arc' }>, 'kind'>): PathSpec => ({

@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
+import { createDynamicGiKernelFeature } from '@forgeax/engine-shader/feature-dynamic-gi';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/feature-hzb';
 import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
   packKernelMeshChannels,
   packKernelMeshVertices,
-} from '@forgeax/engine-shader/kernel-srp';
-import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
-import { createLumenHwrtKernelFeature } from '@forgeax/engine-shader/srp-lumen-hwrt';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder, TEXTURE_FORMAT_RGBA8_UNORM } from '../command-stream.js';
 import {
@@ -25,12 +25,12 @@ import { deferredPipelinePlugin } from '../plugins/deferred-pipeline.js';
 import { hzbPlugin } from '../plugins/hzb.js';
 import { waterSlwPlugin } from '../plugins/water-slw.js';
 import { LAYOUT_FAMILY_SCENE_4BGL } from '../pso-key.js';
-import { createDeferredKernelPipeline } from '../srp/deferred.js';
+import { createDeferredKernelPipeline } from '../render-paths/deferred.js';
 import {
   createKernelWaterSlwShaders,
   createKernelWaterSlwTileBuffers,
   WATER_SLW_COMPOSITE_BLEND_STATE,
-} from '../srp/stages/targets.js';
+} from '../render-paths/stages/targets.js';
 
 function loadAuthoritativeWaterSlwSources() {
   const shaderDir = new URL('../../../shader/src/', import.meta.url);
@@ -251,18 +251,18 @@ function measureRoiRgb(
 }
 
 describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classify / HZB SSR / Reflection Composite', () => {
-  it('compiles UE 5.8 Deferred SLW pass sequence (Compact & Full, Above & Underwater, Post-SLW HZB refresh)', () => {
+  it('compiles Deferred SLW pass sequence (Compact & Full, Above & Underwater, Post-SLW HZB refresh)', () => {
     let nextShader = 1;
     let nextBuf = 1;
     let nextTex = 1;
     let nextSmp = 1;
     const registeredShaders: Parameters<
-      import('@forgeax/engine-shader/kernel-srp').KernelAssetApi['registerShaderProgram']
+      import('@forgeax/engine-shader/kernel-frame').KernelAssetApi['registerShaderProgram']
     >[0][] = [];
     const mockAssets = {
       registerShaderProgram(
         desc: Parameters<
-          import('@forgeax/engine-shader/kernel-srp').KernelAssetApi['registerShaderProgram']
+          import('@forgeax/engine-shader/kernel-frame').KernelAssetApi['registerShaderProgram']
         >[0],
       ) {
         registeredShaders.push(desc);
@@ -281,7 +281,7 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
         return ok(nextSmp++ as SamplerId);
       },
       destroySampler() {},
-    } as unknown as import('@forgeax/engine-shader/kernel-srp').KernelAssetApi;
+    } as unknown as import('@forgeax/engine-shader/kernel-frame').KernelAssetApi;
 
     const s = loadAuthoritativeWaterSlwSources();
     const slwShaders = createKernelWaterSlwShaders(mockAssets, 'rgba16float', {
@@ -294,7 +294,7 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
     const slwBuffers = createKernelWaterSlwTileBuffers(mockAssets, 256).unwrap();
     const hzbShaders = createKernelDepthPyramidShaders(mockAssets, true).unwrap();
 
-    // Verify UE 5.8 TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha> on composite shaders
+    // Verify TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha> on composite shaders
     const compCompact = registeredShaders.find(
       (s) => s.label === 'water-slw.reflection-composite-compact',
     );
@@ -654,7 +654,7 @@ describe('RT-U01-B3: Opaque SLW BasePass + Deferred Water GBuffer / Tile Classif
       const gbufHelpers =
         sources.tileClassifyWgsl?.slice(
           0,
-          sources.tileClassifyWgsl.indexOf('// UE 5.8 SingleLayerWaterComposite'),
+          sources.tileClassifyWgsl.indexOf('// 8x8 Single-Layer Water GBuffer tile classification'),
         ) ?? '';
 
       // Forward SLW shader (1 color target, opaque depth write)
@@ -996,8 +996,8 @@ fn fs_main(in: VsOut) -> SlwFullOut {
       expect(rotPos90.r - rotPos90.b).toBeGreaterThan(25);
       expect(rotNeg90.b - rotNeg90.r).toBeGreaterThan(25);
 
-      // Verify Deferred SLW x UE 5.9 Lumen HWRT SLW reflections (#6401) when native ray query is supported
-      const lumen = createLumenHwrtKernelFeature(session.kernel.assets, {
+      // Verify Deferred SLW x DynamicGi HWRT SLW reflections (#6401) when native ray query is supported
+      const dynamicGi = createDynamicGiKernelFeature(session.kernel.assets, {
         historyPool,
         giEnabled: true,
         mode: 'screen-probe',
@@ -1011,8 +1011,8 @@ fn fs_main(in: VsOut) -> SlwFullOut {
         skyIntensity: 0,
       });
       const caps = session.kernel.getThreadStats();
-      if (lumen.ok && caps.ok && caps.value.rayQuery) {
-        expect(renderer.registerFeature(lumen.value.feature).ok).toBe(true);
+      if (dynamicGi.ok && caps.ok && caps.value.rayQuery) {
+        expect(renderer.registerFeature(dynamicGi.value.feature).ok).toBe(true);
         renderer.ensureMesh({ key: 'emerald-roof', ...createBoxMesh(12.0, 0.2, 12.0) }).unwrap();
         renderer
           .ensureMaterial({
@@ -1023,9 +1023,9 @@ fn fs_main(in: VsOut) -> SlwFullOut {
             roughness: 0.9,
           })
           .unwrap();
-        const renderDeferredLumenWater = (reflOn: boolean, useCompact: boolean) => {
-          lumen.value.setParams({ reflectionsEnabled: reflOn });
-          lumen.value.resetHistory();
+        const renderDeferredDynamicGiWater = (reflOn: boolean, useCompact: boolean) => {
+          dynamicGi.value.setParams({ reflectionsEnabled: reflOn });
+          dynamicGi.value.resetHistory();
           const f = {
             width,
             height,
@@ -1073,24 +1073,24 @@ fn fs_main(in: VsOut) -> SlwFullOut {
           };
         };
         for (const useCompact of [true, false]) {
-          const lumenOff = renderDeferredLumenWater(false, useCompact);
-          const lumenOn = renderDeferredLumenWater(true, useCompact);
-          expect(lumenOn.passes).toContain('water-reflection-composite');
-          expect(lumenOn.passes).toContain('lumen-hwrt.slw.unpack-water-gbuffer');
-          expect(lumenOn.passes).not.toContain('lumen-hwrt.slw.prepass');
-          expect(lumenOn.passes).not.toContain('lumen-hwrt.slw.copy-depth');
-          expect(lumenOn.passes).not.toContain('water-ssr-trace');
+          const dynamicGiOff = renderDeferredDynamicGiWater(false, useCompact);
+          const dynamicGiOn = renderDeferredDynamicGiWater(true, useCompact);
+          expect(dynamicGiOn.passes).toContain('water-reflection-composite');
+          expect(dynamicGiOn.passes).toContain('dynamic-gi.slw.unpack-water-gbuffer');
+          expect(dynamicGiOn.passes).not.toContain('dynamic-gi.slw.prepass');
+          expect(dynamicGiOn.passes).not.toContain('dynamic-gi.slw.copy-depth');
+          expect(dynamicGiOn.passes).not.toContain('water-ssr-trace');
           // Even with reflections off, water-slw-inner-color must draw its teal surface
-          // (0.02, 0.08, 0.14) into targets.currentColor after lumen-hwrt.composite swaps it.
-          expect(lumenOff.waterRoi.b).toBeGreaterThan(lumenOff.waterRoi.r * 1.5);
-          // With Lumen HWRT SLW reflections enabled, the bright [0, 14, 1] emerald roof reflects
+          // (0.02, 0.08, 0.14) into targets.currentColor after dynamic-gi.composite swaps it.
+          expect(dynamicGiOff.waterRoi.b).toBeGreaterThan(dynamicGiOff.waterRoi.r * 1.5);
+          // With DynamicGi HWRT SLW reflections enabled, the bright [0, 14, 1] emerald roof reflects
           // strongly into green (ACES Filmic highlight rolloff keeps g > 1.35*r and g > 1.15*b).
-          expect(lumenOn.waterRoi.g - lumenOff.waterRoi.g).toBeGreaterThan(50);
-          expect(lumenOn.waterRoi.g).toBeGreaterThan(lumenOn.waterRoi.r * 1.35);
-          expect(lumenOn.waterRoi.g).toBeGreaterThan(lumenOn.waterRoi.b * 1.15);
+          expect(dynamicGiOn.waterRoi.g - dynamicGiOff.waterRoi.g).toBeGreaterThan(50);
+          expect(dynamicGiOn.waterRoi.g).toBeGreaterThan(dynamicGiOn.waterRoi.r * 1.35);
+          expect(dynamicGiOn.waterRoi.g).toBeGreaterThan(dynamicGiOn.waterRoi.b * 1.15);
         }
 
-        // Regression: scaled internal resolution (e.g. TSR 50%, renderScale = 0.5) must match
+        // Regression: scaled internal resolution (e.g. TemporalUpscaler 50%, renderScale = 0.5) must match
         // opaqueDepthSnapshot against resolveRenderScaledExtent(width, height, renderScale) so
         // standard-opaque-depth-snapshot populates slwOpaqueRawDepthTexture instead of skipping.
         const scaledWidth = 128;
@@ -1137,7 +1137,7 @@ fn fs_main(in: VsOut) -> SlwFullOut {
           })
           .unwrap();
         expect(renderer.getExecutedPassNames()).toContain('standard-opaque-depth-snapshot');
-        lumen.value.dispose();
+        dynamicGi.value.dispose();
       }
       historyPool.dispose();
     } finally {

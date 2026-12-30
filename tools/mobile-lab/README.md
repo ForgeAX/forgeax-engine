@@ -55,17 +55,15 @@ node tools/mobile-lab/cli.mjs compare --base <batchA> --candidate <batchB> --jso
 - `runner/batch-runner.mjs` -- 12-cell (`4 devices x 3 primary hosts`) + supplementary cross-device parallel / per-device serial scheduler with preemption-safe `resume` and drift validation.
 - `analysis/report.mjs` -- Machine-queryable JSON and self-contained filterable HTML matrix + SVG frame-interval distribution charts.
 
-## Device defaults and UE coverage
+## Device defaults and scalability tier coverage
 
-The comparison uses the UE 5.9 source snapshot `3eff67728`. See
-`Engine/Source/Runtime/Engine/Private/Scalability.cpp` (group definitions and
-`SetQualityLevels`), `Engine/Config/BaseScalability.ini`, and
-`Engine/Config/Android/AndroidScalability.ini`. UE binds groups through device
-profiles and Android matching rules (`BaseDeviceProfiles.ini`, Android_Low/Mid/High).
-Memory buckets live in `Android/AndroidEngine.ini`. See also the
-[Android device profile guide](https://dev.epicgames.com/documentation/unreal-engine/customizing-device-profiles-and-scalability-in-unreal-engine-projects-for-android).
+ForgeAX organizes mobile hardware defaults through quality-tier scalability
+profiles (`mobile-low`, `mobile-medium`, `mobile-high`, and desktop tiers) and
+explicit GPU-family rules in `packages/render/src/device/mobile-device-policy.ts`.
+Each quality domain below tracks the ForgeAX consumer, current gap, and
+real-device verification contract.
 
-| UE control | ForgeAX consumer or gap | Verification |
+| Scalability domain | ForgeAX consumer or gap | Verification |
 | --- | --- | --- |
 | Resolution | Display scene scale and optional maximum short side | Check internal size and preserve HUD, touches and explicit targets |
 | View distance | No general group. Start with authored cosmetic LOD and cull ranges | Keep interactive and shadow-casting geometry correct |

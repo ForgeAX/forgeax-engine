@@ -38,7 +38,7 @@ fn compactSubsurfaceCustomData(subsurface : vec4<f32>, profiles : array<vec4<u32
   let radius = encoded & 0x00ffffffu;
   for (var index = 0u; index < 16u; index += 1u) {
     if (profiles[index >> 2u][index & 3u] == radius) {
-      // UE non-Substrate Subsurface Profile: R = profile ID, G/B = 0, A = weight.
+      // non-Substrate Subsurface Profile: R = profile ID, G/B = 0, A = weight.
       return (encoded & 0xff000000u) | (index + 1u);
     }
   }
@@ -59,7 +59,7 @@ fn encodeStandardGBuffer(normal : vec3<f32>, receiverNormal : vec3<f32>, roughne
   let subsurfaceProfile = encodeStandardSubsurfaceRadius(subsurface);
   let subsurfaceActive = standardSubsurfaceActive(subsurfaceProfile);
   let hasDiffuseTransmission = diffuseTransmission.a > 0.0;
-  // One custom-data word per pixel, as in Unreal: a subsurface profile wins.
+  // One custom-data word per pixel, as in standard: a subsurface profile wins.
   let transmits = hasDiffuseTransmission && !subsurfaceActive;
   let transmissionFactor = u32(round(saturate(diffuseTransmission.a) * 255.0));
   output.normal_roughness.y |= STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT |
@@ -91,7 +91,7 @@ struct StandardGBufferPassOutput {
 fn encodeCompactStandardGBuffer(normal : vec3<f32>, roughness : f32, baseColor : vec3<f32>,
   metallic : f32, dielectricF0 : f32, ao : f32, emissive : vec3<f32>, opacity : f32, receiver : vec4<u32>, customData : u32, objectFlags : u32, model : u32, diffuseTransmission : vec4<f32>) -> CompactGBufferOutput {
   let words = encodeCompactGBuffer(normal, metallic, dielectricF0, roughness, baseColor, ao, model, objectFlags);
-  // Unreal Two-Sided Foliage: GBuffer D carries the transmission colour and opacity.
+  // standard Two-Sided Foliage: GBuffer D carries the transmission colour and opacity.
   let d = select(customData, encodeStandardDiffuseTransmission(diffuseTransmission, true), (model & 15u) == COMPACT_TWO_SIDED_FOLIAGE);
   return CompactGBufferOutput(vec4<f32>(emissive, opacity), words.x, words.y, words.z, d, receiver, vec4<u32>(0u));
 }

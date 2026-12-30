@@ -14,6 +14,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   cleanFlagsFor,
+  cleanSkipsSubmodulesFor,
   didCreateStash,
   findOrphanSubmoduleDirs,
   formatStepReport,
@@ -21,6 +22,7 @@ import {
   parseSubmoduleStatusPaths,
   resolveCommand,
   type StepResult,
+  setupBuildCommandFor,
   stashPopArgsForRef,
   submoduleUpdateAllArgs,
   submoduleUpdateArgs,
@@ -28,6 +30,7 @@ import {
   updateShouldStash,
   updateStashMessage,
 } from '../fx.ts';
+import { isExpandedSourceRepository } from '../lib/source-repository.mjs';
 
 const ROOT = resolve(__dirname, '..', '..');
 // formatStepReport honours NO_COLOR; set it so table assertions see plain text
@@ -265,5 +268,15 @@ describe('troubleshootHints', () => {
   it('emits a stash-pop hint on a failed stash restore', () => {
     const hints = troubleshootHints([{ scope: 'root', name: 'stash-pop', result: 'failed' }]);
     expect(hints.some((h) => h.includes('git stash'))).toBe(true);
+  });
+});
+
+describe('expanded source repository routing', () => {
+  it('selects build:engine and skips submodule clean for both public-distribution and standalone-repository markers', () => {
+    expect(setupBuildCommandFor(true)).toBe('build:engine');
+    expect(setupBuildCommandFor(false)).toBe('build');
+    expect(cleanSkipsSubmodulesFor(true)).toBe(true);
+    expect(cleanSkipsSubmodulesFor(false)).toBe(false);
+    expect(typeof isExpandedSourceRepository).toBe('function');
   });
 });

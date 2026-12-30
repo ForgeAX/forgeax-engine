@@ -1,5 +1,4 @@
-// Pure 1:1 SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up substep uniform layout for
-//  shallow-water body solver (SimStage[3..10]) & AShallowWaterRiver.
+// SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up substep uniform layout for the shallow-water solver and river bake.
 const SW_MAX_COLLIDERS: u32 = 12u;
 const SW_MAX_IMPACTS: u32 = 16u;
 const SW_MAX_SOURCES: u32 = 8u;
@@ -7,7 +6,7 @@ const SW_MAX_SOURCES: u32 = 8u;
 struct FluidStepUniforms {
   // xy = current grid center in world XZ (m), zw = grid extent in world XZ (m)
   grid: vec4<f32>,
-  // xy = previous grid center in world XZ (m), zw = MovingWindow_ShiftGrids unit-space shift (newCenter - prevCenter) / extent
+  // xy = previous grid center in world XZ (m), zw = moving-window unit-space shift (newCenter - prevCenter) / extent
   prevGridAndShift: vec4<f32>,
   // x = SimDt (s), y = dx (m), z = DtOverDx (s/m), w = Gravity (9.80 m/s^2)
   simCore: vec4<f32>,
@@ -35,11 +34,11 @@ struct FluidStepUniforms {
   // [4*i+2] = (quatX, quatY, quatZ, quatW)
   // [4*i+3] = (velX, velY, velZ, reserved)
   colliders: array<vec4<f32>, 48>,
-  // 16 NDC impacts / impulse spheres * 2 vec4:
+  // 16 transient impact / impulse spheres * 2 vec4:
   // [2*i+0] = (posX, posY, posZ, radiusM)
   // [2*i+1] = (velX, velY, velZ, foamBoost)
   impacts: array<vec4<f32>, 32>,
-  // 8 AShallowWaterRiver source/sink boxes * 3 vec4:
+  // 8 river bake source/sink boxes * 3 vec4:
   // [3*i+0] = (centerX, centerZ, halfWidthM, halfLengthM)
   // [3*i+1] = (cosYaw, sinYaw, kind_0source_1sink, depthM_or_drainKeep)
   // [3*i+2] = (velX, velZ, velMode_0none_1add_2set, reserved)

@@ -5,18 +5,18 @@ import type {
   ForwardDirectionalShadowRouteAShaders,
   ForwardScreenDataShaders,
   KernelDeferredSsrShaders,
-  KernelHdrpAoShaders,
+  KernelScreenAoShaders,
   KernelStandardCameraInput,
   KernelStandardFrameInput,
   KernelStandardLightInput,
   KernelUniformFallbackDraw,
   KernelViewUniform,
   OpaqueFogShaderCache,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   destroyShaderIdRecord,
   type KernelDepthPyramidShaders,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { TEXTURE_FORMAT_RGBA32_UINT, type TextureFormatCode } from '../dynamic-texture.js';
 import { err, type KernelError, ok, type Result } from '../errors.js';
 import type { DynamicTextureId, ShaderProgramId } from '../handles.js';
@@ -379,7 +379,7 @@ export function disposeStandardPassShaderCaches(args: {
   readonly forwardShadowPunctualShaders: Map<string, ShaderProgramId>;
   readonly deferredVisibleSurfaceShaders: Readonly<Record<string, ShaderProgramId>> | undefined;
   readonly deferredVisibleSurfaceSssShaders: Readonly<Record<string, ShaderProgramId>> | undefined;
-  readonly hdrpAoShaders: KernelHdrpAoShaders | undefined;
+  readonly screenAoShaders: KernelScreenAoShaders | undefined;
   readonly depthPyramidShaders: KernelDepthPyramidShaders | undefined;
   readonly deferredSsrShaders: KernelDeferredSsrShaders | undefined;
   readonly forwardRouteAShaders: ForwardDirectionalShadowRouteAShaders | undefined;
@@ -403,7 +403,7 @@ export function disposeStandardPassShaderCaches(args: {
       if (id !== 0) assets.destroyShaderProgram(id);
     }
   }
-  args.hdrpAoShaders?.dispose();
+  args.screenAoShaders?.dispose();
   if (args.depthPyramidShaders !== undefined) {
     if (args.depthPyramidShaders.dispose !== undefined) {
       args.depthPyramidShaders.dispose();

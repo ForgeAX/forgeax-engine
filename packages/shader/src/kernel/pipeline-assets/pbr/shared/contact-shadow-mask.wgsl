@@ -10,8 +10,6 @@ struct ContactShadowUniform {
 @group(0) @binding(0) var<uniform> u_cs: ContactShadowUniform;
 @group(0) @binding(1) var t_depth: texture_depth_2d;
 
-__FX_TPL_0__
-
 fn cs_linear_depth(d: f32, near: f32, far: f32, is_ortho: bool) -> f32 {
   if (is_ortho) {
     return far - d * (far - near);
@@ -74,8 +72,8 @@ fn directionalContactShadow(origin_px: vec2<i32>, idims: vec2<i32>, dims: vec2<f
   if (pixel_span < 1.5) {
     return 1.0;
   }
-  // UE 5.9.0 ShadowProjectionPixelShader.usf: dense 8-12 step contact march with spatial IGN
-  // (no raw per-frame temporal phase baked into pre-TSR SceneColor sampled by Lumen Reflections/GI),
+  //dense 8-12 step contact march with spatial IGN
+  // (no raw per-frame temporal phase baked into pre-TemporalUpscaler SceneColor sampled by DynamicGi Reflections/GI),
   // solid-occluder thickness with continuous depth falloff, and tail-only ray fadeout.
   let steps = clamp(ceil(pixel_span / 1.5), 8.0, 12.0);
   let jitter = fract(52.9829189 * fract(dot(vec2<f32>(origin_px), vec2<f32>(0.06711056, 0.00583715))));

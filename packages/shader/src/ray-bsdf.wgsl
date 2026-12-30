@@ -20,7 +20,7 @@ fn rayBsdfValue(surface: RayMaterialSurface, outgoing: vec3f, incoming: vec3f,
   let nv = dot(n, outgoing); let nl = dot(n, incoming);
   if (nv <= 0.0 || nl <= 0.0 || dot(surface.geometricNormal.xyz,outgoing)<=0.0 || dot(surface.geometricNormal.xyz,incoming)<=0.0) { return vec3f(0); }
   if (surface.status.y == RAY_BSDF_LAMBERT) { return surface.albedoOpacity.rgb / 3.14159265359; }
-  // Unreal BRDF.ush:24-31: N.H / V.H from dot products, no normalised half vector.
+  // Direct half-vector N.H / V.H from dot products without materializing H.
   let halfTerms = halfVectorTerms(nl, nv, dot(outgoing, incoming));
   return standardOpaqueBrdf(surface.albedoOpacity.rgb, surface.emissionMetallic.w,
     surface.normalRoughness.w * surface.normalRoughness.w, surface.f0Occlusion.xyz,

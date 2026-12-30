@@ -1,5 +1,5 @@
 //! GPU orthographic Card Capture (`kernel.sc.card_capture`) and persistent atlas copy
-//! (`kernel.sc.card_copy`, mirroring UE `LumenCardCopyPS`) for `WgpuKernelExecutor`.
+//! (`kernel.sc.card_copy`, SurfaceCacheCardCopy) for `WgpuKernelExecutor`.
 //!
 //! Runs inside `PHYS_PREPARE_SURFACE_CACHE` (`0x9d`) only when `surface_cache.pending_captures()`
 //! is non-empty (0 GPU passes on steady-state frames).
@@ -191,7 +191,7 @@ pub(crate) fn specialize_card_capture_wgsl_for_skinning(
     Some(out)
 }
 
-const LUMEN_CARD_COPY_WGSL: &str = r#"
+const SURFACE_CACHE_CARD_COPY_WGSL: &str = r#"
 struct CardCopyQuad {
   dst_ndc: vec4<f32>,    // [x0, y0, x1, y1] in NDC [-1, 1]
   src_px: vec4<f32>,     // [x0, y0, w, h] in capture atlas texels
@@ -315,10 +315,9 @@ fn fs_copy_lighting(in: VsOut) -> FsLightingOut {
 }
 "#;
 
-// UE 5.9.0 `ResampleLightingHistory` (`LumenSceneLighting.usf:735-859`): resamples previous
-// persistent direct & indirect atlases into transient `cap_direct` / `cap_indirect` before
-// overwriting the card's physical pages at a new mip resolution.
-const LUMEN_RESAMPLE_LIGHTING_WGSL: &str = r#"
+// SurfaceCacheCardResample: resamples previous persistent direct & indirect atlases into
+// transient `cap_direct` / `cap_indirect` before overwriting a card's physical pages at a new mip level.
+const SURFACE_CACHE_RESAMPLE_LIGHTING_WGSL: &str = r#"
 struct ResampleQuad {
   dst_ndc: vec4<f32>,
   card_uv_rect: vec4<f32>,
@@ -428,10 +427,10 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
-// UE 5.9.0 runtime compute BC7 (Albedo, mode 6 + p-bit fixes), BC5 (Normal, 2x BC4),
-// and BC6H (Emissive, unsigned mode 11 + [0, 65504] NaN guard) compressor
-// (`BCCompressionCommon.ush` with `BC_COMPRESSION_FIXES = 17`).
-const LUMEN_CARD_COMPRESS_BC_WGSL: &str = r#"
+// Runtime compute block compression for Surface Cache atlases: BC7 (Albedo, mode 6 with
+// per-endpoint p-bits), BC5 (Normal, two BC4 channels), and BC6H (Emissive, unsigned mode 11
+// with `[0, 65504]` half-float range clamping).
+const SURFACE_CACHE_CARD_COMPRESS_BC_WGSL: &str = r#"
 struct BcCompressParams {
   bounds: vec4<u32>, // x=min_bx, y=min_by, z=count_bx, w=count_by
 };
@@ -568,7 +567,7 @@ fn compress_bc7_mode6(texels: array<vec4<f32>, 16>) -> vec4<u32> {
   var lo = vec4<f32>(clamp(mean_rgb + axis * t_min, vec3<f32>(0.0), vec3<f32>(1.0)), select(a_max, a_min, at >= 0.0));
   var hi = vec4<f32>(clamp(mean_rgb + axis * t_max, vec3<f32>(0.0), vec3<f32>(1.0)), select(a_min, a_max, at >= 0.0));
 
-  // One least-squares refit pass (UE BCCompressBC7Fixed).
+  // One least-squares endpoint refit pass along the quantized 4-bit interpolation weights.
   let v0 = hi - lo;
   let l0 = dot(v0, v0);
   var aa = 0.0;
@@ -760,7 +759,7 @@ fn mul_mat4_col_major(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
 
 /// Computes the exact Reverse-Z orthographic `(view_mat, view_proj, cam_pos)` for one card page.
 ///
-/// Convention matches `sample_lumen_mesh_cards` and UE `LumenSceneCardCapture`:
+/// Convention matches WGSL Surface Cache card sampling and orthographic card capture:
 /// - Card camera sits at front face `C = world_origin + ez * world_axis_z`, looking along `-Z`.
 /// - `u = [min_u, max_u]` maps `x in [(2*min_u-1)*ex, (2*max_u-1)*ex]` -> NDC `[-1, +1]`.
 /// - `v = [min_v, max_v]` (top=0, bottom=1) maps `y in [(1-2*max_v)*ey, (1-2*min_v)*ey]` -> NDC `[-1, +1]`.
@@ -1013,7 +1012,7 @@ impl WgpuKernelExecutor {
         }
     }
 
-    /// Ensures the `LumenCardCopyPS` render pipeline and transient capture buffers are ready,
+    /// Ensures the `SurfaceCacheCardCopy` render pipeline and transient capture buffers are ready,
     /// then encodes `kernel.sc.card_capture` (512x512 Reverse-Z ortho MRT) followed by
     /// `kernel.sc.card_copy` (1:1 texel copy into persistent `sc_depth/albedo/normal/emissive`).
     pub(crate) fn encode_surface_cache_captures(
@@ -1135,7 +1134,7 @@ impl WgpuKernelExecutor {
         }
 
         // 2. Upload per-capture ViewUniforms (2048B stride), instance_rows (`u32[k] = scene_row`),
-        //    and `LumenCardCopyPS` quad descriptors, growing transient buffers when needed.
+        //    and `SurfaceCacheCardCopy` quad descriptors, growing transient buffers when needed.
         let view_stride = VIEW_UNIFORM_SLOT_STRIDE as usize;
         let mut view_bytes = vec![0u8; captures.len() * view_stride];
         let mut row_bytes = Vec::with_capacity(captures.len() * 4);
@@ -1488,9 +1487,9 @@ impl WgpuKernelExecutor {
             }
         }
 
-        // 4. Pass 1b: `kernel.sc.resample_lighting` (UE `ResampleLightingHistory`,
-        //    `LumenSceneLighting.usf:735-859`) — runs BEFORE persistent atlases are overwritten
-        //    so resolution reallocations & sparse hi-res upgrades preserve existing lighting!
+        // 4. Pass 1b: `kernel.sc.resample_lighting` (`SurfaceCacheCardResample`) — runs BEFORE
+        //    persistent atlases are overwritten so resolution reallocations & sparse hi-res
+        //    upgrades preserve existing lighting!
         if resample_quad_count > 0 {
             encode_resample_lighting_pass(encoder, atlases, resample_quad_count);
         }
@@ -1810,7 +1809,7 @@ fn ensure_copy_pipelines(device: &wgpu::Device, atlases: &mut SurfaceCacheAtlase
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kernel.sc.copy.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(LUMEN_CARD_COPY_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(SURFACE_CACHE_CARD_COPY_WGSL.into()),
     });
     let mk_target = |format: wgpu::TextureFormat| {
         Some(wgpu::ColorTargetState {
@@ -1942,7 +1941,7 @@ fn ensure_resample_pipeline(device: &wgpu::Device, atlases: &mut SurfaceCacheAtl
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kernel.sc.resample.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(LUMEN_RESAMPLE_LIGHTING_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(SURFACE_CACHE_RESAMPLE_LIGHTING_WGSL.into()),
     });
     let target = Some(wgpu::ColorTargetState {
         format: atlases.lighting_format,
@@ -2104,7 +2103,7 @@ fn ensure_bc_compress_pipeline(device: &wgpu::Device, atlases: &mut SurfaceCache
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kernel.sc.bc_compress.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(LUMEN_CARD_COMPRESS_BC_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(SURFACE_CACHE_CARD_COMPRESS_BC_WGSL.into()),
     });
     let pso = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("kernel.sc.bc_compress.pso"),

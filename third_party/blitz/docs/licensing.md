@@ -89,14 +89,12 @@ into an application's files can make those files subject to MPL. See
 - Audit bundled assets and native libraries separately. Cargo metadata does not
   describe system libraries, code downloaded by build scripts (for example the
   optional Skia backend), fonts, or application content.
-- The bundled Mozilla bullet font is outside the Cargo license check, as are the
-  MPL-licensed stylesheets in `blitz-dom/assets`. Preserve font notices and verify
-  provenance/licensing for redistributed font assets before release. The bundled
-  bullet font identifies Mozilla and Mats Palmgren but does not embed a license
-  notice. Mozilla's
-  [current font source](https://searchfox.org/firefox-main/source/layout/style/res/Mozilla_Bullet.bf)
-  declares the SIL Open Font License; confirm this covers the bundled version
-  and include its notices before redistributing it.
+- The bundled geometric bullet font (`packages/blitz-dom/assets/moz-bullet-font.otf`,
+  and its inline WOFF2 copy in `packages/blitz-dom/assets/default.css`) is
+  original geometric artwork dual-licensed under Apache-2.0 OR MIT, outside the
+  Cargo dependency graph. `packages/blitz-dom/assets/default.css` remains
+  MPL-2.0; preserve its license header and corresponding source access notice
+  before release.
 
 Strictly permissive-only use is **not** possible with the current Stylo-based
 stack. Commercial/proprietary use is supported by the reviewed Cargo licenses

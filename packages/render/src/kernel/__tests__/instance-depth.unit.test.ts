@@ -8,7 +8,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
   DynamicResolution,
   Instances,
@@ -20,7 +20,7 @@ import {
 import { KernelRenderHost } from '../kernel-render-host';
 
 it.skipIf(!isNativeRenderKernelAvailable())(
-  'only real instance members occlude the forward TSR background',
+  'only real instance members occlude the forward TemporalUpscaler background',
   async () => {
     const width = 160;
     const height = 90;
@@ -48,7 +48,7 @@ it.skipIf(!isNativeRenderKernelAvailable())(
               near: 0.1,
               far: 100,
               clearColor: [0, 0, 1, 1],
-              antialias: ANTIALIAS_TSR,
+              antialias: ANTIALIAS_TEMPORAL_UPSCALER,
               tonemap: TONEMAP_NONE,
             },
           },
@@ -106,7 +106,7 @@ it.skipIf(!isNativeRenderKernelAvailable())(
             'standard-depth-velocity',
             'standard-forward-opaque',
             'standard-gbuffer',
-            'tsr-reconstruct',
+            'temporal-upscaler-reconstruct',
           ]),
         );
       }

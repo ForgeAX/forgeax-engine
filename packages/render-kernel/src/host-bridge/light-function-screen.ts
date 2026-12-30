@@ -1,8 +1,8 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import {
   applyPassViewportScissor,
   prepareScene4BglBindings,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { ok } from '../errors.js';
 import type { KernelRenderFeature } from '../graph/types.js';
 import type { BindingSetId, ShaderProgramId, TextureId } from '../handles.js';
@@ -10,7 +10,7 @@ import {
   type DeferredLightFunctionContext,
   LIGHT_FUNCTION_SCREEN_CONTEXT_META_KEY,
   LIGHT_FUNCTION_SCREEN_FEATURE,
-} from '../srp/deferred.js';
+} from '../render-paths/deferred.js';
 import {
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
@@ -29,7 +29,7 @@ export const LIGHT_FUNCTION_DEFERRED_LIGHTING_PASS_PREFIX = 'standard-deferred-l
 /** Uniform float count for `LightFunctionScreenUniforms` (176 bytes = 44 floats). */
 export const LIGHT_FUNCTION_SCREEN_UBO_FLOATS = 44;
 
-/** UE 5.9 `LightFunctionRendering.cpp` default fade-resolution CVar values. */
+/** default fade-resolution CVar values. */
 export const LIGHT_FUNCTION_SHADOW_MIN_RESOLUTION = 32;
 export const LIGHT_FUNCTION_SHADOW_FADE_RESOLUTION = 64;
 export const LIGHT_FUNCTION_SHADOW_TEXELS_PER_PIXEL = 1.27324;
@@ -64,9 +64,9 @@ function resolveProjectionAxisScale(
 }
 
 /**
- * Compute UE 5.9 `GetLightFunctionFadeFraction(View, LightBounds)` (`LightFunctionRendering.cpp:207-236`).
+ * Compute `GetLightFunctionFadeFraction(View, LightBounds)`.
  * Projects the light's bounding sphere onto the view and fades smoothly between
- * `r.Shadow.FadeResolution` (64) and `r.Shadow.MinResolution` (32) using `r.Shadow.TexelsPerPixel` (1.27324).
+ * config parameter (64) and config parameter (32) using config parameter (1.27324).
  */
 export function computeLightFunctionFadeFraction(
   viewProj: ArrayLike<number>,
@@ -90,7 +90,7 @@ export function computeLightFunctionFadeFraction(
     readElement(viewProj, 15, 1);
   const p00 = resolveProjectionAxisScale(viewProj, proj, 0, 0, 0);
   const p11 = resolveProjectionAxisScale(viewProj, proj, 5, 1, 1);
-  // UE clamps ScreenPosition.W against 1.0 cm (0.01 m in ForgeaX meters).
+  // clamps ScreenPosition.W against 1.0 cm (0.01 m in ForgeaX meters).
   const safeW = Math.max(w, 0.01);
   const screenRadius =
     (Math.max(viewportWidth * 0.5 * p00, viewportHeight * 0.5 * p11) * boundsRadius) / safeW;
@@ -158,7 +158,7 @@ function projectBoundingCubeToNdc(
 
 /**
  * Compute a conservative screen-space scissor rectangle for a light's world bounding sphere
- * (UE 5.9 `LightFunctionRendering.cpp:365` `SetScissorRect`).
+ * (`SetScissorRect`).
  * Returns `{ x: 0, y: 0, width: 0, height: 0 }` when strictly outside the viewport.
  */
 export function computeLightScreenScissor(
@@ -341,7 +341,7 @@ export interface ScreenLightFunctionState {
 }
 
 /**
- * Create the `KernelRenderFeature` that runs UE 5.9 Path A full-resolution screen-space
+ * Create the `KernelRenderFeature` that runs Path A full-resolution screen-space
  * Light Function evaluation + additive single-light Deferred lighting right after
  * `standard-deferred-lighting`.
  */

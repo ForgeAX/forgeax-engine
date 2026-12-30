@@ -831,9 +831,8 @@ export function perspectiveNO(
  * out = reversed-Z perspective projection (**WebGPU [0, 1] NDC, near→1 far→0**). Returns out.
  *
  * Precision gain: matches the float dense region ([0, 0.01]) to the slowly-varying far end of 1/z.
- * Under the standard test conditions `near=0.1, far=10000`, NVIDIA reports a reversed-Z + float32
- * depth error rate of 0% (vs. high error rate for the standard mapping). See
- * `.forgeax-harness/knowledge-base/wiki/reversed-z-projection.md` §5.
+ * Under the standard test conditions `near=0.1, far=10000`, reversed-Z with float32 depth
+ * eliminates near-zero precision loss compared with standard depth mapping (Reed, 2015).
  *
  * GPU-side companion switches (5 places must be flipped together):
  *   1. depthCompare: 'greater' (vs 'less')

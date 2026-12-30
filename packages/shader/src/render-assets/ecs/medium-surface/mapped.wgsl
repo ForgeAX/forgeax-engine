@@ -1,6 +1,6 @@
-struct __FX_RTPL_0__ {
-__FX_RTPL_1__
+struct DYN_STRUCT_NAME {
+DYN_STRUCT_FIELDS
 };
-fn read___FX_RTPL_2__(_idx: u32) -> __FX_RTPL_3__ {
-  return __FX_RTPL_4__(__FX_RTPL_5__);
+fn DYN_READ_FN(_idx: u32) -> DYN_STRUCT_NAME {
+  return DYN_STRUCT_NAME(DYN_ZERO_ARGS);
 }

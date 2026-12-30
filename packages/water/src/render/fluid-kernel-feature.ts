@@ -1,12 +1,8 @@
-// Pure 1:1 SI-metric (m, m/s, m/s^2, s) & ForgeaX RH Y-up RenderGraph GPU shallow-water solver
-// shallow-water fluid simulation feature:
-//   (SimStage[3..12]: MovingWindow_ShiftGrids, Rigid SDF & NDC Particle Collisions, FlowVelocityForce,
-//    5x5 DistributeOverlapVolume, 3x3 ExtrapolateVelocities, Semi-Lagrangian MAC Bicubic AdvectWater &
-//    5-tap FoamSpread, 5x5 ExtrapolateHeight, Staggered MAC UpdateVelocity + Manning Riverbed Friction +
-//    0.999 Dissipation, UpdateDepth with DepthLimiter + Thin-Film Dissipation + Radial Absorption,
-//    ExtrapolateRenderHeight, ComputeNormals -> NormalRT = (Normal.x, Normal.z, Height_m, Foam) + VelocityRT)
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp (lines 467-667, 1293-1406)
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterRiverActor.cpp (lines 853-960: Bake)
+// SI-metric (m, m/s, m/s^2, s) & ForgeAX RH Y-up RenderGraph GPU shallow-water fluid solver:
+//   - Moving-window grid advection, rigid-body SDF & transient impact impulse injection
+//   - 5x5 overlap volume distribution, velocity extrapolation, semi-Lagrangian MAC bicubic advection
+//   - Foam spread, staggered MAC pressure/velocity integration with Manning bed friction
+//   - Depth limiter, thin-film dissipation, radial boundary sponge, normal/velocity field output, and river bake
 
 import type * as RK from '@forgeax/engine-render-kernel';
 import {
@@ -15,8 +11,9 @@ import {
   TEXTURE_FORMAT_RGBA32_FLOAT,
   type TextureFormatCode,
 } from '@forgeax/engine-render-kernel';
+import { composeWgslModules } from '@forgeax/engine-shader';
 import { SHALLOW_WATER_BODY_SIM_DEFAULTS } from '../fluid-simulation.js';
-import { expandWaterWgslTemplate, WATER_RENDER_WGSL_ASSETS } from '../shaders/embedded.js';
+import { WATER_RENDER_WGSL_ASSETS } from '../shaders/embedded.js';
 import { WATER_INFO_KERNEL_FEATURE, type WaterInfoPublished } from './water-info-kernel-feature.js';
 
 type BindingSetId = RK.BindingSetId;
@@ -48,7 +45,7 @@ const MAX_SHADER_SOURCES = 8;
 // 116 * vec4<f32> = 464 f32 = 1,856 bytes (16-byte aligned)
 const SUBSTEP_UNIFORM_FLOATS = 464;
 
-// 88 * vec4<f32> = 352 f32 = 1,408 bytes (16-byte aligned; includes SimStage[11] colliders & impacts)
+// 88 * vec4<f32> = 352 f32 = 1,408 bytes (16-byte aligned; includes render-height colliders & impacts)
 const FIELD_UNIFORM_FLOATS = 352;
 
 // Standard WebGPU GPUTextureUsage bitmask flags (WebGPU spec §24.1)
@@ -355,65 +352,63 @@ function buildFluidShaderSources(stateFormat: WaterFluidStateFormat): {
 } {
   const stepUniforms = WATER_RENDER_WGSL_ASSETS['fluid/step-uniforms'];
   const bedSampling = WATER_RENDER_WGSL_ASSETS['fluid/bed-sampling'];
-  const shallowCore = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/shallow-core'], [
-    bedSampling,
-  ]);
+  const shallowCore = WATER_RENDER_WGSL_ASSETS['fluid/shallow-core'];
   const fullscreenVs = WATER_RENDER_WGSL_ASSETS['fluid/fullscreen-vs'];
 
-  const computeSubstepWgsl = expandWaterWgslTemplate(
-    WATER_RENDER_WGSL_ASSETS['fluid/build-shallow-compute'],
-    [stepUniforms, stateFormat, shallowCore],
+  const computeSubstepWgsl = composeWgslModules(
+    [
+      stepUniforms,
+      bedSampling,
+      shallowCore,
+      WATER_RENDER_WGSL_ASSETS['fluid/build-shallow-compute'],
+    ],
+    { macros: { WATER_STORAGE_FORMAT: stateFormat } },
   );
-  const rasterSubstepWgsl = expandWaterWgslTemplate(
+  const rasterSubstepWgsl = composeWgslModules([
+    stepUniforms,
+    fullscreenVs,
+    bedSampling,
+    shallowCore,
     WATER_RENDER_WGSL_ASSETS['fluid/shallow-raster'],
-    [stepUniforms, fullscreenVs, shallowCore],
-  );
+  ]);
 
   const fieldStruct = WATER_RENDER_WGSL_ASSETS['fluid/field-struct'];
-  const fieldUniforms = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/field-uniforms'], [
-    fieldStruct,
-  ]);
-  const elevation = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/elevation'], [
-    bedSampling,
-  ]);
+  const elevation = WATER_RENDER_WGSL_ASSETS['fluid/elevation'];
   const fieldEval = WATER_RENDER_WGSL_ASSETS['fluid/field-eval'];
-  const fieldBody = `${elevation}\n\n${fieldEval}`;
 
-  const computeFieldWgsl = expandWaterWgslTemplate(
-    WATER_RENDER_WGSL_ASSETS['fluid/field-compute-expand-shader-template'],
-    [
-      expandWaterWgslTemplate(
-        WATER_RENDER_WGSL_ASSETS['fluid/field-compute-fluid-kernel-feature'],
-        [fieldUniforms, fieldBody, ''],
-      ),
-    ],
-  );
-  const rasterFieldWgsl = expandWaterWgslTemplate(
-    WATER_RENDER_WGSL_ASSETS['fluid/field-raster-fragment'],
-    [
-      expandWaterWgslTemplate(
-        WATER_RENDER_WGSL_ASSETS['fluid/field-raster-expand-shader-template'],
-        [fieldStruct, fullscreenVs, fieldBody],
-      ),
-      '',
-    ],
-  );
-
-  const bakeCore = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/bake-core'], [
+  const computeFieldWgsl = composeWgslModules([
+    fieldStruct,
+    WATER_RENDER_WGSL_ASSETS['fluid/field-uniforms'],
+    WATER_RENDER_WGSL_ASSETS['fluid/field-compute-fluid-kernel-feature'],
     bedSampling,
+    elevation,
+    fieldEval,
+    WATER_RENDER_WGSL_ASSETS['fluid/field-compute-expand-shader-template'],
   ]);
-  const computeBake16Wgsl = expandWaterWgslTemplate(
-    WATER_RENDER_WGSL_ASSETS['fluid/bake-compute'],
-    [fieldStruct, bakeCore, 'rgba16float'],
-  );
-  const computeBake32Wgsl = expandWaterWgslTemplate(
-    WATER_RENDER_WGSL_ASSETS['fluid/bake-compute'],
-    [fieldStruct, bakeCore, 'rgba32float'],
-  );
-  const rasterBakeWgsl = expandWaterWgslTemplate(WATER_RENDER_WGSL_ASSETS['fluid/bake-raster'], [
+  const rasterFieldWgsl = composeWgslModules([
+    fieldStruct,
+    WATER_RENDER_WGSL_ASSETS['fluid/field-raster-expand-shader-template'],
+    fullscreenVs,
+    bedSampling,
+    elevation,
+    fieldEval,
+    WATER_RENDER_WGSL_ASSETS['fluid/field-raster-fragment'],
+  ]);
+
+  const bakeCore = WATER_RENDER_WGSL_ASSETS['fluid/bake-core'];
+  const bakeCompute = WATER_RENDER_WGSL_ASSETS['fluid/bake-compute'];
+  const computeBake16Wgsl = composeWgslModules([fieldStruct, bedSampling, bakeCore, bakeCompute], {
+    macros: { WATER_STORAGE_FORMAT: 'rgba16float' },
+  });
+  const computeBake32Wgsl = composeWgslModules([fieldStruct, bedSampling, bakeCore, bakeCompute], {
+    macros: { WATER_STORAGE_FORMAT: 'rgba32float' },
+  });
+  const rasterBakeWgsl = composeWgslModules([
     fieldStruct,
     fullscreenVs,
+    bedSampling,
     bakeCore,
+    WATER_RENDER_WGSL_ASSETS['fluid/bake-raster'],
   ]);
 
   return {
@@ -1351,7 +1346,7 @@ export function createWaterFluidKernelFeature(
         subIdx < slot.scheduledSubsteps &&
         compiledShaders !== undefined;
 
-      // Pass A: stateA -> stateB (SimStage[3..7] PreSim + OverlapDistribute + Bicubic Advect + FoamSpread)
+      // Pass A: stateA -> stateB (pre-sim shift/collisions, overlap distribution, bicubic advection, foam spread)
       const passARes = addSingleSubstepStagePass(
         `${prefix}.sub${subIdx}.presim-advect`,
         stateATex,
@@ -1361,7 +1356,7 @@ export function createWaterFluidKernelFeature(
       );
       if (!passARes.ok) return passARes;
 
-      // Pass B: stateB -> stateA (SimStage[8..10] ExtrapolateHeight + MAC UpdateVelocity + UpdateDepth)
+      // Pass B: stateB -> stateA (height extrapolation, staggered MAC momentum update, depth integration)
       const passBRes = addSingleSubstepStagePass(
         `${prefix}.sub${subIdx}.momentum-depth`,
         stateBTex,

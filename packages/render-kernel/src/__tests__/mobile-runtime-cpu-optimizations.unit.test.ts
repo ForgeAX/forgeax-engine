@@ -3,13 +3,13 @@ import type {
   KernelStandardLightInput,
   KernelStandardPipelineFrame,
   KernelUniformFallbackDraw,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   ChangedShadowBoundsTracker,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Perspective,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ok } from '../errors.js';
 import { compileKernelRenderPipeline } from '../graph/builder.js';

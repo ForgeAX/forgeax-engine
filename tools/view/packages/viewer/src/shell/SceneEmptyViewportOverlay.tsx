@@ -14,7 +14,7 @@ import {
 } from '@forgeax/view-workspace-core/renderer-health';
 import { reopenWorkspaceProject } from '@forgeax/view-workspace-core/workspace-recovery';
 import { createWorkspaceStateReader } from '@forgeax/view-workspace-core/workspace-state';
-import { AlertTriangle, Check, Copy, FolderOpen, Play, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertTriangle, Check, Copy, FolderOpen, LoaderCircle, Play, RefreshCw, WifiOff } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from '../i18n';
@@ -22,6 +22,7 @@ import {
   deduplicateDiagnosticMessages,
   extractPreparationDiagnostic,
   formatPackSourceDiagnostic,
+  formatPreparationSourcePath,
   isWorkspaceProjectFailed,
   packDiagnosticTitleKey,
   resolveEffectiveHostConnection,
@@ -48,6 +49,115 @@ function resolveOverlayFailureSummary(
     ? failure.detail.reason
     : resolvedDiagnostic?.diagnosticMessage ?? resolvedDiagnostic?.message ?? failure?.hint ?? failure?.expected;
   return { failure, resolvedDiagnostic, failureDetail };
+}
+
+type OverlayMode = 'offline' | 'device-lost' | 'play-failed' | 'failed' | 'preparing' | 'empty' | 'none';
+
+const OVERLAY_TEST_IDS: Record<Exclude<OverlayMode, 'none'>, string> = {
+  offline: 'viewport-offline-overlay',
+  'device-lost': 'viewport-device-lost-overlay',
+  'play-failed': 'viewport-play-failed-overlay',
+  failed: 'scene-viewport-failed-overlay',
+  preparing: 'scene-viewport-preparing-overlay',
+  empty: 'scene-viewport-empty-overlay',
+};
+
+function hasActiveScenePreparation(workspace: WorkspaceState | null | undefined): boolean {
+  const prepProgress = workspace?.projectStatus?.preparation;
+  if (!prepProgress || prepProgress.operation === 'scene-connection') return false;
+  return !['ready', 'failed', 'cancelled'].includes(prepProgress.stage);
+}
+
+function resolveOverlayMode(input: {
+  isScenePage: boolean;
+  connected: boolean;
+  browserOnline: boolean;
+  hadConnected: boolean;
+  connectionPhase: string;
+  hasProjectRoot: boolean;
+  viewportHealthKind?: string;
+  failed: boolean;
+  projectPhase?: string;
+  hasActiveScene: boolean;
+  playRunning: boolean;
+  activePrep: boolean;
+}): OverlayMode {
+  if (!input.isScenePage) return 'none';
+  if (!input.connected) {
+    const showOffline =
+      !input.browserOnline || (input.connectionPhase === 'disconnected' && (input.hadConnected || input.hasProjectRoot));
+    return showOffline ? 'offline' : 'none';
+  }
+  if (input.viewportHealthKind === 'device-lost') return 'device-lost';
+  if (input.viewportHealthKind === 'play-failed') return 'play-failed';
+  if (!input.hasProjectRoot) return 'none';
+  if (input.failed) return 'failed';
+  if (input.hasActiveScene || input.playRunning) return 'none';
+  if (input.projectPhase === 'preparing' || input.projectPhase === 'starting' || input.activePrep) {
+    return 'preparing';
+  }
+  return input.projectPhase === 'running' ? 'empty' : 'none';
+}
+
+function usePreparationElapsed(showPreparing: boolean, startedAt: number | undefined, sessionId: string | undefined) {
+  const [prepNow, setPrepNow] = useState(Date.now);
+  useEffect(() => {
+    if (!showPreparing) return undefined;
+    setPrepNow(Date.now());
+    const timer = setInterval(() => setPrepNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [showPreparing, sessionId]);
+  return startedAt === undefined ? undefined : Math.max(0, Math.floor((prepNow - startedAt) / 1000));
+}
+
+function PreparingViewportContent({
+  workspace,
+  elapsed,
+  t,
+}: {
+  workspace: WorkspaceState | null | undefined;
+  elapsed: number | undefined;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const status = workspace?.projectStatus;
+  const progress = status?.preparation;
+  const task = progress?.active?.[0];
+  const stage = progress?.stage === 'ready' || progress?.operation === 'scene-connection' || (!progress && status?.phase === 'starting')
+    ? 'connecting'
+    : progress?.stage ?? 'preparing';
+  const title = t(`view.preparation.${stage}`);
+  const operation = progress?.operation ? t(`view.preparation.operation.${progress.operation}`) : t('view.preparation.waiting');
+  const ratio = task?.progress && task.progress.total > 0
+    ? Math.max(4, Math.min(100, Math.round((task.progress.completed / task.progress.total) * 100)))
+    : undefined;
+  const metaParts: string[] = [];
+  if (elapsed !== undefined) metaParts.push(t('view.preparation.elapsed', { seconds: elapsed }));
+  if (progress && progress.activeCount > 1) metaParts.push(t('view.preparation.active', { count: progress.activeCount }));
+  if (task?.progress) metaParts.push(t('view.preparation.variants', task.progress));
+
+  return (
+    <EmptyState
+      role="status"
+      icon={<LoaderCircle className="fx-icon fx-scene-viewport-overlay__spinner" aria-hidden />}
+      title={title}
+      description={(
+        <div className="fx-scene-viewport-overlay__preparing">
+          <div className="fx-scene-viewport-overlay__progress" aria-hidden="true">
+            <div
+              className={`fx-scene-viewport-overlay__progress-bar${ratio === undefined ? ' is-indeterminate' : ''}`}
+              style={ratio === undefined ? undefined : { width: `${ratio}%` }}
+            />
+          </div>
+          <span className="fx-scene-viewport-overlay__prep-meta" title={task?.source ?? operation}>
+            {task ? `${t(`view.preparation.task.${task.phase}`)} ${formatPreparationSourcePath(task.source)}` : operation}
+          </span>
+          {metaParts.length > 0 && (
+            <span className="fx-scene-viewport-overlay__prep-meta">{metaParts.join(' · ')}</span>
+          )}
+        </div>
+      )}
+    />
+  );
 }
 
 export function SceneEmptyViewportOverlay({
@@ -176,18 +286,31 @@ export function SceneEmptyViewportOverlay({
     Boolean(workspace?.workspaceTargetLost) || isWorkspaceProjectFailed(workspace)
   );
   const viewportHealth = extractWorkspaceViewportHealth(workspace, rendererHealth);
-  const showOffline = isScenePage && !connected && (
-    !browserOnline || (effectiveConnection.phase === 'disconnected' && (hadConnectedRef.current || Boolean(workspace?.project?.root)))
+  const overlayState = resolveOverlayMode({
+    isScenePage,
+    connected,
+    browserOnline,
+    hadConnected: hadConnectedRef.current,
+    connectionPhase: effectiveConnection.phase,
+    hasProjectRoot: Boolean(workspace?.project?.root),
+    viewportHealthKind: viewportHealth?.kind,
+    failed,
+    projectPhase,
+    hasActiveScene,
+    playRunning,
+    activePrep: hasActiveScenePreparation(workspace),
+  });
+  const showOffline = overlayState === 'offline';
+  const showDeviceLost = overlayState === 'device-lost';
+  const showPlayFailed = overlayState === 'play-failed';
+  const showFailed = overlayState === 'failed';
+  const showPreparing = overlayState === 'preparing';
+  const active = overlayState !== 'none';
+  const prepElapsed = usePreparationElapsed(
+    showPreparing,
+    workspace?.projectStatus?.preparation?.startedAt,
+    workspace?.projectStatus?.sessionId,
   );
-  const showDeviceLost = !showOffline && isScenePage && connected && viewportHealth?.kind === 'device-lost';
-  const showPlayFailed = !showOffline && !showDeviceLost && isScenePage && connected && viewportHealth?.kind === 'play-failed';
-  const showFailed = !showOffline && !showDeviceLost && !showPlayFailed && isScenePage && connected && Boolean(workspace?.project?.root) && failed;
-  const showEmptyGuidance = !showOffline && !showDeviceLost && !showPlayFailed && !showFailed && isScenePage && connected
-    && Boolean(workspace?.project?.root)
-    && projectPhase === 'running'
-    && !hasActiveScene
-    && !playRunning;
-  const active = showOffline || showDeviceLost || showPlayFailed || showFailed || showEmptyGuidance;
 
   useLayoutEffect(() => {
     if (!active || typeof document === 'undefined') {
@@ -330,25 +453,7 @@ export function SceneEmptyViewportOverlay({
     playButton?.click();
   };
 
-  const testId = showOffline
-    ? 'viewport-offline-overlay'
-    : showDeviceLost
-      ? 'viewport-device-lost-overlay'
-      : showPlayFailed
-        ? 'viewport-play-failed-overlay'
-        : showFailed
-          ? 'scene-viewport-failed-overlay'
-          : 'scene-viewport-empty-overlay';
-
-  const overlayState = showOffline
-    ? 'offline'
-    : showDeviceLost
-      ? 'device-lost'
-      : showPlayFailed
-        ? 'play-failed'
-        : showFailed
-          ? 'failed'
-          : 'empty';
+  const testId = OVERLAY_TEST_IDS[overlayState as Exclude<OverlayMode, 'none'>];
 
   return createPortal(
     <div
@@ -500,6 +605,8 @@ export function SceneEmptyViewportOverlay({
             </div>
           )}
         />
+      ) : showPreparing ? (
+        <PreparingViewportContent workspace={workspace} elapsed={prepElapsed} t={t} />
       ) : (
         <EmptyState
           icon={<Play className="fx-icon" aria-hidden />}

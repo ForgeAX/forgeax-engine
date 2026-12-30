@@ -1,8 +1,4 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
-__FX_TPL_2__
-
 struct ForwardContactView {
   worldViewProj : mat4x4<f32>,
   inverseViewProj : mat4x4<f32>,

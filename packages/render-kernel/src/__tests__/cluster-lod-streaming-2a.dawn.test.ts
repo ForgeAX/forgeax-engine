@@ -24,7 +24,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ClusterLodStreamingResidencyManager } from '@forgeax/engine-shader/kernel-srp';
+import { ClusterLodStreamingResidencyManager } from '@forgeax/engine-shader/feature-cluster-lod';
 import { describe, expect, it } from 'vitest';
 import {
   buildClusterLod,

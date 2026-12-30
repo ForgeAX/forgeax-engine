@@ -1,11 +1,11 @@
 // Single-pass zero-intermediate-allocation dense Float32Array static vertex packer and general
 // vertex-channel packing fallback for packGeometryStreams.
 
-import type { KernelPrimitiveTopology } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelPrimitiveTopology } from '@forgeax/engine-shader/kernel-frame';
 import {
   packKernelMeshChannels,
   packKernelSkinnedMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   extractAttributeChannel,
   extractLinearVertexColors,

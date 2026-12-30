@@ -8,17 +8,52 @@ import {
   srgbChannelToLinear,
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
-import { interleavedMesh, meshAttributeChannels } from './mesh-storage';
+import {
+  interleavedMesh,
+  meshAttributeChannels,
+  meshAttributeLayout,
+  meshAttributeWindow,
+} from './mesh-storage';
 import {
   deriveVertexCount,
   deriveVertexLayoutProjection,
   packInterleavedVertexAttributes,
+  packVertexAttributes,
 } from './vertex-attribute-layout';
+
+function packMeshWithColor(
+  mesh: MeshAsset,
+  attributes: VertexAttributeMap,
+  vertexCount: number,
+): Result<MeshAsset, AssetError> {
+  if (mesh.attributeStorage === 'static-streams') {
+    const packed = packVertexAttributes(attributes, vertexCount, 'static-streams');
+    if (!packed.ok) return packed;
+    const nextStorage: 'interleaved' | 'static-streams' =
+      packed.value.projection.streams !== undefined ? 'static-streams' : 'interleaved';
+    return ok({
+      ...mesh,
+      attributeStorage: nextStorage,
+      vertices: packed.value.vertices,
+      attributes: meshAttributeLayout(packed.value.projection),
+    });
+  }
+  const packed = packInterleavedVertexAttributes(attributes, vertexCount);
+  if (!packed.ok) return packed;
+  const result = {
+    ...mesh,
+    attributeStorage: undefined,
+    vertices: packed.value.vertices,
+    attributes,
+  };
+  return ok(mesh.attributeStorage === 'interleaved' ? interleavedMesh(result) : result);
+}
 
 /**
  * Return a copy of `mesh` whose every vertex carries one constant linear RGBA
- * `color`. The interleaved buffer is repacked from the canonical attribute map,
- * so layout, bounds and submeshes stay derived from the same source.
+ * `color`. The packed buffer is repacked from the canonical attribute map,
+ * preserving `'interleaved'` and `'static-streams'` storage modes so layout,
+ * bounds and submeshes stay derived from the same source.
  */
 export function withVertexColor(
   mesh: MeshAsset,
@@ -30,15 +65,7 @@ export function withVertexColor(
   const color = new Float32Array(Math.max(0, vertexCount) * 4);
   for (let vertex = 0; vertex < vertexCount; vertex++) color.set(rgbaLinear, vertex * 4);
   const attributes: VertexAttributeMap = { ...meshAttributeChannels(mesh), color };
-  const packed = packInterleavedVertexAttributes(attributes, vertexCount);
-  if (!packed.ok) return packed;
-  const result = {
-    ...mesh,
-    attributeStorage: undefined,
-    vertices: packed.value.vertices,
-    attributes,
-  };
-  return ok(mesh.attributeStorage === 'interleaved' ? interleavedMesh(result) : result);
+  return packMeshWithColor(mesh, attributes, vertexCount);
 }
 
 export interface WithVertexColorsOptions {
@@ -65,21 +92,21 @@ function colorsError(expected: string, vertexCount: number, actualLength: number
 /**
  * Return a copy of `mesh` with per-vertex colours, the equivalent of Three's
  * `geometry.setAttribute('color', ...)` + `vertexColors`. `colors` holds RGB
- * (3 floats) or RGBA (4 floats) per vertex; RGB gets alpha 1. The interleaved
- * buffer is repacked, so no separate `packInterleavedVertexAttributes` call is
- * needed. Values are linear by default; pass `{ space: 'srgb' }` for hex-like
- * sRGB values (alpha is never decoded).
+ * (3 floats) or RGBA (4 floats) per vertex; RGB gets alpha 1. Preserves
+ * `'interleaved'` and `'static-streams'` storage modes without requiring a
+ * separate repack call. Values are linear by default; pass `{ space: 'srgb' }`
+ * for hex-like sRGB values (alpha is never decoded).
  */
 export function withVertexColors(
   mesh: MeshAsset,
   colors: ArrayLike<number>,
   options: WithVertexColorsOptions = {},
 ): Result<MeshAsset, AssetError> {
-  const position =
-    mesh.attributeStorage === 'interleaved'
-      ? meshAttributeChannels(mesh).position
-      : mesh.attributes.position;
-  const vertexCount = position instanceof Float32Array ? position.length / 3 : 0;
+  const positionWindow = meshAttributeWindow(mesh, 'position');
+  const vertexCount =
+    positionWindow !== undefined && positionWindow.data instanceof Float32Array
+      ? positionWindow.count
+      : 0;
   const width = colors.length === vertexCount * 4 ? 4 : 3;
   if (!Number.isInteger(vertexCount) || colors.length !== vertexCount * width) {
     return err(
@@ -99,13 +126,5 @@ export function withVertexColors(
     color[vertex * 4 + 3] = width === 4 ? (colors[vertex * 4 + 3] as number) : 1;
   }
   const attributes: VertexAttributeMap = { ...meshAttributeChannels(mesh), color };
-  const packed = packInterleavedVertexAttributes(attributes, vertexCount);
-  if (!packed.ok) return packed;
-  const result = {
-    ...mesh,
-    attributeStorage: undefined,
-    vertices: packed.value.vertices,
-    attributes,
-  };
-  return ok(mesh.attributeStorage === 'interleaved' ? interleavedMesh(result) : result);
+  return packMeshWithColor(mesh, attributes, vertexCount);
 }

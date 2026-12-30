@@ -1,15 +1,15 @@
-//! Unreal Engine 5.8.1-aligned Lumen Surface Cache Cards manager for `kernel-wgpu`.
+//! Surface Cache Cards manager for `kernel-wgpu`.
 //!
 //! Owns:
-//! - Deterministic 6-axis AABB `MeshCards` generation (`SetCardsFromBounds` semantics) with full
-//!   32-bit `CardLookup[6]` bitmasks (`FLumenMeshCardsData` / `FLumenCardData` / `FLumenCardPageData`).
-//! - UE-exact two-tier `SurfaceCacheAllocator` (`128x128` physical pages + `8..64` sub-page bin
+//! - Deterministic 6-axis AABB `MeshCards` generation (`build_cards_from_bounds`) with full
+//!   32-bit `CardLookup[6]` bitmasks (`SurfaceCacheMeshCards` / `SurfaceCacheCard` / `SurfaceCachePage`).
+//! - Two-tier `SurfaceCacheAllocator` (`128x128` physical pages + `8..64` sub-page bin
 //!   allocator + LRU eviction when full).
-//! - UE-exact `VirtualPageSize = 127` interior `0.5 / 128` `CardUVRect` expansion and O(1) flattened
+//! - `VirtualPageSize = 127` interior `0.5 / 128` `CardUVRect` expansion and O(1) flattened
 //!   `PageTableBuffer` (`[u32; 2]` per virtual page).
 //! - Persistent `.rhitape` v7 traceable Surface Cache GPU buffers and 4 surface GBuffer atlases
-//!   (`sc_depth: r16float`, `sc_albedo: rgba8unorm`, `sc_normal: rg8unorm`,
-//!   `sc_emissive: rg11b10ufloat | rgba16float`).
+//!   (`sc_depth: r16float | r16unorm`, `sc_albedo: rgba8unorm | bc7`, `sc_normal: rg8unorm | bc5`,
+//!   `sc_emissive: rg11b10ufloat | rgba16float | bc6h`).
 
 use crate::executor::executor_types::{NativeMesh, SlotVec};
 use crate::executor::{create_traceable_buffer, create_traceable_texture, FrameBatchState};
@@ -37,33 +37,33 @@ pub const SC_MAX_ATLAS_SIZE: u32 = 4096;
 pub const SC_PHYSICAL_PAGE_SIZE: u32 = 128;
 pub const SC_VIRTUAL_PAGE_SIZE: u32 = 127;
 pub const SC_MIN_CARD_RESOLUTION: u32 = 8;
-/// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution = 4` (`LumenSceneRendering.cpp:233`).
+/// Minimum projected card resolution threshold for non-emissive card visibility (`4` texels).
 pub const SC_CARD_MIN_RESOLUTION: u32 = 4;
 pub const SC_MIN_RES_LEVEL: u32 = 3; // 2^3 = 8
 pub const SC_MAX_RES_LEVEL: u32 = 11; // 2^11 = 2048
 pub const SC_SUB_ALLOC_RES_LEVEL: u32 = 7; // 2^7 = 128
 pub const SC_CAPTURE_ATLAS_SIZE: u32 = 512;
-/// UE 5.9.0 `GLumenSceneCardCapturesPerFrame = 300` (`LumenSceneRendering.cpp:108`).
+/// Default per-frame cap on scheduled orthographic card page captures.
 pub const SC_DEFAULT_MAX_CAPTURES_PER_FRAME: u32 = 300;
-/// UE 5.9.0 `Lumen::NumDistanceBuckets = 16` (`Lumen.h:57`).
+/// Number of logarithmic SI-meter distance priority buckets for card allocation requests.
 pub const SC_NUM_DISTANCE_BUCKETS: usize = 16;
-/// UE 5.9.0 `MaxFramesSinceLastUsed = 2` for locked-mip eviction (`LumenSceneRendering.cpp:1194`).
+/// Minimum frames a locked-mip page must remain untouched before LRU eviction.
 pub const SC_LOCKED_EVICT_MAX_FRAMES_SINCE_LAST_USED: u64 = 2;
-/// UE 5.9.0 reallocation distance penalty `2500cm = 25m` (`LumenSceneRendering.cpp:1022`).
+/// Priority distance penalty in SI meters (`25.0 m`) placing reallocations behind newly visible cards.
 pub const SC_REALLOC_DISTANCE_PENALTY_M: f32 = 25.0;
-/// UE 5.9.0 `FLumenSurfaceCacheFeedback` GPU feedback constants (`LumenSurfaceCacheFeedback.cpp`).
+/// GPU Surface Cache feedback buffer dimensions and readback ring depth.
 pub const SC_FEEDBACK_RAW_MAX_ELEMENTS: usize = 16384;
 pub const SC_FEEDBACK_RAW_BYTES: u64 = ((2 + 2 * SC_FEEDBACK_RAW_MAX_ELEMENTS) * 4) as u64;
 pub const SC_FEEDBACK_UNIQUE_ELEMENTS: usize = 1024;
 pub const SC_FEEDBACK_COMPACTED_BYTES: u64 = ((1 + SC_FEEDBACK_UNIQUE_ELEMENTS) * 8) as u64;
 pub const SC_FEEDBACK_MAX_READBACK_BUFFERS: usize = 4;
-/// UE 5.9.0 `r.LumenScene.SurfaceCache.Feedback.MinPageHits = 16`.
+/// Minimum GPU hit count before a feedback entry triggers a hi-res page upgrade.
 pub const SC_FEEDBACK_MIN_PAGE_HITS: u32 = 16;
-/// UE 5.9.0 `r.LumenScene.SurfaceCache.Feedback.NumFramesToKeepUnusedPages = 256` (`MaxFramesSinceLastUsed = 256`).
+/// Frame retention window before an unused sparse hi-res page is reclaimed (`256` frames).
 pub const SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED: u64 = 256;
 pub const SC_INVALID_MESH_CARDS: u32 = 0xFFFF_FFFF;
 
-// UE 5.8.1 cm -> ForgeaX meter conversions (1 m = 100 cm).
+// Surface Cache spatial metrics in SI meters.
 pub const SC_CARD_Z_OFFSET_M: f32 = 0.05;
 pub const SC_CARD_SPLIT_Z_OFFSET_M: f32 = 0.025;
 pub const SC_CARD_MIN_EXTENT_M: f32 = 0.01;
@@ -72,28 +72,27 @@ pub const SC_TEXEL_DENSITY_SCALE: f32 = 100.0;
 pub const SC_MAX_TEXEL_DENSITY_PER_M: f32 = 20.0;
 pub const SC_MIN_VIEWER_DIST_M: f32 = 1.0;
 pub const SC_CARD_MAX_DIST_M: f32 = 200.0;
-/// UE 5.9.0 `LUMEN_MAX_VIEWS = 4` (`Lumen.h` / `LumenSceneRendering.cpp:3294`).
-pub const LUMEN_MAX_VIEWS: usize = 4;
-/// UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.GuardBandFraction = 0.02`.
+/// Maximum active views (1 primary + 3 additional) considered for multi-view card distance scoring.
+pub const SC_MAX_VIEWS: usize = 4;
+/// Guard-band fraction around clip-sphere shell transitions to prevent resolution ping-ponging.
 pub const SC_CARD_CLIP_SPHERE_GUARD_BAND_FRACTION: f32 = 0.02;
-/// UE 5.9.0 Far Field card max distance (`40000 cm = 400 m`) and texel density (`0.001 texels/cm = 0.1 texels/m`).
+/// Distant-layer (`FarField`) card maximum distance (`400.0 m`) and constant texel density (`0.1 texels/m`).
 pub const SC_FAR_FIELD_CARD_MAX_DIST_M: f32 = 400.0;
 pub const SC_FAR_FIELD_TEXEL_DENSITY_PER_M: f32 = 0.1;
 pub const SC_CARD_FLAG_FAR_FIELD: u32 = 1u32 << 25;
 
-/// UE 5.9.0 `BaseScalability.ini` Surface Cache scalability parameters
-/// (`LumenSceneRendering.cpp:161-263`).
+/// Runtime Surface Cache scalability parameters expressed in SI meters and texels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceCacheScalabilityConfig {
-    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardTexelDensityScale` (`100.0` default, `50.0` low).
+    /// Projected texel density scale factor (`100.0` default, `50.0` low).
     pub card_texel_density_scale: f32,
-    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMinResolution` (`4` default/med, `2` low/high/ultra).
+    /// Minimum projected card resolution in texels (`4` default, `2` low/high/ultra).
     pub card_min_resolution: u32,
-    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardMaxResolution` (`512` default, `256` low).
+    /// Maximum single-card resolution in texels (`512` default, `256` low).
     pub card_max_resolution: u32,
-    /// UE 5.9.0 `r.LumenScene.SurfaceCache.CardClipSphereCulling.Radius` in meters (`0.0` off, `25.0` low).
+    /// Optional clip-sphere shell radius in SI meters (`0.0` off, `25.0` low).
     pub card_clip_sphere_radius: f32,
-    /// UE 5.9.0 `r.MeshCardRepresentation.SkeletalMesh` (`true` default, `false` low).
+    /// Whether animated skeletal meshes participate in Surface Cache card generation.
     pub skeletal_mesh_cards: bool,
 }
 
@@ -149,7 +148,7 @@ struct PageBin {
     blocks: Vec<PageBinBlock>,
 }
 
-/// Exact two-tier physical atlas allocator mirroring UE `FLumenSurfaceCacheAllocator`.
+/// Two-tier physical atlas allocator (`128x128` full pages + power-of-two `8..64` sub-page bins).
 #[derive(Clone, Debug)]
 pub struct SurfaceCacheAllocator {
     atlas_w: u32,
@@ -215,8 +214,7 @@ impl SurfaceCacheAllocator {
         (self.full_pages_used.len() as u32).saturating_sub(self.full_used_count)
     }
 
-    /// Non-mutating space check mirroring UE 5.9.0 `FLumenSurfaceCacheAllocator::IsSpaceAvailable`
-    /// (`LumenSceneRendering.cpp:1192`).
+    /// Non-mutating check whether the allocator can fit `pages_x * pages_y` tiles of `page_w x page_h`.
     pub fn can_alloc_card(&self, pages_x: u32, pages_y: u32, page_w: u32, page_h: u32) -> bool {
         let needed_pages = pages_x.saturating_mul(pages_y);
         if needed_pages == 0 {
@@ -387,14 +385,14 @@ impl SurfaceCacheAllocator {
 }
 
 /// Canonical 6-axis right-handed card frames (`X x Y = +Z`, camera looks along `-Z`, `+X` = U right,
-/// `+Y` = V up). Matches `shuffle_card_axes` in WGSL and UE `AxisAlignedDirectionIndex` (`0=-X..5=+Z`).
+/// `+Y` = V up). Matches `shuffle_card_axes` in WGSL with axis indices `0=-X..5=+Z`.
 #[derive(Clone, Copy, Debug)]
 pub struct CardAxisFrame {
     pub dir_index: u32,
     pub axis_x: [f32; 3],
     pub axis_y: [f32; 3],
     pub axis_z: [f32; 3],
-    /// 9-bit UE-style ShuffleAxes packing: `(z_code << 6) | (y_code << 3) | x_code`,
+    /// 9-bit packed axis permutation: `(z_code << 6) | (y_code << 3) | x_code`,
     /// where each 3-bit code is `(axis_index << 1) | sign_bit (1=+, 0=-)`.
     pub packed_axes: u32,
 }
@@ -535,14 +533,14 @@ pub const SC_PAGE_FLAG_LIGHT_DIRTY: u32 = 1 << 1;
 pub const SC_PAGE_FLAG_UNCAPTURED: u32 = 1 << 2;
 pub const SC_PAGE_FLAG_RESAMPLED: u32 = 1 << 3;
 
-/// GPU texture format capabilities driving UE 5.9.0 Surface Cache compression, 16-bit UNORM depth,
-/// and 32-bpp lighting.
+/// GPU texture format capabilities driving Surface Cache BC compression, 16-bit UNORM depth,
+/// and 32-bpp HDR lighting atlases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceCacheFormatCaps {
     pub rg11b10_renderable: bool,
     pub rg11b10_storage: bool,
     pub bc_compression: bool,
-    /// Use UE `PF_G16` (`R16Unorm`) for `t_sc_depth` when the device supports `TEXTURE_FORMAT_16BIT_NORM`.
+    /// Use `R16Unorm` for `t_sc_depth` when the device supports `TEXTURE_FORMAT_16BIT_NORM`.
     pub r16unorm_depth: bool,
 }
 
@@ -557,8 +555,8 @@ impl SurfaceCacheFormatCaps {
     }
 }
 
-/// Previous resident atlas rectangle for UE 5.9.0 `ResampleLightingHistory` on mip reallocation
-/// or hi-res upgrade (`LumenSceneLighting.usf:735-859`).
+/// Previous resident atlas rectangle used by `SurfaceCacheCardResample` on mip reallocation
+/// or hi-res upgrade to preserve accumulated direct and indirect lighting history.
 #[derive(Clone, Copy, Debug)]
 pub struct LightingResampleSource {
     pub old_phys_rect: [f32; 4],
@@ -592,7 +590,7 @@ struct ResidentCard {
     mc_origin: [f32; 3],
     mc_extent: [f32; 3],
     local_extent: [f32; 3],
-    /// Unpadded card XY max half-extent in meters, matching UE `LumenCardCullingInfo.GetMaxCardExtent()`.
+    /// Unpadded card XY maximum half-extent in SI meters.
     raw_max_extent: f32,
     world_origin: [f32; 3],
     world_axis_x: [f32; 3],
@@ -604,9 +602,9 @@ struct ResidentCard {
     size_in_pages_x: u32,
     size_in_pages_y: u32,
     page_table_offset: u32,
-    /// UE 5.9.0 `FLumenCardCullingInfo::bVisible`.
+    /// Whether this card passed distance and minimum-resolution visibility checks.
     is_visible: bool,
-    /// UE 5.9.0 `FLumenCardCullingInfo::DesiredLockedResLevelOnLastAlloc` (0 = unallocated).
+    /// Desired locked resolution level at the last allocation (0 = unallocated).
     desired_locked_res_level_on_last_alloc: u32,
     /// Actual allocated locked res level (`MinAllocatedResLevel`, 0 = unallocated).
     allocated_res_level: u32,
@@ -1085,13 +1083,12 @@ impl SurfaceCacheAtlases {
     }
 }
 
-/// Complete UE 5.8.1-aligned Surface Cache runtime state owned by `WgpuKernelExecutor`.
+/// Complete Surface Cache runtime state owned by `WgpuKernelExecutor`.
 pub struct SurfaceCacheState {
     allocator: SurfaceCacheAllocator,
     capture_allocator: SurfaceCacheAllocator,
     resident_by_object: HashMap<CardOwner, ResidentMeshCards>,
-    /// Min-heap of evictable (stale/unlocked) pages keyed by `(last_used_frame, owner, card_idx, state_slot)`
-    /// mirroring UE 5.9.0 `FLumenSceneData::UnlockedAllocationHeap` (`LumenScene.cpp:2154`).
+    /// Min-heap of evictable (stale/unlocked) pages keyed by `(last_used_frame, owner, card_idx, state_slot)`.
     evictable_page_heap: BinaryHeap<Reverse<(u64, CardOwner, usize, u32)>>,
     /// Separate min-heap for GPU-feedback-upgraded hi-res pages (`MaxFramesSinceLastUsed = 256`).
     unlocked_hires_heap: BinaryHeap<Reverse<(u64, CardOwner, usize, u32)>>,
@@ -1125,7 +1122,7 @@ pub struct SurfaceCacheState {
     pub(crate) next_skinned_card_shader_seq: u32,
     pub(crate) atlases: Option<SurfaceCacheAtlases>,
     scalability: SurfaceCacheScalabilityConfig,
-    /// Optional additional view origins (up to `LUMEN_MAX_VIEWS - 1 = 3`) for stereo / split-screen
+    /// Optional additional view origins (up to `SC_MAX_VIEWS - 1 = 3`) for stereo / split-screen
     /// minimum-distance card retention without fighting over page eviction. Empty on single-view.
     extra_camera_positions: Vec<[f32; 3]>,
     last_stats: SurfaceCacheStats,
@@ -1245,11 +1242,11 @@ impl SurfaceCacheState {
         }
     }
 
-    /// Sets additional active camera origins (capped to `LUMEN_MAX_VIEWS - 1 = 3`) so stereo and
+    /// Sets additional active camera origins (capped to `SC_MAX_VIEWS - 1 = 3`) so stereo and
     /// split-screen views compute minimum distance across all active views when scoring cards.
     pub fn set_extra_camera_positions(&mut self, positions: &[[f32; 3]]) {
         self.extra_camera_positions.clear();
-        for &pos in positions.iter().take(LUMEN_MAX_VIEWS.saturating_sub(1)) {
+        for &pos in positions.iter().take(SC_MAX_VIEWS.saturating_sub(1)) {
             if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
                 self.extra_camera_positions.push(pos);
             }
@@ -1272,8 +1269,7 @@ impl SurfaceCacheState {
 
     /// Marks all resident Surface Cache pages using `material_id` dirty for in-place re-capture
     /// (called when an in-place texture write or material uniform param update changes surface data).
-    /// Preserves physical page allocation, `has_valid_capture`, and direct/indirect lighting state
-    /// (UE 5.9.0 `FLumenSceneData::InvalidateSurfaceCache` / `bResampleLastLighting`).
+    /// Preserves physical page allocation, `has_valid_capture`, and direct/indirect lighting state.
     pub fn mark_material_dirty(&mut self, material_id: u32) {
         for rmc in self.resident_by_object.values_mut() {
             if rmc.material_id == material_id {
@@ -1518,7 +1514,7 @@ impl SurfaceCacheState {
                 let exposure_changed =
                     (pre_exp / self.current_cached_pre_exposure.max(1e-6) - 1.0).abs() > 1e-3;
                 if exposure_changed {
-                    // UE 5.9.0 LumenScene.cpp:1586-1595: recache all cards on exposure epoch change.
+                    // Exposure epoch change invalidates cached pre-exposed radiance; recache all cards.
                     self.current_cached_pre_exposure = pre_exp;
                     self.exposure_epoch_recaches = self.exposure_epoch_recaches.saturating_add(1);
                     self.reset_residency_for_atlas_epoch(frame_batch);
@@ -1608,7 +1604,7 @@ impl SurfaceCacheState {
         let (final_tex, final_view) =
             make_atlas("kernel.sc.final_atlas", lighting_format, lighting_usage);
         let tiles_per_axis = (clamped / 8).max(1) as u64;
-        // UE 5.9.0 `LUMEN_CARD_TILE_SHADOW_DOWNSAMPLE_FACTOR_DWORDS = 8` (256 lights per 8x8 tile).
+        // Per-tile shadow downsampling bitmask: 8 dwords (256 light slots) per 8x8 atlas tile.
         let tile_ds_bytes = (tiles_per_axis * tiles_per_axis * 32).max(32);
         let tile_shadow_ds_buf = create_traceable_buffer(
             device,
@@ -1766,9 +1762,9 @@ impl SurfaceCacheState {
         }
     }
 
-    /// Evicts the oldest stale unlocked hi-res page (`MaxFramesSinceLastUsed = 256`, UE 5.9.0
-    /// `FLumenSceneData::EvictOldestAllocation`). Leaves the locked low-res mip 100% resident
-    /// so hi-res eviction seamlessly falls back to locked low-res with ZERO black holes!
+    /// Evicts the oldest stale unlocked hi-res page (`SC_HIRES_EVICT_MAX_FRAMES_SINCE_LAST_USED = 256`).
+    /// Leaves the locked low-res mip 100% resident so hi-res eviction seamlessly falls back to
+    /// locked low-res with zero black holes.
     fn evict_oldest_stale_hires_page(&mut self, max_frames_since_last_used: u64) -> bool {
         let cur_frame = self.frame_counter;
         while let Some(&Reverse((recorded_frame, oid, card_idx, state_slot))) =
@@ -1827,8 +1823,7 @@ impl SurfaceCacheState {
         false
     }
 
-    /// Per-page LRU eviction strictly respecting `MaxFramesSinceLastUsed` retention guard,
-    /// mirroring UE 5.9.0 `FLumenSceneData::EvictOldestAllocation` (`LumenScene.cpp:2154-2177`).
+    /// Per-page LRU eviction strictly respecting the `max_frames_since_last_used` retention guard.
     /// Never evicts pages touched within the last `max_frames_since_last_used` frames.
     fn evict_oldest_stale_page(&mut self, max_frames_since_last_used: u64) -> bool {
         let cur_frame = self.frame_counter;
@@ -2015,7 +2010,7 @@ impl SurfaceCacheState {
     }
 
     /// Allocates or reallocates a card's always-resident locked low-res mip, capturing previous
-    /// valid page rects for UE `ResampleLightingHistory` (`LumenSceneLighting.usf:735-859`).
+    /// valid page rects for `SurfaceCacheCardResample` to preserve temporal lighting history.
     fn alloc_locked_card_mip(
         &mut self,
         sreq: SurfaceCacheRequest,
@@ -2079,9 +2074,9 @@ impl SurfaceCacheState {
             let old_resample_sources = collect_resample_sources(&card.pages);
             let same_grid = card.size_in_pages_x == pages_x && card.size_in_pages_y == pages_y;
             // Preserve valid GPU `s_page_state` slots matched by `(local_page_x, local_page_y)`
-            // across same-grid locked mip reallocations (mirroring UE 5.9.0 `ResampleLightingHistory`
-            // preserving `RadiosityNumFramesAccumulated`) while releasing physical atlas rects up
-            // front so downgrades can reuse their own space.
+            // across same-grid locked mip reallocations so lighting resampling retains accumulated
+            // radiosity frame history, while releasing physical atlas rects up front so downgrades
+            // can reuse their own space.
             let mut reusable_state_slots: HashMap<(u32, u32), u32> =
                 HashMap::with_capacity(if same_grid { card.pages.len() } else { 0 });
             for p in card.pages.drain(..) {
@@ -2351,9 +2346,8 @@ impl SurfaceCacheState {
                     })
                     .filter(|tpl| tpl.has_geometry && !tpl.cards.is_empty())
             };
-            // UE 5.9.0 `SkeletalMeshSceneProxy.cpp:847-849` & `MeshCardRepresentationUtilities.cpp:912`:
-            // skeletal meshes, two-sided foliage, and cooked mostly-two-sided card layouts use
-            // 6 clean bounds cards (`SetCardsFromBounds`) and mark `bMostlyTwoSided = true`.
+            // Skeletal meshes, two-sided foliage, and cooked mostly-two-sided card layouts use
+            // 6 clean bounds cards (`build_cards_from_bounds`) and mark `mostly_two_sided = true`.
             let mostly_two_sided = double_sided
                 || is_two_sided_foliage
                 || is_skinned
@@ -2559,8 +2553,8 @@ impl SurfaceCacheState {
                             });
                         }
                     } else {
-                        // UE 5.9.0 `SetCardsFromBounds`: used for skeletal meshes, two-sided
-                        // foliage (`bMostlyTwoSided`), and fallback un-hydrated meshes.
+                        // Bounds-card fallback used for skeletal meshes, two-sided foliage
+                        // (`mostly_two_sided`), and meshes without prebuilt card templates.
                         entries.extend(build_cards_from_bounds(local_min, local_max));
                     }
 
@@ -2571,8 +2565,8 @@ impl SurfaceCacheState {
                         if cards.len() >= SC_MAX_CARDS_PER_MESH {
                             break;
                         }
-                        // UE 5.9.0 `LumenMeshCards.cpp:880-935`: cull sliver cards whose projected
-                        // world-space face area falls below `MeshCardsMinSize` (`0.10m`, 0.2x emissive).
+                        // Cull sliver cards whose projected world-space face area falls below
+                        // `SC_MESH_CARDS_MIN_SIZE_M^2` (`0.01 m^2`, relaxed `0.2x` for emissive).
                         if !card_passes_min_size_cull(
                             entry.local_min,
                             entry.local_max,
@@ -2720,9 +2714,8 @@ impl SurfaceCacheState {
             }
         }
 
-        // 2b. UE 5.9.0 per-card visibility culling (`CardMinResolution = 4`, emissive `= 1`),
-        //     `RemoveCardFromAtlas` for newly culled cards, and 16-bucket distance request
-        //     collection (`LumenSceneRendering.cpp:950-1036`).
+        // 2b. Per-card visibility culling (`SC_CARD_MIN_RESOLUTION = 4`, emissive `= 1`),
+        //     atlas removal for newly culled cards, and 16-bucket SI-meter distance request collection.
         let max_captures = if req.max_captures_per_frame == 0 {
             SC_DEFAULT_MAX_CAPTURES_PER_FRAME
         } else {
@@ -2779,8 +2772,8 @@ impl SurfaceCacheState {
                     .max(SC_MIN_VIEWER_DIST_M);
                 card.card_viewer_dist = card_dist;
 
-                // UE 5.9.0 LumenSceneRendering.cpp:989-993: FarField cards always use constant
-                // `FarFieldCardTexelDensity` (0.1 tex/m) across the entire [0, 400m] range.
+                // Distant-layer (`FarField`) cards use constant texel density (`0.1 tex/m`)
+                // across `[0, SC_FAR_FIELD_CARD_MAX_DIST_M]` (`[0, 400 m]`).
                 let (is_visible, res_level) = if mc.is_far_field {
                     evaluate_far_field_card_visibility_and_res_level_scaled(
                         card.raw_max_extent,
@@ -2853,8 +2846,8 @@ impl SurfaceCacheState {
                         && !card.pages.is_empty()
                         && card.desired_locked_res_level_on_last_alloc != res_level
                     {
-                        // UE 5.9.0 LumenSceneRendering.cpp:1017-1024: prioritize newly visible
-                        // cards ahead of incremental resolution reallocations (+25m penalty).
+                        // Prioritize newly visible cards ahead of incremental resolution
+                        // reallocations by applying a scaled `+SC_REALLOC_DISTANCE_PENALTY_M` offset.
                         let delta = card
                             .desired_locked_res_level_on_last_alloc
                             .abs_diff(res_level) as f32;
@@ -2898,8 +2891,8 @@ impl SurfaceCacheState {
             self.free_page_state_slot(slot);
         }
 
-        // Remove hidden cards before merging delayed feedback (LumenSceneRendering.cpp:1750-1756).
-        // A readback from the previous view must not request new pages for a culled card.
+        // Remove hidden cards before merging delayed feedback so a readback from a previous
+        // view never requests new pages for a culled card.
         for (oid, card_local_idx) in card_pages_to_free {
             if let Some(mut mc) = self.resident_by_object.remove(&oid) {
                 if let Some(card) = mc.cards.get_mut(card_local_idx) {
@@ -2909,8 +2902,8 @@ impl SurfaceCacheState {
             }
         }
 
-        // Merge GPU Surface Cache Feedback sparse per-page hi-res upgrade requests
-        // (`LumenSurfaceCacheFeedback.cpp:350-379`), preserving `(local_px, local_py)`.
+        // Merge GPU Surface Cache feedback sparse per-page hi-res upgrade requests,
+        // preserving each requested `(local_px, local_py)` quadrant coordinate.
         if let Some((raw_total, fb_entries, fb_card_map)) = latest_feedback {
             let res_scale = surface_cache_resolution_scale(atlas_size);
             let max_res = ((self.scalability.card_max_resolution as f32 * res_scale)
@@ -3013,13 +3006,12 @@ impl SurfaceCacheState {
             }
         }
 
-        // 2c. UE 5.9.0 16-bucket histogram cut + `ProcessLumenSurfaceCacheRequests`
-        //     (`LumenSceneRendering.cpp:1170-1280, 1760-1806`):
+        // 2c. 16-bucket distance histogram cut and bounded request fulfillment:
         //     select up to `max_captures` highest-priority requests by distance bucket,
-        //     retain the old mip until the replacement fits both atlases, apply
-        //     `EvictOldestAllocation(MaxFramesSinceLastUsed = 2)` + progressive
-        //     `NewLockedAllocationResLevel` downgrade down to `SC_MIN_RES_LEVEL` (8x8),
-        //     and only map physical pages that also fit into the 512x512 capture atlas.
+        //     retain the old mip until the replacement fits both atlases, apply stale-page
+        //     eviction (`SC_LOCKED_EVICT_MAX_FRAMES_SINCE_LAST_USED = 2`) and progressive
+        //     locked-mip downgrade down to `SC_MIN_RES_LEVEL` (8x8), and only map physical
+        //     pages that also fit into the 512x512 capture atlas.
         let mut total_selected = 0u32;
         let mut last_bucket_index = SC_NUM_DISTANCE_BUCKETS;
         let mut last_bucket_quota = 0u32;
@@ -3488,8 +3480,7 @@ impl SurfaceCacheState {
 
         // Ensure persistent per-page temporal state buffer (`array<vec4<u32>>`, 2 x vec4<u32> = 32B/slot)
         // covers `next_page_state_slot`, preserving existing GPU slots on growth and zeroing
-        // newly allocated or recycled slots strictly in command order (mirroring UE 5.9 RDG
-        // ResizeBufferIfNeeded -> MemcpyResource -> per-page update ordering).
+        // newly allocated or recycled slots strictly in command order (resize -> copy -> clear).
         const PAGE_STATE_STRIDE: u64 = GPU_PAGE_STATE_STRIDE_BYTES as u64;
         let required_state_slots = self.next_page_state_slot.max(64).next_power_of_two();
         let mut grew_page_state = false;
@@ -3728,11 +3719,12 @@ fn pack_gpu_card_page(
     if lights_changed {
         page_flags |= SC_PAGE_FLAG_LIGHT_DIRTY;
     }
-    let dist_cm = (card_viewer_dist.clamp(0.0, 65000.0) * 100.0) as u32;
+    // Fixed-point 0.01 m viewer distance encoding for GPU `temporal.w` lighting update priority.
+    let dist_q100_m = (card_viewer_dist.clamp(0.0, 65000.0) * 100.0) as u32;
     push_u32(scratch_card_pages_bytes, page.state_slot);
     push_u32(scratch_card_pages_bytes, phys_xy);
     push_u32(scratch_card_pages_bytes, page_flags);
-    push_u32(scratch_card_pages_bytes, dist_cm);
+    push_u32(scratch_card_pages_bytes, dist_q100_m);
     pt_entry
 }
 
@@ -3846,7 +3838,7 @@ pub use surface_cache_residency::{
 };
 
 /// Detects whether a standard PBR material carries non-zero emissive (`param_bytes[32..44]`,
-/// matching `scene_accel.rs:878`) for UE 5.9.0 `bEmissiveLightSource` culling exception.
+/// matching `scene_accel.rs:878`) so emissive light sources bypass the standard minimum card size threshold.
 #[inline]
 fn material_is_emissive_light_source(param_bytes: &[u8]) -> bool {
     if param_bytes.len() < 44 {
@@ -3869,7 +3861,7 @@ fn material_is_emissive_light_source(param_bytes: &[u8]) -> bool {
     read_f32(32) > 1e-4 || read_f32(36) > 1e-4 || read_f32(40) > 1e-4
 }
 
-/// Detects UE 5.9.0 Two-Sided Foliage shading model (`shading_model == 6` in `param_bytes[92..96]`,
+/// Detects the two-sided foliage shading model (`shading_model == 6` in `param_bytes[92..96]`,
 /// matching `scene_accel.rs:940` and `bump-n.wgsl:106`).
 #[inline]
 fn material_is_two_sided_foliage(param_bytes: &[u8]) -> bool {

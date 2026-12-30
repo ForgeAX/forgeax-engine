@@ -4,7 +4,7 @@ import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs'
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { testAssets } from './helpers/runtime-assets';
 // point-light-shadow.browser.test.ts
-// feat-20260612-point-light-shadows-urp-hdrp M0 / T-M0-2.
+// Point-light shadow browser verification.
 //
 // Minimal vitest browser (chromium + WebGPU) fixture: create
 // texture_depth_cube_array + textureSampleCompareLevel + readback non-black.
@@ -210,7 +210,7 @@ describe('M0 cube_array comparison sampler (browser)', () => {
   });
 });
 
-// feat-20260612-point-light-shadows-urp-hdrp M5 / AC-24 focused consumer.
+// Point-light shadow focused consumer verification.
 // This is a real Standard createRenderer path rather than a cube-array-only
 // primitive: the same caster/receiver scene is rendered with and without the
 // PointLightShadow component, then the canvas pixels and renderer pass facts

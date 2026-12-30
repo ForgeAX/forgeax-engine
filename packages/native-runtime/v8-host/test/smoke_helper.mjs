@@ -1,7 +1,6 @@
 // Helper module verifying relative ESM import + FXC2 batch encoding on standalone V8 Host.
 
-export const EXPECTED_ABI_HASH = 0x738f4298fc70f0b4n;
-export const EXPECTED_ABI_VERSION = 2;
+export { EXPECTED_ABI_HASH, EXPECTED_ABI_VERSION } from './abi.generated.mjs';
 
 // FXC2 opcodes from schema/native-abi.schema.json (matches abi-meta.generated.ts)
 export const CANVAS2D_OP = {

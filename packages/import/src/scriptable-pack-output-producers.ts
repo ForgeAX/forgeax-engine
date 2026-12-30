@@ -49,13 +49,11 @@ import {
   builtinAssetKinds,
   canonicalJson,
   collectWaterAssetReferences,
-  createMaterialError,
   deriveTextureLayout,
   err,
   ImportError,
   isMaterialTextureParameterType,
   MATERIAL_TEXTURE_SLOTS,
-  materialGuidText,
   ok,
   sha256,
   validateTextureGenerator,
@@ -247,17 +245,6 @@ function createCookedProducer(
 function materialProduct(input: AssetOutputInput): AssetOutputProduct {
   if (input.asset.kind !== 'material') throw new TypeError('expected MaterialAsset');
   const material = input.asset as MaterialAsset;
-  const legacyParent = (material as { readonly parent?: unknown }).parent;
-  if (legacyParent !== undefined)
-    throw createMaterialError('material-parent-unsupported', {
-      code: 'material-parent-unsupported',
-      material: input.guid,
-      parent:
-        typeof legacyParent === 'string' || legacyParent instanceof Uint8Array
-          ? materialGuidText(legacyParent)
-          : String(legacyParent),
-      action: 'inline-material',
-    });
   const requirePersistable = (value: unknown): void => {
     if (isRecord(value) && 'source' in value)
       throw new TypeError(
@@ -285,6 +272,8 @@ function materialProduct(input: AssetOutputInput): AssetOutputProduct {
           .filter((p) => isMaterialTextureParameterType(p.type))
           .map((p) => p.name),
   );
+  const parent =
+    material.parent === undefined ? undefined : addRef(material.parent, { fieldName: 'parent' });
   const values: Record<string, unknown> = {};
   for (const fieldName of Object.keys(material.values ?? {}).sort()) {
     const value = material.values?.[fieldName];
@@ -307,11 +296,11 @@ function materialProduct(input: AssetOutputInput): AssetOutputProduct {
   }
   if (material.subsurfaceProfile)
     addRef(material.subsurfaceProfile, { fieldName: 'subsurfaceProfile' });
-  const { values: _values, ...materialShape } = material;
+  const { parent: _parent, values: _values, ...materialShape } = material;
   return {
     payload: {
       ...materialShape,
-      ...defined({ values: material.values === undefined ? undefined : values }),
+      ...defined({ parent, values: material.values === undefined ? undefined : values }),
     },
     refs,
     artifacts: {},

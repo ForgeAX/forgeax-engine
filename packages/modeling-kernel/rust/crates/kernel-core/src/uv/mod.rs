@@ -6,11 +6,20 @@ pub mod chart_full;
 pub mod fxem;
 pub mod ops;
 pub mod pack_full;
+pub mod pipeline;
 pub mod plan_full;
 pub mod slim_full;
 pub use crate::solve::sparse_full;
 pub mod straighten_full;
 pub mod unwrap_full;
+
+pub use pipeline::{
+    default_protect_mip, lightmap_uv_full, mark_seams, padding_texels, project_box_uv_ex,
+    unwrap_uv_pipeline, uv_from_patch_mesh, BoxUvAlignAxis, BoxUvOptions, BoxUvOrigin,
+    BoxUvReport, FromPatchReport, LightmapOptionsFull, LightmapReport, PatchUvMode,
+    UnwrapStrategy, UvPaddingSpec, UvPipelineReport, UvScale, UvScaleUnit,
+    CANONICAL_UV_SCALE_UNIT, PROTECT_TEXELS,
+};
 
 use std::collections::{HashMap, HashSet};
 
@@ -389,11 +398,13 @@ fn unwrap_island_lscm(
             }
         }
     }
-    let candidates: Vec<usize> = if boundary_verts.len() >= 2 {
-        boundary_verts
-    } else {
-        (0..n_verts).collect()
-    };
+    if boundary_verts.len() < 2 {
+        return Err(KernelError::precondition(
+            "uv.unwrap",
+            "every LSCM island has a boundary loop; mark seams before unwrapping a closed shell",
+        ));
+    }
+    let candidates: Vec<usize> = boundary_verts;
 
     // Fast two-pass diameter approximation (exact for small sets, O(N) for large sets).
     let mut pin0 = candidates[0];

@@ -1,33 +1,44 @@
-//! UE 5.9.0 Surface Cache multi-view distance, clip-sphere culling, card visibility,
-//! mip descriptor, and virtual UV expansion helpers.
+//! Surface Cache multi-view distance, clip-sphere culling, card visibility,
+//! mip descriptor, and virtual UV expansion helpers in SI meters.
 
 use super::{
-    distance_point_to_box, SurfaceCacheScalabilityConfig, LUMEN_MAX_VIEWS,
-    SC_CARD_CLIP_SPHERE_GUARD_BAND_FRACTION, SC_CARD_MAX_DIST_M, SC_CARD_MAX_RES_TEXELS,
-    SC_DEFAULT_ATLAS_SIZE, SC_FAR_FIELD_CARD_MAX_DIST_M, SC_FAR_FIELD_TEXEL_DENSITY_PER_M,
-    SC_MAX_RES_LEVEL, SC_MAX_TEXEL_DENSITY_PER_M, SC_MIN_CARD_RESOLUTION, SC_MIN_RES_LEVEL,
+    distance_point_to_box, SurfaceCacheScalabilityConfig, SC_CARD_CLIP_SPHERE_GUARD_BAND_FRACTION,
+    SC_CARD_MAX_DIST_M, SC_CARD_MAX_RES_TEXELS, SC_DEFAULT_ATLAS_SIZE,
+    SC_FAR_FIELD_CARD_MAX_DIST_M, SC_FAR_FIELD_TEXEL_DENSITY_PER_M, SC_MAX_RES_LEVEL,
+    SC_MAX_TEXEL_DENSITY_PER_M, SC_MAX_VIEWS, SC_MIN_CARD_RESOLUTION, SC_MIN_RES_LEVEL,
     SC_MIN_VIEWER_DIST_M, SC_NUM_DISTANCE_BUCKETS, SC_PHYSICAL_PAGE_SIZE, SC_SUB_ALLOC_RES_LEVEL,
     SC_TEXEL_DENSITY_SCALE, SC_VIRTUAL_PAGE_SIZE,
 };
 
-/// Exact UE 5.9.0 `Lumen::GetMeshCardDistanceBin` (`Lumen.cpp:267-271`), converted cm -> m.
+/// Near-field priority radius in SI meters; cards within this radius share bucket `0`.
+const SC_DISTANCE_BIN_NEAR_ZONE_M: f32 = 10.0;
+
+/// Maps a viewer distance in SI meters into a monotonic logarithmic priority bucket
+/// in `0..SC_NUM_DISTANCE_BUCKETS`. Cards within `10.0 m` share bucket `0`; distances beyond
+/// `10.0 m` expand logarithmically (`floor(1 + 1.5 * log2(1 + excess_m))`) across the remaining
+/// buckets through `[10 m, 1000+ m]`.
 #[inline]
 pub fn get_mesh_card_distance_bin(distance_m: f32) -> usize {
-    let distance_cm = distance_m * 100.0;
-    let offset_cm = (distance_cm - 1000.0).max(1.0) as u32;
-    let bin = 31u32.saturating_sub(offset_cm.leading_zeros()) as usize;
+    if !distance_m.is_finite() {
+        return SC_NUM_DISTANCE_BUCKETS - 1;
+    }
+    if distance_m <= SC_DISTANCE_BIN_NEAR_ZONE_M {
+        return 0;
+    }
+    let excess_m = distance_m - SC_DISTANCE_BIN_NEAR_ZONE_M;
+    let bin = (1.0 + (1.0 + excess_m).log2() * 1.5).floor() as usize;
     bin.min(SC_NUM_DISTANCE_BUCKETS - 1)
 }
 
-/// UE 5.9.0 `SurfaceCacheResolution` scale derived from configured physical atlas size relative to
-/// the 4096 default (`LumenScene.cpp:355-366`, `LumenSceneRendering.cpp:362, 408, 443`).
+/// Resolution scaling factor derived from the configured physical atlas size relative to
+/// the 4096-texel default atlas.
 #[inline]
 pub fn surface_cache_resolution_scale(atlas_size: u32) -> f32 {
     (atlas_size as f32 / SC_DEFAULT_ATLAS_SIZE as f32).clamp(0.25, 1.0)
 }
 
-/// Multi-view minimum distance across the primary view and up to `LUMEN_MAX_VIEWS - 1`
-/// additional view origins (`LumenSceneRendering.cpp:3294`). Zero overhead on single-view scenes.
+/// Multi-view minimum distance across the primary view and up to `SC_MAX_VIEWS - 1`
+/// additional view origins. Zero overhead on single-view scenes.
 #[inline]
 pub fn min_distance_views_to_box(
     primary: [f32; 3],
@@ -39,7 +50,7 @@ pub fn min_distance_views_to_box(
     if extra_views.is_empty() {
         return best;
     }
-    for &cam in extra_views.iter().take(LUMEN_MAX_VIEWS.saturating_sub(1)) {
+    for &cam in extra_views.iter().take(SC_MAX_VIEWS.saturating_sub(1)) {
         let d = distance_point_to_box(cam, bmin, bmax);
         if d < best {
             best = d;
@@ -48,7 +59,8 @@ pub fn min_distance_views_to_box(
     best
 }
 
-/// UE 5.9.0 `FLumenCardClipSphereCulling::ComputeDesiredResolution` (`LumenSceneRendering.cpp:517-600`).
+/// Evaluates clip-sphere stepped card resolution with guard-band hysteresis to prevent
+/// rapid mip ping-ponging across clip-sphere shell boundaries.
 #[inline]
 fn compute_clip_sphere_desired_resolution(
     viewer_dist_m: f32,
@@ -75,8 +87,8 @@ fn compute_clip_sphere_desired_resolution(
     }
 }
 
-/// UE 5.9.0 FarField per-card visibility & constant texel-density ResLevel evaluation with
-/// explicit `SurfaceCacheScalabilityConfig` (`LumenSceneRendering.cpp:989-993`).
+/// Distant-layer (`FarField`) per-card visibility & constant texel-density ResLevel evaluation
+/// using an explicit `SurfaceCacheScalabilityConfig`.
 #[inline]
 pub fn evaluate_far_field_card_visibility_and_res_level_scaled(
     max_extent_m: f32,
@@ -103,9 +115,9 @@ pub fn evaluate_far_field_card_visibility_and_res_level_scaled(
     (true, res_level)
 }
 
-/// UE 5.9.0 FarField per-card visibility & constant texel-density ResLevel evaluation
-/// (`LumenSceneRendering.cpp:989-993`): applies `FarFieldCardTexelDensity` (`0.1 tex/m`)
-/// uniformly across `[0, SC_FAR_FIELD_CARD_MAX_DIST_M]` (`[0, 400m]`).
+/// Distant-layer (`FarField`) per-card visibility & constant texel-density ResLevel evaluation:
+/// applies `SC_FAR_FIELD_TEXEL_DENSITY_PER_M` (`0.1 tex/m`) uniformly across
+/// `[0, SC_FAR_FIELD_CARD_MAX_DIST_M]` (`[0, 400 m]`).
 #[inline]
 pub fn evaluate_far_field_card_visibility_and_res_level(
     max_extent_m: f32,
@@ -120,8 +132,8 @@ pub fn evaluate_far_field_card_visibility_and_res_level(
     )
 }
 
-/// Exact UE 5.9.0 per-card visibility & locked ResLevel evaluation with explicit
-/// `SurfaceCacheScalabilityConfig` (including `CardClipSphereCulling` when `radius > 0`).
+/// Per-card visibility & locked ResLevel evaluation with explicit `SurfaceCacheScalabilityConfig`
+/// (including clip-sphere stepping when `card_clip_sphere_radius > 0.0`).
 #[inline]
 pub fn evaluate_card_visibility_and_res_level_scaled(
     max_extent_m: f32,
@@ -169,8 +181,7 @@ pub fn evaluate_card_visibility_and_res_level_scaled(
     (is_visible, res_level)
 }
 
-/// Exact UE 5.9.0 per-card visibility & locked ResLevel evaluation
-/// (`LumenSceneRendering.cpp:233, 362, 408, 443, 959, 990-1005, 1066`).
+/// Per-card visibility & locked ResLevel evaluation using default scalability parameters.
 /// Returns `(is_visible, res_level)`.
 #[inline]
 pub fn evaluate_card_visibility_and_res_level(
@@ -190,7 +201,8 @@ pub fn evaluate_card_visibility_and_res_level(
     )
 }
 
-/// Exact UE target ResLevel from distance & texel density (`LumenSceneRendering.cpp:746-816`).
+/// Computes target power-of-two mip level from card half-extent in meters, viewer distance in
+/// meters, and physical atlas size.
 pub fn compute_target_res_level(max_extent_m: f32, viewer_dist_m: f32, atlas_size: u32) -> u32 {
     let max_card_res = SC_CARD_MAX_RES_TEXELS
         .min(atlas_size)
@@ -205,7 +217,8 @@ pub fn compute_target_res_level(max_extent_m: f32, viewer_dist_m: f32, atlas_siz
     (31 - snapped.leading_zeros()).clamp(SC_MIN_RES_LEVEL, SC_MAX_RES_LEVEL)
 }
 
-/// Exact UE `FLumenCard::ComputeAndSetResLevelXYBias` (`LumenMeshCards.cpp:1358-1378`).
+/// Computes per-axis mip-level bias `(bias_x, bias_y)` from card XY aspect ratio so non-square
+/// cards allocate proportionally fewer texels along their shorter axis.
 pub fn compute_res_level_xy_bias(extent_x: f32, extent_y: f32) -> (u32, u32) {
     let ex = extent_x.max(1e-4);
     let ey = extent_y.max(1e-4);
@@ -219,8 +232,8 @@ pub fn compute_res_level_xy_bias(extent_x: f32, extent_y: f32) -> (u32, u32) {
     }
 }
 
-/// Exact UE `FLumenCard::GetMipMapDesc` (`LumenMeshCards.cpp:1380-1413`).
-/// Returns `(res_level_x, res_level_y, size_in_pages_x, size_in_pages_y, page_w, page_h)`.
+/// Resolves a card's `(res_level_x, res_level_y, size_in_pages_x, size_in_pages_y, page_w, page_h)`
+/// descriptor for the two-tier physical atlas (`8..128` sub-page bins vs `128x128` full page grids).
 pub fn compute_mip_desc(
     res_level: u32,
     bias_x: u32,
@@ -243,7 +256,8 @@ pub fn compute_mip_desc(
     }
 }
 
-/// Exact UE `ReallocVirtualSurface` interior 0.5-texel `CardUVRect` expansion (`LumenScene.cpp:1811-1835`).
+/// Computes a virtual page's normalized card UV rectangle with interior 0.5-texel border
+/// expansion (`SC_PHYSICAL_PAGE_SIZE - SC_VIRTUAL_PAGE_SIZE = 1` texel gutter) for seamless bilinear filtering.
 pub fn compute_card_uv_rect(px: u32, py: u32, pages_x: u32, pages_y: u32) -> [f32; 4] {
     let ux = 1.0 / (pages_x.max(1) as f32);
     let uy = 1.0 / (pages_y.max(1) as f32);
@@ -278,7 +292,7 @@ mod p0_round2_tests {
     use super::*;
 
     #[test]
-    fn multi_view_min_distance_respects_all_views_up_to_lumen_max_views() {
+    fn multi_view_min_distance_respects_all_views_up_to_sc_max_views() {
         let bmin = [98.0, -1.0, -1.0];
         let bmax = [102.0, 1.0, 1.0];
         let primary = [0.0, 0.0, 0.0];
@@ -330,6 +344,6 @@ mod p0_round2_tests {
             [7.0, 8.0, 9.0],
             [10.0, 11.0, 12.0],
         ]);
-        assert_eq!(state.extra_camera_positions().len(), LUMEN_MAX_VIEWS - 1);
+        assert_eq!(state.extra_camera_positions().len(), SC_MAX_VIEWS - 1);
     }
 }

@@ -1,4 +1,4 @@
-// UE 5.8.1-aligned 3D Surface Cache Card OBB Wireframe Overlay (`surface-cache-card-placement`).
+// 3D Surface Cache Card OBB Wireframe Overlay (`surface-cache-card-placement`).
 // Draws the 12 edges (24 line-list vertices) of every allocated `GpuCardData` OBB directly from
 // GPU storage buffers, depth-tested against the scene Reverse-Z depth buffer so only visible
 // card bounds appear without clutter. Front projection face (+Z) is highlighted bright white-tinted,
@@ -12,12 +12,14 @@ struct ScCardObbUniforms {
   dims: vec4<f32>,
 };
 
-__FX_RTPL_SC_DIRECT_COMMON__
-
 @group(0) @binding(0) var<uniform> u_obb: ScCardObbUniforms;
 @group(0) @binding(1) var<uniform> u_sc: GpuSurfaceCacheParams;
 @group(0) @binding(2) var<storage, read> s_cards: array<GpuCardData>;
-@group(0) @binding(3) var t_depth: __FX_RTPL_0__;
+#ifdef MSAA_DEPTH
+@group(0) @binding(3) var t_depth: texture_depth_multisampled_2d;
+#else
+@group(0) @binding(3) var t_depth: texture_depth_2d;
+#endif
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -106,7 +108,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   if (in.pos.z <= 0.0 || in.pos.z >= 1.0) {
     discard;
   }
-  let d_dims = __FX_RTPL_1__;
+#ifdef MSAA_DEPTH
+  let d_dims = vec2<i32>(textureDimensions(t_depth));
+#else
+  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
+#endif
   let uv = in.pos.xy / max(u_obb.dims.xy, vec2<f32>(1.0));
   let d_px = clamp(vec2<i32>(floor(uv * vec2<f32>(d_dims))), vec2<i32>(0), d_dims - vec2<i32>(1));
   let scene_z = textureLoad(t_depth, d_px, 0);

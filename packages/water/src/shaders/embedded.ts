@@ -20,6 +20,10 @@ import fluidStepUniformsSource from './fluid/step-uniforms.wgsl?raw';
 import oceanFftFieldSource from './ocean-fft/ocean-field.wgsl?raw';
 import oceanFftHashSource from './ocean-fft/ocean-hash.wgsl?raw';
 import oceanFftMulSource from './ocean-fft/ocean-mul.wgsl?raw';
+import slwCausticsSource from './slw/caustics.wgsl?raw';
+import slwMediumTransportSource from './slw/medium-transport.wgsl?raw';
+import slwSceneSamplingSource from './slw/scene-sampling.wgsl?raw';
+import slwShadingModelSource from './slw/shading-model.wgsl?raw';
 import waterAdvancedSamplingSource from './water-advanced-sampling.wgsl?raw';
 import waterDeformationDefaultSource from './water-deformation-default.wgsl?raw';
 import waterDeformationInputSource from './water-deformation-input.wgsl?raw';
@@ -131,15 +135,6 @@ export function preprocessWaterWgslModule(
   return out.join('\n');
 }
 
-/** Expands `__FX_RTPL_${index}__` placeholders across internal Water render-graph WGSL templates. */
-export function expandWaterWgslTemplate(template: string, values: readonly string[]): string {
-  let expanded = template;
-  for (let idx = 0; idx < values.length; idx++) {
-    expanded = expanded.replaceAll(`__FX_RTPL_${idx}__`, values[idx] ?? '');
-  }
-  return expanded;
-}
-
 /** Single-source authoritative Water waves module (`water-waves.wgsl`, ABI-3 #1). */
 export const WATER_WAVES_WGSL: string = withoutImportPath(waterWavesSource);
 
@@ -161,6 +156,19 @@ export const WATER_FLUID_RAW_WGSL: string = withoutImportPath(waterFluidSource);
 export const WATER_ADVANCED_SAMPLING_RAW_WGSL: string = withoutImportPath(
   waterAdvancedSamplingSource,
 );
+
+/** Single-Layer Water scene depth/backdrop sampling module (`slw/scene-sampling.wgsl`). */
+export const WATER_SLW_SCENE_SAMPLING_RAW_WGSL: string = withoutImportPath(slwSceneSamplingSource);
+
+/** Single-Layer Water participating media transport, refraction, and planar reflection helpers (`slw/medium-transport.wgsl`). */
+export const WATER_SLW_MEDIUM_TRANSPORT_RAW_WGSL: string =
+  withoutImportPath(slwMediumTransportSource);
+
+/** Single-Layer Water procedural seabed caustics module (`slw/caustics.wgsl`). */
+export const WATER_SLW_CAUSTICS_RAW_WGSL: string = withoutImportPath(slwCausticsSource);
+
+/** Single-Layer Water macro-driven 4-BGL ShadingModel implementation (`slw/shading-model.wgsl`). */
+export const WATER_SLW_SHADING_MODEL_RAW_WGSL: string = withoutImportPath(slwShadingModelSource);
 
 /** Single-source authoritative Underwater Post-Process WGSL (1x `texture_depth_2d`, ABI-3 #7). */
 export const WATER_UNDERWATER_WGSL: string = preprocessWaterWgslModule(

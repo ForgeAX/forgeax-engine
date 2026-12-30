@@ -213,7 +213,7 @@ function spawnCamera(world: World): EntityHandle {
   // Post-processing all-on (D-6 / F-06, AC-09): bloom + tonemap + fxaa. bloom
   // MUST ship with tonemap active -- bloom allocates an HDR target and gates on
   // tonemapActive=true; a lone bloom (no tonemap) renders a white burn-out
-  // (memory hdrp-graph-missing-tonemap / P-06). The emissive Cores
+  // (deferred-graph-missing-tonemap / P-06). The emissive Cores
   // (emissiveIntensity:2.0) push pixels >1.0 that the bloom bright-pass extracts
   // into a glow. FXAA (not MSAA -- MSAA is incompatible with the HDR target).
   // The fields live on the Camera component data (read every frame by the engine

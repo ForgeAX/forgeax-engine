@@ -69,11 +69,11 @@ export type WaterFlags = {
   readonly affectsLandscape: boolean;
 };
 
-/** UE 5.8 `UWaterBodyComponent::ShapeDilation = 4096.0f` cm -> 40.96 m. */
+/** Default WaterInfo footprint dilation in meters (40.96 m). */
 export const WATER_BODY_DEFAULT_SHAPE_DILATION_M = 40.96;
-/** UE 5.8 `UWaterBodyComponent::FixedWaterDepth = 512.0` cm -> 5.12 m. */
+/** Default fallback water depth in meters when spline depth is zero (5.12 m). */
 export const WATER_BODY_DEFAULT_FIXED_WATER_DEPTH_M = 5.12;
-/** UE 5.8 `UWaterBodyComponent::TargetWaveMaskDepth = 2048.f` cm -> 20.48 m (`WaterBodyComponent.cpp:113`). */
+/** Default water depth in meters at which wave amplitude begins attenuating (20.48 m). */
 export const WATER_BODY_DEFAULT_TARGET_WAVE_MASK_DEPTH_M = 20.48;
 export const WATER_UNDERWATER_POST_PROCESS_DEFAULTS = /* @__PURE__ */ Object.freeze({
   enabled: true,
@@ -102,23 +102,23 @@ export type WaterCollisionSource = {
 type WaterBodyOptionalFields = {
   /** GPU fixed depth when spline key zero has no nonzero depth; defaults to 5.12 m. */
   readonly fixedWaterDepthM?: number;
-  /** Water depth in meters at which waves start attenuating (`UWaterBodyComponent::TargetWaveMaskDepth`, defaults to 20.48 m). */
+  /** Water depth in meters at which waves start attenuating (defaults to 20.48 m). */
   readonly targetWaveMaskDepthM?: number;
-  /** Offset in meters added to the dynamically computed WaveSet max height (`UWaterBodyComponent::MaxWaveHeightOffset`, defaults to 0). */
+  /** Offset in meters added to the dynamically computed WaveSet max height (defaults to 0). */
   readonly maxWaveHeightOffsetM?: number;
   /** Curve channel depth for component bounds in local meters, independent of collision depth. Defaults to 20 m for 'ocean', 5 m for 'lake', 2.56 m for 'river', and 0 otherwise. */
   readonly channelDepthM?: number;
   /** WaterInfo footprint dilation in meters; defaults to 40.96 m. */
   readonly shapeDilationM?: number;
   readonly zoneGuid?: string;
-  /** Ocean body surface extent in meters (`UWaterBodyOceanComponent::OceanExtents`, defaults to [512, 512] m); independent of Zone span and transform. */
+  /** Ocean body surface extent in meters (defaults to [512, 512] m); independent of Zone span and transform. */
   readonly oceanExtentM?: WaterVec2;
-  /** Defaults to true (`UWaterBodyOceanComponent::bCenterOnWaterZone = true`). */
+  /** Centers the ocean surface on its owning WaterZone; defaults to true. */
   readonly centerOnWaterZone?: boolean;
   /** Optional persisted world-space XZ fallback used when the WaterZone is not at world origin. */
   readonly savedZoneLocationWorldXZ?: WaterVec2;
   readonly waveSetGuid?: string;
-  /** Non-negative Ocean dynamic height offset in meters (`UWaterBodyOceanComponent::SetHeightOffset`, clamped via `FMath::Max(0.0f, InHeightOffset)`). */
+  /** Non-negative Ocean dynamic height offset in meters (clamped to >= 0). */
   readonly heightOffsetM?: number;
   readonly customMeshOverrideGuid?: string;
   readonly riverToLakeTransitionMaterialGuid?: string;
@@ -141,7 +141,7 @@ type WaterBodyOptionalFields = {
     readonly receiveShadow?: boolean;
     readonly visible?: boolean;
   };
-  /** Interior island cutout rings in local XZ meters (used by Ocean shoreline island cutouts via cooked footprint/closed Ocean `spline`; UE 5.8 Lake meshes triangulate a single closed outer spline without island/exclusion holes). */
+  /** Interior island cutout rings in local XZ meters (used by Ocean shoreline island cutouts via cooked footprint/closed Ocean `spline`; Lake meshes triangulate a single closed outer spline without island/exclusion holes). */
   readonly holes?: readonly (readonly WaterVec2[])[];
   readonly waveBounds?: {
     readonly minimumM: number;

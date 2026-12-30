@@ -27,7 +27,7 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
     1.30990195, 0.1, 1.15, 0.0, vec3<f32>(1.0), vec3<f32>(0.85), 0.0, vec3<f32>(0.0));
 }`;
 
-const UE58_WATER_BASE_PARAMETERS = {
+const STOCK_WATER_BASE_PARAMETERS = {
   waterAlbedo: Object.freeze([0.85, 0.85, 0.85] as const),
   waterRoughness: 0.02,
   waterFresnelRoughness: 0.1,
@@ -101,12 +101,7 @@ const UE58_WATER_BASE_PARAMETERS = {
   simFlowmapDetection: 1.5,
   simulationFlowmapSpeed: 0.75,
 
-  // Water_Underside.uasset V7 binary truth:
-  // CriticalAngleDot @ 0x1c155 = 0.225 (6666663e)
-  // CriticalAngleWidth @ 0x1c299 = 0.01 (0ad7233c)
-  // CriticalAngleBendWidth @ 0x1c521 = -0.75 (000040bf)
-  // RefractionBottomAmount @ 0x1c3dd = 1.0 (0000803f)
-  // LipRefraction @ 0x1c665 = 0.95 (3333733f)
+  // Underwater underside total-internal-reflection default parameters:
   criticalAngleDot: 0.225,
   criticalAngleWidth: 0.01,
   criticalAngleBendWidth: -0.75,
@@ -115,220 +110,224 @@ const UE58_WATER_BASE_PARAMETERS = {
 } as const;
 
 const STOCK_WATER_SURFACE_PARAMETERS: readonly MaterialParameter[] = [
-  { name: 'waterAlbedo', type: 'vec3', default: [...UE58_WATER_BASE_PARAMETERS.waterAlbedo] },
-  { name: 'waterRoughness', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.waterRoughness },
+  { name: 'waterAlbedo', type: 'vec3', default: [...STOCK_WATER_BASE_PARAMETERS.waterAlbedo] },
+  { name: 'waterRoughness', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.waterRoughness },
   {
     name: 'waterFresnelRoughness',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.waterFresnelRoughness,
+    default: STOCK_WATER_BASE_PARAMETERS.waterFresnelRoughness,
   },
-  { name: 'waterSpecular', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.waterSpecular },
-  { name: 'fresnelSpecular', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.fresnelSpecular },
+  { name: 'waterSpecular', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.waterSpecular },
+  { name: 'fresnelSpecular', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.fresnelSpecular },
   {
     name: 'waterFresnelExponent',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.waterFresnelExponent,
+    default: STOCK_WATER_BASE_PARAMETERS.waterFresnelExponent,
   },
-  { name: 'refractionNear', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.refractionNear },
-  { name: 'refractionFar', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.refractionFar },
+  { name: 'refractionNear', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.refractionNear },
+  { name: 'refractionFar', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.refractionFar },
   {
     name: 'refractionDistanceM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.refractionDistanceM,
+    default: STOCK_WATER_BASE_PARAMETERS.refractionDistanceM,
   },
   {
     name: 'refractionDepthBiasM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.refractionDepthBiasM,
+    default: STOCK_WATER_BASE_PARAMETERS.refractionDepthBiasM,
   },
   {
     name: 'absorptionDistanceM',
     type: 'vec3',
-    default: [...UE58_WATER_BASE_PARAMETERS.absorptionDistanceM],
+    default: [...STOCK_WATER_BASE_PARAMETERS.absorptionDistanceM],
   },
-  { name: 'absorptionScale', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.absorptionScale },
+  { name: 'absorptionScale', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.absorptionScale },
   {
     name: 'scatteringColor',
     type: 'vec3',
-    default: [...UE58_WATER_BASE_PARAMETERS.scatteringColor],
+    default: [...STOCK_WATER_BASE_PARAMETERS.scatteringColor],
   },
   {
     name: 'scatteringScalePerM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.scatteringScalePerM,
+    default: STOCK_WATER_BASE_PARAMETERS.scatteringScalePerM,
   },
   {
     name: 'foamScatteringColor',
     type: 'vec3',
-    default: [...UE58_WATER_BASE_PARAMETERS.foamScatteringColor],
+    default: [...STOCK_WATER_BASE_PARAMETERS.foamScatteringColor],
   },
   {
     name: 'foamScatteringScalePerM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.foamScatteringScalePerM,
+    default: STOCK_WATER_BASE_PARAMETERS.foamScatteringScalePerM,
   },
-  { name: 'anisotropy', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.anisotropy },
+  { name: 'anisotropy', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.anisotropy },
   {
     name: 'colorScaleBehindWater',
     type: 'vec3',
-    default: [...UE58_WATER_BASE_PARAMETERS.colorScaleBehindWater],
+    default: [...STOCK_WATER_BASE_PARAMETERS.colorScaleBehindWater],
   },
   {
     name: 'waterOpacityMaskOffsetM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.waterOpacityMaskOffsetM,
+    default: STOCK_WATER_BASE_PARAMETERS.waterOpacityMaskOffsetM,
   },
-  { name: 'nearWaterScaleM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.nearWaterScaleM },
+  { name: 'nearWaterScaleM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.nearWaterScaleM },
   {
     name: 'distantWaterScaleM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.distantWaterScaleM,
+    default: STOCK_WATER_BASE_PARAMETERS.distantWaterScaleM,
   },
-  { name: 'distantWaterSpeed', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.distantWaterSpeed },
+  {
+    name: 'distantWaterSpeed',
+    type: 'f32',
+    default: STOCK_WATER_BASE_PARAMETERS.distantWaterSpeed,
+  },
   {
     name: 'nearNormalStrength',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.nearNormalStrength,
+    default: STOCK_WATER_BASE_PARAMETERS.nearNormalStrength,
   },
   {
     name: 'distantNormalStrength',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.distantNormalStrength,
+    default: STOCK_WATER_BASE_PARAMETERS.distantNormalStrength,
   },
   {
     name: 'distantNormalStrengthB',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.distantNormalStrengthB,
+    default: STOCK_WATER_BASE_PARAMETERS.distantNormalStrengthB,
   },
   {
     name: 'farNormalFresnelPower',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.farNormalFresnelPower,
+    default: STOCK_WATER_BASE_PARAMETERS.farNormalFresnelPower,
   },
   {
     name: 'waterDistantNormalOffsetM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.waterDistantNormalOffsetM,
+    default: STOCK_WATER_BASE_PARAMETERS.waterDistantNormalOffsetM,
   },
   {
     name: 'waterDistantNormalLengthM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.waterDistantNormalLengthM,
+    default: STOCK_WATER_BASE_PARAMETERS.waterDistantNormalLengthM,
   },
   {
     name: 'oceanPatchDomainSizeM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.oceanPatchDomainSizeM,
+    default: STOCK_WATER_BASE_PARAMETERS.oceanPatchDomainSizeM,
   },
-  { name: 'enableWaves', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.enableWaves },
-  { name: 'enableRiver', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.enableRiver },
-  { name: 'enableOceanFoam', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.enableOceanFoam },
+  { name: 'enableWaves', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.enableWaves },
+  { name: 'enableRiver', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.enableRiver },
+  { name: 'enableOceanFoam', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.enableOceanFoam },
   {
     name: 'enableWaveVelocityMask',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.enableWaveVelocityMask,
+    default: STOCK_WATER_BASE_PARAMETERS.enableWaveVelocityMask,
   },
   {
     name: 'velocityToMaskWavesMps',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.velocityToMaskWavesMps,
+    default: STOCK_WATER_BASE_PARAMETERS.velocityToMaskWavesMps,
   },
   {
     name: 'riverTimeModulationSizeM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverTimeModulationSizeM,
+    default: STOCK_WATER_BASE_PARAMETERS.riverTimeModulationSizeM,
   },
   {
     name: 'riverNormalFlatness',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverNormalFlatness,
+    default: STOCK_WATER_BASE_PARAMETERS.riverNormalFlatness,
   },
   {
     name: 'riverFlowmapDepthDensityPerM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverFlowmapDepthDensityPerM,
+    default: STOCK_WATER_BASE_PARAMETERS.riverFlowmapDepthDensityPerM,
   },
   {
     name: 'riverFlowmapDepthBiasM',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverFlowmapDepthBiasM,
+    default: STOCK_WATER_BASE_PARAMETERS.riverFlowmapDepthBiasM,
   },
   {
     name: 'riverFlowmapSpeedPerMps',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverFlowmapSpeedPerMps,
+    default: STOCK_WATER_BASE_PARAMETERS.riverFlowmapSpeedPerMps,
   },
   {
     name: 'riverFlowmapDetectionVelocityMps',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.riverFlowmapDetectionVelocityMps,
+    default: STOCK_WATER_BASE_PARAMETERS.riverFlowmapDetectionVelocityMps,
   },
-  { name: 'riverFoamScaleM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.riverFoamScaleM },
-  { name: 'foamDistanceM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamDistanceM },
-  { name: 'depthForDfFoamM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.depthForDfFoamM },
-  { name: 'foamDepthMinM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamDepthMinM },
-  { name: 'foamMacroScaleM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamMacroScaleM },
-  { name: 'frontFoamScaleM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.frontFoamScaleM },
-  { name: 'foamAttachment', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamAttachment },
-  { name: 'foamContrast', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamContrast },
-  { name: 'foamPower', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamPower },
-  { name: 'foamBoost', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamBoost },
-  { name: 'foamHeightBias', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamHeightBias },
+  { name: 'riverFoamScaleM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.riverFoamScaleM },
+  { name: 'foamDistanceM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamDistanceM },
+  { name: 'depthForDfFoamM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.depthForDfFoamM },
+  { name: 'foamDepthMinM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamDepthMinM },
+  { name: 'foamMacroScaleM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamMacroScaleM },
+  { name: 'frontFoamScaleM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.frontFoamScaleM },
+  { name: 'foamAttachment', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamAttachment },
+  { name: 'foamContrast', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamContrast },
+  { name: 'foamPower', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamPower },
+  { name: 'foamBoost', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamBoost },
+  { name: 'foamHeightBias', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamHeightBias },
   {
     name: 'frontFoamHeightBias',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.frontFoamHeightBias,
+    default: STOCK_WATER_BASE_PARAMETERS.frontFoamHeightBias,
   },
-  { name: 'foamScatterBias', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamScatterBias },
+  { name: 'foamScatterBias', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamScatterBias },
   {
     name: 'foamTextureBlendMin',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.foamTextureBlendMin,
+    default: STOCK_WATER_BASE_PARAMETERS.foamTextureBlendMin,
   },
   {
     name: 'foamTextureBlendWidth',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.foamTextureBlendWidth,
+    default: STOCK_WATER_BASE_PARAMETERS.foamTextureBlendWidth,
   },
-  { name: 'foamRoughness', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamRoughness },
-  { name: 'foamOpacity', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamOpacity },
+  { name: 'foamRoughness', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamRoughness },
+  { name: 'foamOpacity', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamOpacity },
   {
     name: 'foamNormalIntensity',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.foamNormalIntensity,
+    default: STOCK_WATER_BASE_PARAMETERS.foamNormalIntensity,
   },
-  { name: 'foamWaveNormalZ', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.foamWaveNormalZ },
-  { name: 'foamEmissive', type: 'vec3', default: [...UE58_WATER_BASE_PARAMETERS.foamEmissive] },
-  { name: 'simFoamScaleM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.simFoamScaleM },
-  { name: 'simFoamContrast', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.simFoamContrast },
-  { name: 'simFoamDepthMinM', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.simFoamDepthMinM },
+  { name: 'foamWaveNormalZ', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.foamWaveNormalZ },
+  { name: 'foamEmissive', type: 'vec3', default: [...STOCK_WATER_BASE_PARAMETERS.foamEmissive] },
+  { name: 'simFoamScaleM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.simFoamScaleM },
+  { name: 'simFoamContrast', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.simFoamContrast },
+  { name: 'simFoamDepthMinM', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.simFoamDepthMinM },
   {
     name: 'simFlowmapDetection',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.simFlowmapDetection,
+    default: STOCK_WATER_BASE_PARAMETERS.simFlowmapDetection,
   },
   {
     name: 'simulationFlowmapSpeed',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.simulationFlowmapSpeed,
+    default: STOCK_WATER_BASE_PARAMETERS.simulationFlowmapSpeed,
   },
-  { name: 'criticalAngleDot', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.criticalAngleDot },
+  { name: 'criticalAngleDot', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.criticalAngleDot },
   {
     name: 'criticalAngleWidth',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.criticalAngleWidth,
+    default: STOCK_WATER_BASE_PARAMETERS.criticalAngleWidth,
   },
   {
     name: 'criticalAngleBendWidth',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.criticalAngleBendWidth,
+    default: STOCK_WATER_BASE_PARAMETERS.criticalAngleBendWidth,
   },
   {
     name: 'refractionBottomAmount',
     type: 'f32',
-    default: UE58_WATER_BASE_PARAMETERS.refractionBottomAmount,
+    default: STOCK_WATER_BASE_PARAMETERS.refractionBottomAmount,
   },
-  { name: 'lipRefraction', type: 'f32', default: UE58_WATER_BASE_PARAMETERS.lipRefraction },
+  { name: 'lipRefraction', type: 'f32', default: STOCK_WATER_BASE_PARAMETERS.lipRefraction },
   { name: 'waterNormalTexture', type: 'texture' },
   { name: 'riverFlowNormalTexture', type: 'texture' },
   { name: 'waterFoamTexture', type: 'texture' },
@@ -572,7 +571,7 @@ describe('Single-Layer Water static switches and deformation contracts', () => {
       expectedOceanPatch: true,
       expectedDynamicFoam: true,
     },
-  ])('derives WaterAdvanced compile defines and prunes waterOceanPatchTexture when disabled: %j', async ({
+  ])('derives optional water simulation compile defines and prunes waterOceanPatchTexture when disabled: %j', async ({
     switches,
     withFoam,
     expectedOceanPatch,
@@ -597,10 +596,10 @@ describe('Single-Layer Water static switches and deformation contracts', () => {
         async (_src, opt) => {
           expect(opt?.defines?.WATER_OCEAN_PATCH).toBe(expectedOceanPatch);
           expect(opt?.defines?.WATER_DYNAMIC_FOAM_AVAILABLE).toBe(expectedDynamicFoam);
-          throw new Error('WaterAdvanced defines checked');
+          throw new Error('water simulation defines checked');
         },
       ),
-    ).rejects.toThrow('WaterAdvanced defines checked');
+    ).rejects.toThrow('water simulation defines checked');
   });
 
   it.each([

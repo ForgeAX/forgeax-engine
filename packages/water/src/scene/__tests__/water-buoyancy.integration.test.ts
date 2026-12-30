@@ -1330,14 +1330,14 @@ describe('Water buoyancy fixed Runtime assembly', () => {
       const step = row.result.unwrap();
       const rootDyn = physics.getCommittedBodyDynamics?.(root).unwrap();
       expect(rootDyn?.localCenterOfMassM[0]).toBeCloseTo(0.5, 4);
-      // BuoyancyComponent.cpp:454: world centerLocationM is strictly TransformPosition(RelativeLocation), never +LocalCOM.
+      // World centerLocationM is strictly TransformPosition(relativeLocation), never +localCOM.
       expect(
         (step.pontoons[0]?.centerLocationM[0] ?? 0) - (rootDyn?.positionM[0] ?? 0),
       ).toBeCloseTo(-2, 2);
       expect(
         (step.pontoons[1]?.centerLocationM[0] ?? 0) - (rootDyn?.positionM[0] ?? 0),
       ).toBeCloseTo(4, 2);
-      // BuoyancyComponent.cpp:406-418: bCenterPontoonsOnCOM shifts coefficient solve only.
+      // centerPontoonsOnCOM shifts the coefficient weight solve only.
       expect(step.pontoons.map((p) => p.coefficient)).toEqual([0.5, 0.5]);
       // WaterPontoonSet downstream rotation fields are forwarded and produce alignment torque.
       expect(Math.hypot(...step.downstreamTorqueNm)).toBeGreaterThan(0);

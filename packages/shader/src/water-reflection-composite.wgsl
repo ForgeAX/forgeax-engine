@@ -1,6 +1,7 @@
-// UE 5.8 SingleLayerWaterComposite.usf:170-278 & SingleLayerWaterRendering.cpp:1770-1849
-// Deferred Single-Layer Water Reflection Composite (Skylight / Prefiltered Env + HZB SSR + EnvBRDF + ShoreOpacity + Underwater Transmittance).
-// Composites onto SceneColor with TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha>.
+// Deferred Single-Layer Water Reflection Composite
+// Combines Skylight / Prefiltered EnvCube, HZB SSR / DynamicGI reflections, split-sum EnvBRDF,
+// shore depth fade, underwater transmittance, and optional 3D volumetric fog.
+// Composites onto SceneColor with premultiplied additive + transmittance alpha blend (One, SrcAlpha).
 
 struct WaterReflectionCompositeParams {
   inverseViewProj : mat4x4<f32>,
@@ -9,7 +10,7 @@ struct WaterReflectionCompositeParams {
   projection : vec4<f32>,
   // xyz = cameraPosWS, w = envCubeMaxMip
   cameraPosAndMaxMip : vec4<f32>,
-  // xy = minUV, zw = maxUV (UE 5.8 SingleLayerWaterCommon.ush:47-56 0.55px guard band)
+  // xy = minUV, zw = maxUV (0.55px guard band against edge clamping bleed)
   sceneNoWaterMinMaxUv : vec4<f32>,
   // x = envCubeIntensity, y = skyIntensity, z = envCubeYInverted (1.0 / 0.0), w = hasEnvCube (1.0 / 0.0)
   envParams : vec4<f32>,
@@ -18,7 +19,7 @@ struct WaterReflectionCompositeParams {
   // rgb = skyBottomColor, w = volumetricFogMaxDist (0.0 when 3D froxel volumetric fog disabled)
   skyBottomColor : vec4<f32>,
   // x = cameraIsUnderWater (0u / 1u), y = ssrEnabled (0u / 1u),
-  // z = bit0: lumenHwrtEnabled, bits[16..31]: unorm16 maxReflectionRoughness (0 -> 0.4 default),
+  // z = bit0: dynamicGiEnabled, bits[16..31]: unorm16 maxReflectionRoughness (0 -> 0.4 default),
   // w = hasVolumetricFog3d (0u / 1u)
   flags : vec4<u32>,
 };
@@ -61,7 +62,7 @@ fn waterCompositeConvertFromDeviceZ(rawDeviceZ : f32, projection : vec4<f32>) ->
   return nearM / max(clampedZ + (1.0 - clampedZ) * nearOverFar, 1e-7);
 }
 
-// UE 5.8 SingleLayerWaterCommon.ush:113-156: SampleSceneDepthWithoutWaterBilateral
+// Depth-aware bilateral sampling of the opaque-behind-water depth buffer (rejects foreground taps).
 fn sampleSceneDepthWithoutWaterBilateral(
   sceneNoWaterUv : vec2<f32>,
   waterDepthM : f32,
@@ -87,7 +88,7 @@ fn sampleSceneDepthWithoutWaterBilateral(
       let tapPx = clamp(first + vec2<i32>(x, y), vec2<i32>(0), maxPx);
       let tapDeviceZ = textureLoad(sceneNoWaterDepthTexture, tapPx, 0);
       let tapDepthM = waterCompositeConvertFromDeviceZ(tapDeviceZ, projection);
-      // UE 5.8 SingleLayerWaterCommon.ush:137-138: include linear depth slope tolerance across quad.
+      // Reject taps significantly in front of the water surface, allowing screen-space depth slope tolerance.
       let bilateralWeight = select(0.0, 1.0, (tapDepthM + slopeToleranceM) >= waterDepthM);
       let w = bilinearWeight * bilateralWeight;
       if (w > 0.0) {
@@ -125,7 +126,7 @@ fn waterCompositeViewDirection(worldPos : vec3<f32>) -> vec3<f32> {
   return select(vec3<f32>(0.0, 1.0, 0.0), toCam / dist, dist > 1e-6);
 }
 
-// UE 5.8 ReflectionEnvironmentShared.ush:125-129: GetOffSpecularPeakReflectionDir
+// Dominant off-specular reflection direction for GGX IBL (Lagarde & de Rousiers 2014, Frostbite PBR).
 fn getOffSpecularPeakReflectionDir(normal : vec3<f32>, reflectionVector : vec3<f32>, roughness : f32) -> vec3<f32> {
   let a = roughness * roughness;
   let dir = mix(normal, reflectionVector, (1.0 - a) * (sqrt(max(1.0 - a, 0.0)) + a));
@@ -133,8 +134,8 @@ fn getOffSpecularPeakReflectionDir(normal : vec3<f32>, reflectionVector : vec3<f
   return select(normal, dir / len, len > 1e-6);
 }
 
-// UE 5.8 BRDF.ush:610-631: EnvBRDFApproxLazarov + EnvBRDFApprox
-fn envBrdfApproxUe5(specularColor : vec3<f32>, roughness : f32, noV : f32) -> vec3<f32> {
+// Analytical split-sum environment BRDF fit (Lazarov 2013, SIGGRAPH PBR Course).
+fn envBrdfApproxLazarov(specularColor : vec3<f32>, roughness : f32, noV : f32) -> vec3<f32> {
   let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
   let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
   let r = roughness * c0 + c1;
@@ -182,8 +183,7 @@ fn evaluateWaterReflectionComposite(
   let viewSize = vec2<f32>(max(textureDimensions(waterDepthTexture, 0), vec2<u32>(1u)));
   let bufferUv = positionXY / viewSize;
 
-  // Compute water depth and linear slope tolerance in uniform control flow prior to discard
-  // (UE 5.8 SingleLayerWaterCommon.ush:137-138).
+  // Compute water depth and linear slope tolerance in uniform control flow prior to discard.
   let waterDeviceZ = textureLoad(waterDepthTexture, pixel, 0);
   let validWaterDeviceZ = waterCompositeFinite(waterDeviceZ) && waterDeviceZ > 0.0;
   let waterDepthM = select(0.0, waterCompositeConvertFromDeviceZ(waterDeviceZ, u_params.projection), validWaterDeviceZ);
@@ -192,17 +192,17 @@ fn evaluateWaterReflectionComposite(
   let ssrMax = ssrDims - vec2<i32>(1);
   let ssrPixel = clamp(pixel, vec2<i32>(0), ssrMax);
   var ssrSample = textureLoad(waterSsrTexture, ssrPixel, 0);
-  let useLumenHwrt = (u_params.flags.z & 1u) != 0u;
+  let useDynamicGi = (u_params.flags.z & 1u) != 0u;
   let rawMaxRoughQ = u_params.flags.z >> 16u;
-  let lumenMaxRough = max(select(f32(rawMaxRoughQ) * (1.0 / 65535.0), 0.4, rawMaxRoughQ == 0u), 0.08);
-  let lumenValidCenter =
+  let dynamicGiMaxRough = max(select(f32(rawMaxRoughQ) * (1.0 / 65535.0), 0.4, rawMaxRoughQ == 0u), 0.08);
+  let dynamicGiValidCenter =
     waterCompositeFinite(ssrSample.r) &&
     waterCompositeFinite(ssrSample.g) &&
     waterCompositeFinite(ssrSample.b) &&
     ssrSample.r >= 0.0 &&
     ssrSample.a > 0.0;
-  if (useLumenHwrt && !lumenValidCenter && decoded.roughness < lumenMaxRough) {
-    // UE 5.9 SLW Lumen HWRT crest fallback: Gerstner crests can lift 1-2 px above the undisplaced
+  if (useDynamicGi && !dynamicGiValidCenter && decoded.roughness < dynamicGiMaxRough) {
+    // Wave-crest neighbor fallback: displaced crests can lift 1-2 px above the undisplaced
     // prepass silhouette; fall back to the nearest traced neighbor instead of leaking outdoor sky IBL.
     var nbOffsets = array<vec2<i32>, 6>(
       vec2<i32>(0, 1), vec2<i32>(0, 2), vec2<i32>(0, -1),
@@ -232,7 +232,7 @@ fn evaluateWaterReflectionComposite(
     u_params.projection,
   );
 
-  // UE 5.8 SingleLayerWaterComposite.usf:184-185
+  // Signed optical path thickness between water surface and underlying opaque depth.
   let cameraIsUnderWater = u_params.flags.x != 0u;
   let deltaDepthM = select(opaqueDepthM - waterDepthM, waterDepthM, cameraIsUnderWater);
   if (!(deltaDepthM > 0.0)) {
@@ -248,27 +248,33 @@ fn evaluateWaterReflectionComposite(
   let r = getOffSpecularPeakReflectionDir(n, mirrorDir, decoded.roughness);
 
   var reflection = vec3<f32>(0.0);
-  let envSample = sampleWaterEnvironmentReflection(r, decoded.roughness);
+  // Above-water wave back-slopes at grazing elevation can reflect slightly below horizontal (r.y < 0).
+  // Physically those rays strike adjacent water waves reflecting the horizon sky, not the Skylight's
+  // solid black lower hemisphere (lowerHemisphereIsSolidColor = true, [0,0,0]).
+  let envReflDir = select(
+    r,
+    normalize(vec3<f32>(r.x, max(r.y, 0.015), r.z)),
+    n.y > 0.0 && r.y < 0.015,
+  );
+  let envSample = sampleWaterEnvironmentReflection(envReflDir, decoded.roughness);
   if (decoded.reflectionsEnabled) {
-    if (useLumenHwrt && u_params.flags.y != 0u) {
-      let hasValidLumen =
+    if (useDynamicGi && u_params.flags.y != 0u) {
+      let hasValidDynamicGi =
         waterCompositeFinite(ssrSample.r) &&
         waterCompositeFinite(ssrSample.g) &&
         waterCompositeFinite(ssrSample.b) &&
         ssrSample.r >= 0.0 &&
         ssrSample.a > 0.0;
-      if (decoded.roughness >= lumenMaxRough || !hasValidLumen) {
-        // UE 5.9 SingleLayerWaterComposite.usf:223-233: rough/choppy water beyond
-        // maxReflectionRoughness (or untraced invalid sentinel pixel < 0) falls back cleanly
-        // to prefiltered EnvCube / SkyLight IBL so choppy water never turns black.
+      if (decoded.roughness >= dynamicGiMaxRough || !hasValidDynamicGi) {
+        // Rough/choppy water beyond maxReflectionRoughness (or untraced invalid sentinel pixel < 0)
+        // falls back cleanly to prefiltered EnvCube / SkyLight IBL so choppy water never turns black.
         reflection = envSample;
       } else {
-        // UE 5.9 IndirectLightRendering.cpp & SingleLayerWaterComposite.usf: traced smooth water
-        // uses Lumen HWRT directly (zero outdoor sky IBL leak indoors) and blends smoothly into
-        // EnvCube / SkyLight IBL across the 0.12 roughness cutoff band.
-        let lumenRgb = max(ssrSample.rgb, vec3<f32>(0.0));
-        let lumenFade = clamp((lumenMaxRough - decoded.roughness) / 0.12, 0.0, 1.0);
-        reflection = mix(envSample, lumenRgb, lumenFade);
+        // Traced smooth water uses DynamicGi HWRT directly (zero outdoor sky IBL leak indoors) and
+        // blends smoothly into EnvCube / SkyLight IBL across the 0.12 roughness cutoff band.
+        let dynamicGiRgb = max(ssrSample.rgb, vec3<f32>(0.0));
+        let dynamicGiFade = clamp((dynamicGiMaxRough - decoded.roughness) / 0.12, 0.0, 1.0);
+        reflection = mix(envSample, dynamicGiRgb, dynamicGiFade);
       }
     } else {
       reflection = envSample;
@@ -276,21 +282,21 @@ fn evaluateWaterReflectionComposite(
         let ssrAlpha = clamp(ssrSample.a, 0.0, 1.0);
         let ssrRgb = select(vec3<f32>(0.0), max(ssrSample.rgb, vec3<f32>(0.0)),
           waterCompositeFinite(ssrSample.r) && waterCompositeFinite(ssrSample.g) && waterCompositeFinite(ssrSample.b));
-        // UE 5.8 SingleLayerWaterComposite.usf:233: Reflection = SSR.rgb + Reflection * (1 - a)
+        // Premultiplied SSR over prefiltered environment reflection: SSR.rgb + env * (1 - alpha).
         reflection = ssrRgb + reflection * (1.0 - ssrAlpha);
       }
     }
   }
 
-  // UE 5.8 SingleLayerWaterComposite.usf:237, 247-251
-  let envBrdfValue = envBrdfApproxUe5(decoded.specularColor, decoded.roughness, noV) * clamp(decoded.coverage, 0.0, 1.0);
+  // Scale reflection radiance by split-sum Fresnel EnvBRDF and material coverage.
+  let envBrdfValue = envBrdfApproxLazarov(decoded.specularColor, decoded.roughness, noV) * clamp(decoded.coverage, 0.0, 1.0);
   reflection *= envBrdfValue;
 
-  // UE 5.8 SingleLayerWaterComposite.usf:250: saturate(DeltaDepth_cm * 0.02f) == clamp(deltaDepthM * 2.0, 0.0, 1.0)
+  // Smooth shoreline reflection fade over the first 0.5 m of water depth: clamp(deltaDepthM * 2.0, 0, 1).
   let shoreOpacity = clamp(deltaDepthM * 2.0, 0.0, 1.0);
   reflection *= shoreOpacity;
 
-  // UE 5.8 SingleLayerWaterComposite.usf:254-266
+  // Underwater camera view attenuates both surface reflection and transmitted scene radiance.
   var transmittanceToScene = vec3<f32>(1.0);
   if (cameraIsUnderWater) {
     transmittanceToScene *= vec3<f32>(1.0) - envBrdfValue;
@@ -353,9 +359,9 @@ fn fs_water_reflection_composite_full(in : WaterCompositeVertexOut) -> @location
   return evaluateWaterReflectionComposite(pixel, in.position.xy, decodeFullWaterComposite(pixel));
 }
 
-// UE 5.9 SingleLayerWaterComposite.usf: apply camera->water-surface 3D IntegratedLightScattering
-// froxel fog to both the already-shaded water body (dst * out.a) and water reflections (out.rgb)
-// in one blend pass (BF_One, BF_SourceAlpha): final = (dst * trans + refl) * fogTrans + fogInscatter.
+// Apply camera->water-surface 3D integrated froxel volumetric fog to both the already-shaded
+// water body (dst * out.a) and water reflections (out.rgb) in one blend pass (One, SrcAlpha):
+// final = (dst * trans + refl) * fogTrans + fogInscatter.
 fn applyWaterVolumetricFog3d(
   compositeOut : vec4<f32>,
   pixel : vec2<i32>,

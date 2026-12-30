@@ -1,12 +1,9 @@
 // _fixtures.ts — reversed-Z double-precision reference matrices + projection-correctness probe table (T-019, AC-05)
 //
-// Reference SSOT: `.forgeax-harness/knowledge-base/wiki/reversed-z-projection.md` §7.2 / §7.3 / §7.4.
-// Numbers are computed in IEEE-754 float64 (cross-checked against Python's `math` stdlib);
-// this library's Float32Array implementation matches within 1e-5 tolerance.
-//
-// Related: requirements §AC-05 reversed-Z fixture error ≤ 1e-5;
-//          research §Finding 6.2 double-precision reference fixture (copied verbatim);
-//          wiki/reversed-z-projection.md §7.2 finite + §7.3 infinite + §7.4 projection probes.
+// Double-precision reference matrices for WebGPU [0, 1] reversed-Z perspective projection
+// (finite far, infinite far, and depth-probe samples).
+// Numbers are computed in IEEE-754 float64; this library's Float32Array implementation
+// matches within 1e-5 tolerance.
 
 /** AC-05 fixed input: fovy=π/4, aspect=16/9, near=0.1, far=100. */
 export const PERSPECTIVE_REVERSE_Z_FINITE_INPUT = {

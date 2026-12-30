@@ -186,9 +186,6 @@ class V8Host {
 
   uint64_t unhandled_rejection_count() const { return unhandled_rejections_; }
 
-  // Symmetric external BackingStore memory accounting (anti-Jetsam).
-  std::shared_ptr<std::atomic<int64_t>> external_freed_bytes() const { return external_freed_bytes_; }
-  void DrainExternalMemoryAdjustments();
   void SetPumpTraceThresholdMs(double threshold_ms);
   std::string GetPumpTraceSummaryJson() const;
   V8ProfilerBridge& profiler_bridge() { return profiler_bridge_; }
@@ -227,7 +224,6 @@ class V8Host {
   bool InstallBootstrapHelpers(v8::Local<v8::Context> ctx);
 
   struct PumpTraceSample {
-    double ext_mem_ms = 0.0;
     double v8_plat_ms = 0.0;
     uint32_t v8_plat_n = 0;
     double xthread_ms = 0.0;
@@ -249,7 +245,6 @@ class V8Host {
     uint64_t slow_pumps = 0;
     double max_pump_ms = 0.0;
     double max_active_ms = 0.0;
-    double sum_ext_mem_ms = 0.0;
     double sum_v8_plat_ms = 0.0;
     double sum_xthread_ms = 0.0;
     double sum_vsync_ms = 0.0;
@@ -316,10 +311,6 @@ class V8Host {
   std::unordered_set<uint64_t> cancelled_rafs_;
   double last_raf_fire_ms_ = 0.0;
   std::atomic<bool> has_os_vsync_{false};
-
-  // Symmetric external BackingStore freed-bytes accumulator (thread-safe for GC deleters).
-  std::shared_ptr<std::atomic<int64_t>> external_freed_bytes_ =
-      std::make_shared<std::atomic<int64_t>>(0);
 
   // Unhandled promise rejection tracking (Isolate thread only).
   std::vector<PendingRejection> pending_rejections_;

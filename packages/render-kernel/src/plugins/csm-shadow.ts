@@ -7,7 +7,7 @@ import {
   importTypedShadowArrayTargets,
   KernelTypedShadowArrayPool,
   WGSL_FORWARD_SHADOW_PROJECTION,
-} from '@forgeax/engine-shader/srp-csm-shadow';
+} from '@forgeax/engine-shader/feature-csm-shadow';
 import type {} from '../graph/render-plugin-host.js';
 
 /** Pure-ESM Cordis plugin supplying Reverse-Z CSM/Spot/Point typed-array shadow passes and cache. */

@@ -69,12 +69,12 @@
   "pairwiseEpsilonAbs": 0.05,
   "provenance": {
     "generatorPath": "apps/parity/color-lighting/cases/direct-light/generate-canonical-direct-light-oracle.mjs",
-    "generatorSha256": "sha256:65177ab6f6f1fe327c339cc5d89391a444c8bdf49e6418bd3f9ebd1151ec1606",
-    "inputDigest": "sha256:f0b80c1410657cce7ef653943a7784ba8ad55f13a771796c4f277fbfdba1f727",
+    "generatorSha256": "sha256:7582e76f96dbe023075b1ab12ab9fd15f044bf05ce895eefca77858b612aa0fc",
+    "inputDigest": "sha256:67514212f623efc565c77de4c80f22b19be1dd77d18152fa85a2189c364d01b8",
     "formula": "linear RGB: sum directional and four colored point Lambert terms; spot=intensity*normalDot*clamp(1-(distance/range)^4,0,1)^2/distance^2*baseColor/pi; shadow=nonSpot*0.55; lit=shadow+spot*0.6; clearcoat=lit*(1+(1-0.9))",
     "frozenSource": "SPOT_SHADOW_SCENES plus calibration/three-r184-finite-range-authority.json, the fixed directional/point setup and receiver baseColor/clearcoat constants in main.ts; no logs, GPU observations, or current observed values",
-    "sceneSourceSha256": "sha256:162525e8d2baca892cd1719974bb07634514bb2677412d04e376b89f90ee56e1",
-    "materialSourceSha256": "sha256:ac949c612eef74e2a11b3a3b9736314802f446e39e9fa511c2fc5a32e2d9e727",
+    "sceneSourceSha256": "sha256:7e3d3a165454f9c7971a0e87b1c8c6782d0619f13f72ed21cb37c74e5b959467",
+    "materialSourceSha256": "sha256:5ac4de0bfadb2be75ed7692c0e28713ddefd98c98cd848941f322dfdbc6115f8",
     "command": "node --experimental-strip-types apps/parity/color-lighting/cases/direct-light/generate-canonical-direct-light-oracle.mjs",
     "payloadEncoding": "UTF-8 canonical JSON without whitespace; payload excludes this provenance field",
     "payloadBytesSha256": "sha256:b7dffe74a5ee9e4b47d851bb348b6761f522514fdc54fa186c0cea27bee346af"

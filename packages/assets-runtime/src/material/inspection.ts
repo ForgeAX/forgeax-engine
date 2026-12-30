@@ -135,6 +135,7 @@ export function inspectReady(ready: MaterialReady): MaterialRuntimeInfo {
       })),
     })),
     dependencies: [
+      ...ready.record.refs.parent,
       ...ready.record.refs.textures,
       ...ready.record.refs.samplers,
       ...ready.record.refs.modules,

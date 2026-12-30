@@ -101,7 +101,7 @@ export function engineShaderSourceDigest(root: string): string | undefined {
   } catch {
     // A shader-only consumer has no package-owned VFX entries.
   }
-  // Include Water plugin shaders directory (UE AddShaderSourceDirectoryMapping "/Plugin/Water").
+  // Include Water package shaders directory.
   try {
     let waterShadersRoot: string | undefined;
     try {

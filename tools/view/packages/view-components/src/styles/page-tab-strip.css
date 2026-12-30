@@ -19,17 +19,42 @@
   gap: var(--fx-ref-space-6);
 }
 
+.fx-page-tab-strip__pinned {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--fx-ref-space-2);
+  flex: 0 0 auto;
+  padding-right: var(--fx-ref-space-6);
+  margin-right: var(--fx-ref-space-2);
+  border-right: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  background: var(--fx-color-surface-canvas);
+}
+
 .fx-page-tab-strip__list {
   display: flex;
   align-items: flex-end;
   gap: var(--fx-ref-space-2);
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 1 1 0;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
+  overscroll-behavior-x: contain;
 }
 .fx-page-tab-strip__list::-webkit-scrollbar {
   display: none;
+}
+.fx-page-tab-strip__list[data-overflow-right="true"] {
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+}
+.fx-page-tab-strip__list[data-overflow-left="true"] {
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 100%);
+}
+.fx-page-tab-strip__list[data-overflow-left="true"][data-overflow-right="true"] {
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
 }
 
 .fx-page-tab {

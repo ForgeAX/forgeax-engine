@@ -38,7 +38,7 @@ export default defineFeature({
           intensity: 3,
           castShadow: true,
           shadowFilter: DirectionalShadowFilterValue.pcssHigh,
-          shadowAngularRadius: 0.02,
+          sourceAngle: (2 * 0.02 * 180) / Math.PI,
         } as never,
       })
       .unwrap();

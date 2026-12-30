@@ -11,6 +11,87 @@ import {
   selectFallbackPlugin,
   type TargetCapability,
 } from '@forgeax/engine-plugin/core';
+import type { createOpaqueFogShaderCache } from '@forgeax/engine-shader/feature-atmosphere-sky';
+import type {
+  addLocalExposurePasses,
+  LocalExposureResources,
+} from '@forgeax/engine-shader/feature-auto-exposure';
+import type { buildBloomDownsampleComputeShader } from '@forgeax/engine-shader/feature-bloom';
+import type {
+  addLensFlarePasses,
+  LensPostResources,
+} from '@forgeax/engine-shader/feature-camera-post-effects';
+import type {
+  addClusterLodDebugRasterPass,
+  addClusterLodSelectPass,
+  addGeometryRoutingDebugPass,
+  buildClusterVisibilityViewportWgsl,
+  RendererClusterLodState,
+  resolveClusterLodTopologyOverlay,
+} from '@forgeax/engine-shader/feature-cluster-lod';
+import type {
+  addStandardTypedShadowPasses,
+  createForwardDirectionalShadowRouteAShaders,
+  createForwardScreenDataShaders,
+  evaluateTypedShadowFrameCache,
+  importTypedShadowArrayTargets,
+  KernelTypedShadowArrayPool,
+} from '@forgeax/engine-shader/feature-csm-shadow';
+import type {
+  addDeferredForwardOnlyGbufferPass,
+  addDeferredForwardOpaquePass,
+  addDeferredGBufferPass,
+  addDeferredLightingPass,
+  addDeferredSceneDataPass,
+  buildKernelDeferredGbufferWgsl,
+  buildKernelDeferredLightingWgsl,
+  downgradeDeferredGbufferTemporalToScene4Bgl,
+} from '@forgeax/engine-shader/feature-deferred';
+import type {
+  addKernelDepthPyramidPasses,
+  destroyKernelDepthPyramidShaders,
+  extractProjectionNearFar,
+} from '@forgeax/engine-shader/feature-hzb';
+import type {
+  computeEnvPmremMipCount,
+  pmremCubeUvExtent,
+  prefilterEnvironmentCubemapRgb32f,
+  prefilterEnvironmentCubemapRgba16f,
+} from '@forgeax/engine-shader/feature-ibl-pmrem';
+import type {
+  addStandardOitPasses,
+  buildKernel4BglPbrOitWgsl,
+  buildKernelUniformPbrOitWgsl,
+  createOitAccumulateColorTargets,
+  createOitAccumulateDepthStencil,
+  partitionFallbackTransparentOitDraws,
+  registerOitCompositeShader,
+} from '@forgeax/engine-shader/feature-oit';
+import type {
+  createPlanarMipDownsampleShader,
+  recordPlanarPrefilterMipPasses,
+} from '@forgeax/engine-shader/feature-planar-reflection';
+import type {
+  addMotionBlurPass,
+  MotionBlurCapabilityOptions,
+  MotionBlurResources,
+} from '@forgeax/engine-shader/feature-scene-velocity';
+import type {
+  addKernelDeferredSsrPasses,
+  addKernelSsrSceneColorHistoryCapturePass,
+  importKernelForwardInlineSsrHistory,
+  packSsrViewUbo,
+} from '@forgeax/engine-shader/feature-ssr';
+import type {
+  addVisibilityBufferGBufferPasses,
+  VisibilityBufferController,
+} from '@forgeax/engine-shader/feature-vis-buffer';
+import type {
+  addVirtualShadowMapDebugViewportPass,
+  addVirtualShadowMapPasses,
+  RendererVirtualShadowMapState,
+  resolveVirtualShadowMapTopologyOverlay,
+} from '@forgeax/engine-shader/feature-vsm';
 import type {
   AtmosphereSkyKernelFeatureHandle,
   AtmosphereSkyKernelFeatureOptions,
@@ -26,6 +107,8 @@ import type {
   DepthOfFieldKernelFeatureOptions,
   DepthPyramidKernelFeatureHandle,
   DepthPyramidKernelFeatureOptions,
+  DynamicGiKernelFeatureHandle,
+  DynamicGiKernelFeatureOptions,
   FroxelVolumetricFogFeatureHandle,
   FroxelVolumetricFogFeatureOptions,
   GtaoKernelFeatureHandle,
@@ -33,14 +116,12 @@ import type {
   KernelAssetApi,
   KernelDeferredSsrShaders,
   KernelDepthPyramidShaders,
-  KernelHdrpAoShaders,
   KernelOwnedAssetApi,
+  KernelScreenAoShaders,
   LightShaftBloomKernelFeatureHandle,
   LightShaftBloomKernelFeatureOptions,
   LightShaftOcclusionKernelFeatureHandle,
   LightShaftOcclusionKernelFeatureOptions,
-  LumenHwrtKernelFeatureHandle,
-  LumenHwrtKernelFeatureOptions,
   MorphGeometryKernelFeatureHandle,
   MorphGeometryKernelFeatureOptions,
   OcclusionCullKernelFeatureHandle,
@@ -52,6 +133,7 @@ import type {
   PointsLinesKernelFeatureHandle,
   ProjectedDecalKernelFeatureHandle,
   ProjectedDecalKernelFeatureOptions,
+  RenderKernelExecutionTarget,
   SceneVelocityKernelFeatureHandle,
   SceneVelocityKernelFeatureOptions,
   SsgiKernelFeatureHandle,
@@ -64,11 +146,11 @@ import type {
   SubsurfaceScatterKernelFeatureOptions,
   TaaKernelFeatureHandle,
   TaaKernelFeatureOptions,
-  TsrKernelFeatureHandle,
-  TsrKernelFeatureOptions,
+  TemporalUpscalerKernelFeatureHandle,
+  TemporalUpscalerKernelFeatureOptions,
   VfxKernelFeatureHandle,
   VfxKernelFeatureOptions,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   resolveFloat16Filterable,
   resolveR16FloatRenderable,
@@ -76,78 +158,7 @@ import {
   resolveRgba16FloatRenderable,
   resolveSupportsCubeArrayDepth,
   resolveSupportsStorageTexture,
-} from '@forgeax/engine-shader/kernel-srp';
-import type { createOpaqueFogShaderCache } from '@forgeax/engine-shader/srp-atmosphere-sky';
-import type {
-  addLocalExposurePasses,
-  LocalExposureResources,
-} from '@forgeax/engine-shader/srp-auto-exposure';
-import type { buildBloomDownsampleComputeShader } from '@forgeax/engine-shader/srp-bloom';
-import type {
-  addLensFlarePasses,
-  LensPostResources,
-} from '@forgeax/engine-shader/srp-camera-post-effects';
-import type {
-  addStandardTypedShadowPasses,
-  createForwardDirectionalShadowRouteAShaders,
-  createForwardScreenDataShaders,
-  evaluateTypedShadowFrameCache,
-  importTypedShadowArrayTargets,
-  KernelTypedShadowArrayPool,
-} from '@forgeax/engine-shader/srp-csm-shadow';
-import type {
-  addDeferredForwardOnlyGbufferPass,
-  addDeferredForwardOpaquePass,
-  addDeferredGBufferPass,
-  addDeferredLightingPass,
-  addDeferredSceneDataPass,
-  buildKernelDeferredLightingWgsl,
-} from '@forgeax/engine-shader/srp-deferred';
-import type {
-  addKernelDepthPyramidPasses,
-  destroyKernelDepthPyramidShaders,
-  extractProjectionNearFar,
-} from '@forgeax/engine-shader/srp-hzb';
-import type {
-  computeEnvPmremMipCount,
-  pmremCubeUvExtent,
-  prefilterEnvironmentCubemapRgb32f,
-  prefilterEnvironmentCubemapRgba16f,
-} from '@forgeax/engine-shader/srp-ibl-pmrem';
-import type {
-  addStandardOitPasses,
-  buildKernel4BglPbrOitWgsl,
-  buildKernelUniformPbrOitWgsl,
-  createOitAccumulateColorTargets,
-  createOitAccumulateDepthStencil,
-  partitionFallbackTransparentOitDraws,
-  registerOitCompositeShader,
-} from '@forgeax/engine-shader/srp-oit';
-import type {
-  createPlanarMipDownsampleShader,
-  recordPlanarPrefilterMipPasses,
-} from '@forgeax/engine-shader/srp-planar-reflection';
-import type {
-  addMotionBlurPass,
-  MotionBlurCapabilityOptions,
-  MotionBlurResources,
-} from '@forgeax/engine-shader/srp-scene-velocity';
-import type {
-  addKernelDeferredSsrPasses,
-  addKernelSsrSceneColorHistoryCapturePass,
-  importKernelForwardInlineSsrHistory,
-  packSsrViewUbo,
-} from '@forgeax/engine-shader/srp-ssr';
-import type {
-  addVisibilityBufferGBufferPasses,
-  VisibilityBufferController,
-} from '@forgeax/engine-shader/srp-vis-buffer';
-import type {
-  addVirtualShadowMapDebugViewportPass,
-  addVirtualShadowMapPasses,
-  RendererVirtualShadowMapState,
-  resolveVirtualShadowMapTopologyOverlay,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { KernelAssetApi as ContractKernelAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_R8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM } from '../dynamic-texture.js';
 import type { KernelError, Result } from '../errors.js';
@@ -193,11 +204,11 @@ export interface SsaoSlotFactory {
     assets: KernelAssetApi & KernelOwnedAssetApi,
     options?: GtaoKernelFeatureOptions,
   ) => Result<GtaoKernelFeatureHandle, KernelError>;
-  readonly createHdrpAoShaders: (
+  readonly createScreenAoShaders: (
     assets: KernelAssetApi,
     hdrFormat: GPUTextureFormat,
     supportsCompute: boolean,
-  ) => Result<KernelHdrpAoShaders, KernelError>;
+  ) => Result<KernelScreenAoShaders, KernelError>;
   readonly ssaoFullDepthWgsl?: string | undefined;
 }
 
@@ -340,11 +351,11 @@ export interface CustomRtWgslBuilders {
   }) => string | undefined;
 }
 
-export interface LumenHwrtSlotFactory {
+export interface DynamicGiSlotFactory {
   readonly createFeature: (
     assets: KernelAssetApi,
-    options: LumenHwrtKernelFeatureOptions,
-  ) => Result<LumenHwrtKernelFeatureHandle, KernelError>;
+    options: DynamicGiKernelFeatureOptions,
+  ) => Result<DynamicGiKernelFeatureHandle, KernelError>;
   readonly surfaceCacheDebugWgsl?: SurfaceCacheDebugWgsl | undefined;
   readonly hwrtDirShadowWgsl?: { readonly trace: string; readonly filter: string } | undefined;
   readonly customRtBuilders?: CustomRtWgslBuilders | undefined;
@@ -358,7 +369,7 @@ export interface WaterSlwSlotFactory {
   readonly createShaders: (
     assets: Pick<KernelAssetApi, 'registerShaderProgram' | 'destroyShaderProgram'>,
     hdrFormat: GPUTextureFormat,
-  ) => Result<import('../srp/stages/targets.js').KernelWaterSlwShaders, KernelError>;
+  ) => Result<import('../render-paths/stages/targets.js').KernelWaterSlwShaders, KernelError>;
 }
 
 export interface DeferredPipelineSlotFactory {
@@ -368,6 +379,10 @@ export interface DeferredPipelineSlotFactory {
   readonly addForwardOnlyGbufferPass: typeof addDeferredForwardOnlyGbufferPass;
   readonly addSceneDataPass: typeof addDeferredSceneDataPass;
   readonly buildDeferredLightingWgsl: typeof buildKernelDeferredLightingWgsl;
+  readonly buildDeferredGbufferWgsl?: typeof buildKernelDeferredGbufferWgsl | undefined;
+  readonly downgradeDeferredGbufferTemporal?:
+    | typeof downgradeDeferredGbufferTemporalToScene4Bgl
+    | undefined;
 }
 
 export interface CsmShadowSlotFactory {
@@ -420,19 +435,33 @@ export interface HairEyeClothMaterialSlotFactory {
   readonly preintegratedSkinWgsl: string;
 }
 
+export interface ClusterLodSlotFactory {
+  readonly enabled: true;
+  readonly createRendererState: (
+    kernel: RenderKernelExecutionTarget,
+    assets: KernelAssetApi,
+    supportsGpu: () => boolean,
+  ) => RendererClusterLodState;
+  readonly addSelectPass: typeof addClusterLodSelectPass;
+  readonly addDebugRasterPass: typeof addClusterLodDebugRasterPass;
+  readonly addGeometryRoutingDebugPass: typeof addGeometryRoutingDebugPass;
+  readonly resolveTopologyOverlay: typeof resolveClusterLodTopologyOverlay;
+  readonly buildClusterVisibilityViewportWgsl: typeof buildClusterVisibilityViewportWgsl;
+}
+
 /** Closed union of optional rendering slots hosted by the Thin RenderGraph Slot Host. */
 export interface RenderPluginSlotMap {
   readonly hzb: HzbSlotFactory;
   readonly ssao: SsaoSlotFactory;
-  readonly 'lumen-hwrt': LumenHwrtSlotFactory;
+  readonly 'dynamic-gi': DynamicGiSlotFactory;
   readonly ssgi: (
     assets: KernelAssetApi,
     options?: SsgiKernelFeatureOptions,
   ) => Result<SsgiKernelFeatureHandle, KernelError>;
-  readonly tsr: (
+  readonly 'temporal-upscaler': (
     assets: KernelAssetApi & KernelOwnedAssetApi,
-    options?: TsrKernelFeatureOptions,
-  ) => Result<TsrKernelFeatureHandle, KernelError>;
+    options?: TemporalUpscalerKernelFeatureOptions,
+  ) => Result<TemporalUpscalerKernelFeatureHandle, KernelError>;
   readonly taa: (
     assets: KernelAssetApi & KernelOwnedAssetApi,
     options?: TaaKernelFeatureOptions,
@@ -508,7 +537,7 @@ export interface RenderPluginSlotMap {
   readonly 'motion-blur': MotionBlurSlotFactory;
   readonly clouds: MarkerSlotFactory;
   readonly vsm: VsmSlotFactory;
-  readonly 'cluster-lod': MarkerSlotFactory;
+  readonly 'cluster-lod': ClusterLodSlotFactory;
   readonly 'vis-buffer': VisBufferSlotFactory;
   readonly 'water-slw': WaterSlwSlotFactory;
   readonly deferred: DeferredPipelineSlotFactory;
@@ -705,7 +734,7 @@ export const DEFAULT_DESKTOP_TARGET_CAPABILITIES: readonly TargetCapability[] = 
   'webaudio',
 ]);
 
-/** Attach lazy slot-backed WGSL lookups for optional features (`lumen-hwrt`, `ssao`, `hzb`). */
+/** Attach lazy slot-backed WGSL lookups for optional features (`dynamic-gi`, `ssao`, `hzb`). */
 export function withSlotWgslProviders<T extends object>(
   slots: RenderPluginSlotRegistry,
   base: T,
@@ -719,17 +748,24 @@ export function withSlotWgslProviders<T extends object>(
   readonly getSsrHistoryCopyWgsl: () => string | undefined;
   readonly getForwardShadowProjectionWgsl: () => string | undefined;
   readonly getBuildDeferredLightingWgsl: () => typeof buildKernelDeferredLightingWgsl | undefined;
+  readonly getBuildDeferredGbufferWgsl: () => typeof buildKernelDeferredGbufferWgsl | undefined;
+  readonly getDowngradeDeferredGbufferTemporal: () =>
+    | typeof downgradeDeferredGbufferTemporalToScene4Bgl
+    | undefined;
   readonly getOitProviders: () => OitProvidersBundle | undefined;
 } {
   return {
     ...base,
-    getHwrtDirShadowWgsl: () => slots.get('lumen-hwrt')?.hwrtDirShadowWgsl,
+    getHwrtDirShadowWgsl: () => slots.get('dynamic-gi')?.hwrtDirShadowWgsl,
     getSsaoFullDepthWgsl: () => slots.get('ssao')?.ssaoFullDepthWgsl,
     getHzbCoreWgsl: () => slots.get('hzb')?.hzbCoreWgsl,
     getBloomWgsl: () => slots.get('bloom')?.bloomWgsl,
     getSsrHistoryCopyWgsl: () => slots.get('ssr')?.ssrHistoryCopyWgsl,
     getForwardShadowProjectionWgsl: () => slots.get('csm-shadow')?.forwardShadowProjectionWgsl,
     getBuildDeferredLightingWgsl: () => slots.get('deferred')?.buildDeferredLightingWgsl,
+    getBuildDeferredGbufferWgsl: () => slots.get('deferred')?.buildDeferredGbufferWgsl,
+    getDowngradeDeferredGbufferTemporal: () =>
+      slots.get('deferred')?.downgradeDeferredGbufferTemporal,
     getOitProviders: () => slots.get('oit')?.oitProviders,
   };
 }

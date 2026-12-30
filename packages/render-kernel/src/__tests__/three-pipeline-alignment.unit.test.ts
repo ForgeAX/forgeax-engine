@@ -1,11 +1,11 @@
 import {
-  addForwardDepthPrepass,
-  buildStandardTopologyKey,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
   addKernelDeferredGtaoPasses,
   addKernelDeferredSsaoPasses,
-} from '@forgeax/engine-shader/srp-gtao';
+} from '@forgeax/engine-shader/feature-gtao';
+import {
+  addForwardDepthPrepass,
+  buildStandardTopologyKey,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { mountRenderPluginsSync, RenderPluginSlotRegistry } from '../graph/render-plugin-host.js';
 import {
@@ -170,7 +170,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
 
     // Register in completely reversed order matching the real feature contracts:
     // after-transparent: OIT -> VFX -> WaterAdvanced -> VolFog -> Light Shaft Bloom -> DoF.
-    // before-post: TSR -> [MotionBlur] -> AutoExposure.half -> AutoExposure -> DistanceOutline.
+    // before-post: TemporalUpscaler -> [MotionBlur] -> AutoExposure.half -> AutoExposure -> DistanceOutline.
     const features: KernelRenderFeature<KernelStandardPipelineFrame>[] = [
       recordFeature('kernel.depth-of-field', 'after-transparent', 'pass-dof', undefined, [
         'kernel.oit',
@@ -215,7 +215,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       ]),
       // before-post in reverse order
       recordFeature('kernel.outline', 'before-post', 'pass-dist-outline', undefined, [
-        'kernel.tsr',
+        'kernel.temporalUpscaler',
         'kernel.auto-exposure',
       ]),
       recordFeature(
@@ -223,16 +223,16 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         'before-post',
         'pass-ae',
         ['kernel.outline'],
-        ['kernel.tsr', 'kernel.auto-exposure.half'],
+        ['kernel.temporalUpscaler', 'kernel.auto-exposure.half'],
       ),
       recordFeature(
         'kernel.auto-exposure.half',
         'before-post',
         'pass-ae-half',
         ['kernel.auto-exposure', 'kernel.outline'],
-        ['kernel.tsr'],
+        ['kernel.temporalUpscaler'],
       ),
-      recordFeature('kernel.tsr', 'before-post', 'pass-tsr', [
+      recordFeature('kernel.temporalUpscaler', 'before-post', 'pass-temporal-upscaler', [
         'kernel.auto-exposure.half',
         'kernel.auto-exposure',
         'kernel.outline',
@@ -259,14 +259,14 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(idx('pass-volfog')).toBeLessThan(idx('pass-light-shafts'));
     expect(idx('pass-light-shafts')).toBeLessThan(idx('pass-dof'));
 
-    // before-post: TSR -> MotionBlur -> AutoExposure.half -> AutoExposure -> DistanceOutline
-    expect(idx('pass-dof')).toBeLessThan(idx('pass-tsr'));
-    expect(idx('pass-tsr')).toBeLessThan(idx('standard-motion-blur'));
+    // before-post: TemporalUpscaler -> MotionBlur -> AutoExposure.half -> AutoExposure -> DistanceOutline
+    expect(idx('pass-dof')).toBeLessThan(idx('pass-temporal-upscaler'));
+    expect(idx('pass-temporal-upscaler')).toBeLessThan(idx('standard-motion-blur'));
     expect(idx('standard-motion-blur')).toBeLessThan(idx('pass-ae-half'));
     expect(idx('pass-ae-half')).toBeLessThan(idx('pass-ae'));
     expect(idx('pass-ae')).toBeLessThan(idx('pass-dist-outline'));
 
-    // Verify ordering without MotionBlur: DoF -> TSR -> AutoExposure.half -> AutoExposure -> DistanceOutline
+    // Verify ordering without MotionBlur: DoF -> TemporalUpscaler -> AutoExposure.half -> AutoExposure -> DistanceOutline
     const noMbCompiled = compileKernelRenderPipeline(
       createKernelStandardPipeline(baseTopology({ hasMotionBlur: false })),
       features,
@@ -279,8 +279,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(noMbPasses).not.toContain('standard-motion-blur');
     expect(noMbIdx('pass-volfog')).toBeLessThan(noMbIdx('pass-light-shafts'));
     expect(noMbIdx('pass-light-shafts')).toBeLessThan(noMbIdx('pass-dof'));
-    expect(noMbIdx('pass-dof')).toBeLessThan(noMbIdx('pass-tsr'));
-    expect(noMbIdx('pass-tsr')).toBeLessThan(noMbIdx('pass-ae-half'));
+    expect(noMbIdx('pass-dof')).toBeLessThan(noMbIdx('pass-temporal-upscaler'));
+    expect(noMbIdx('pass-temporal-upscaler')).toBeLessThan(noMbIdx('pass-ae-half'));
 
     // Detect contradictory cycles cleanly.
     const cyclic = compileKernelRenderPipeline(
@@ -459,7 +459,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
             seedFurthestPaddedFragment: stubProg,
             reduceFurthestFragment: stubProg,
           },
-          hdrpAoShaders: {
+          screenAoShaders: {
             addScreenGtaoPasses: addKernelDeferredGtaoPasses,
             addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
             screenSsaoFullNormal: stubProg,
@@ -530,7 +530,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
               seedFurthestPaddedFragment: stubProg,
               reduceFurthestFragment: stubProg,
             },
-            hdrpAoShaders: {
+            screenAoShaders: {
               addScreenGtaoPasses: addKernelDeferredGtaoPasses,
               addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
               screenSsaoFullNormal: stubProg,
@@ -806,7 +806,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     ]);
   });
 
-  it('suppresses Deferred SSAO/GTAO when Lumen HWRT GI is active and wires Forward GTAO pre-opaque', () => {
+  it('suppresses Deferred SSAO/GTAO when DynamicGi HWRT GI is active and wires Forward GTAO pre-opaque', () => {
     const stubProg = 1 as ShaderProgramId;
     const aoSlots = new RenderPluginSlotRegistry();
     mountRenderPluginsSync(aoSlots, [deferredPipelinePlugin]);
@@ -820,7 +820,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         seedFurthestPaddedFragment: stubProg,
         reduceFurthestFragment: stubProg,
       },
-      hdrpAoShaders: {
+      screenAoShaders: {
         addScreenGtaoPasses: addKernelDeferredGtaoPasses,
         addDeferredSsaoPasses: addKernelDeferredSsaoPasses,
         screenSsaoFullNormal: stubProg,
@@ -845,14 +845,14 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         dispose() {},
       },
     };
-    const lumenStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
-      name: 'kernel.lumen-hwrt',
+    const dynamicGiStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'kernel.dynamic-gi',
       stage: 'before-post',
       install() {
         return ok(undefined);
       },
     };
-    const withLumen = compileKernelRenderPipeline(
+    const withDynamicGi = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         baseTopology({
           deferredPath: true,
@@ -863,12 +863,12 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         }),
         aoDeps,
       ),
-      [lumenStub],
+      [dynamicGiStub],
       { surfaceSize: { width: 128, height: 128 } },
     );
-    expect(withLumen.ok).toBe(true);
-    if (withLumen.ok) {
-      const inspected = withLumen.value.inspect();
+    expect(withDynamicGi.ok).toBe(true);
+    if (withDynamicGi.ok) {
+      const inspected = withDynamicGi.value.inspect();
       const names = inspected.passes.map((p) => p.name);
       expect(names).not.toContain('ssao-calc');
       expect(names).not.toContain('ssao-smooth');
@@ -881,7 +881,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       ).toBe(false);
     }
 
-    const withoutLumen = compileKernelRenderPipeline(
+    const withoutDynamicGi = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         baseTopology({
           deferredPath: true,
@@ -895,9 +895,9 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       [],
       { surfaceSize: { width: 128, height: 128 } },
     );
-    expect(withoutLumen.ok).toBe(true);
-    if (withoutLumen.ok) {
-      const inspected = withoutLumen.value.inspect();
+    expect(withoutDynamicGi.ok).toBe(true);
+    if (withoutDynamicGi.ok) {
+      const inspected = withoutDynamicGi.value.inspect();
       expect(
         inspected.dependencies.some(
           (d) =>

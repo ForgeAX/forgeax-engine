@@ -1,5 +1,16 @@
 struct ViewUniform {
-__FX_TPL_0__
+  view_proj: mat4x4<f32>,
+  cascade_vp: array<mat4x4<f32>, 4>,
+  cascade_splits: vec4<f32>,
+  cascade_atlas_rect: array<vec4<f32>, 4>,
+  camera_pos_exposure: vec4<f32>,
+  sky_color_intensity: vec4<f32>,
+  ground_color_bias: vec4<f32>,
+  light_meta: vec4<u32>,
+  shadow_atlas_meta: vec4<f32>,
+  fog_params0: vec4<f32>,
+  fog_params1: vec4<f32>,
+  fog_params2: vec4<f32>,
   clip_plane: vec4<f32>,
   env_meta: vec4<f32>,
   point_shadows: array<vec4<f32>, 4>,

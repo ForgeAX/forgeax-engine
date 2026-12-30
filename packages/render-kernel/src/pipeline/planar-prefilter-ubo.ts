@@ -1,7 +1,7 @@
 import {
   type KernelStandardCameraInput,
   kernelMat4Invert,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export function packPlanarDepthPrefilterUbo(
   out: Float32Array,

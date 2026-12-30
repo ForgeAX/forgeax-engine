@@ -1,10 +1,10 @@
 import { expect, it } from 'vitest';
-import type { MeshId } from '../kernel-srp/kernel-primitives.js';
-import { KernelSceneSource, type KernelSceneSourceHost } from '../kernel-srp/scene-source.js';
+import type { MeshId } from '../kernel-frame/kernel-primitives.js';
+import { KernelSceneSource, type KernelSceneSourceHost } from '../kernel-frame/scene-source.js';
 import type {
   KernelStandardRenderObjectInput,
   KernelUniformFallbackDraw,
-} from '../kernel-srp/types.js';
+} from '../kernel-frame/types.js';
 
 function scene() {
   const source = new KernelSceneSource('test', {

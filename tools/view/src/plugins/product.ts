@@ -245,11 +245,16 @@ export default {
             }
             const selfHost = ownedServer.host === '0.0.0.0' ? '127.0.0.1' : ownedServer.host;
             const selfOrigin = `http://${selfHost}:${ownedServer.port}`;
+            const excludedOrigins = [() => selfOrigin, () => ctx.devkitBackend.viewBootstrap?.viewerUrl];
             const detachProxy = attachSameOriginEngineProxy(ownedServer.server, {
-              resolveUpstream: createBrokerUpstreamResolver(() => workspaceCore, { selfOrigin: () => selfOrigin }),
+              resolveUpstream: createBrokerUpstreamResolver(() => workspaceCore, {
+                selfOrigin: () => selfOrigin,
+                excludedOrigins,
+              }),
               staticRoot,
               engineRoot,
               selfOrigin: () => selfOrigin,
+              excludedOrigins,
               workspaceWsPath: ownedServer.path,
             });
             server = ownedServer;

@@ -26,7 +26,7 @@ describe('Standard ambient occlusion consumer contract', () => {
   });
 });
 
-it('applies screen AO with UE5 AOMultiBounce to diffuse IBL while preserving specular AO and direct radiance', () => {
+it('applies screen AO with AOMultiBounce to diffuse IBL while preserving specular AO and direct radiance', () => {
   const code = source('standard-deferred-lighting');
   expect(code).toContain('lanes : vec4<f32>');
   expect(code).toContain('occlusion : vec4<f32>');

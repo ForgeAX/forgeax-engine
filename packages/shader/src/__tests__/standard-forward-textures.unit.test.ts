@@ -10,18 +10,18 @@ import { KERNEL_WGSL_IBL_ENERGY_COMP, UNIFORM_UNOCCLUDED_IBL } from '../kernel/s
 import {
   aliasLegacyFiveSlotMaterialInput,
   shouldSynthesizeWaveETier1,
-} from '../kernel-srp/material-input-primitives.js';
-import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-fallback-uniforms.js';
-import { StandardMaterialTextureSlot as Slot } from '../kernel-srp/standard-material-contract.js';
-import { standardForwardTextureMask } from '../kernel-srp/standard-material-features.js';
-import { buildStandardMaterial4BglWgsl } from '../kernel-srp/standard-material-shader.js';
+} from '../kernel-frame/material-input-primitives.js';
+import { resolveUniformPbrFeatureFlags } from '../kernel-frame/standard-fallback-uniforms.js';
+import { StandardMaterialTextureSlot as Slot } from '../kernel-frame/standard-material-contract.js';
+import { standardForwardTextureMask } from '../kernel-frame/standard-material-features.js';
+import { buildStandardMaterial4BglWgsl } from '../kernel-frame/standard-material-shader.js';
 import {
   deriveStandardMaterialProgramKey,
   packWaveETier1MaterialParams,
   resolveMaterialGroup1Plan,
-} from '../kernel-srp/standard-material-shader-layout.js';
-import { buildUniformPbrBindGroupLayouts } from '../kernel-srp/standard-renderer-resources.js';
-import type { KernelStandardPipelineFrame } from '../kernel-srp/types.js';
+} from '../kernel-frame/standard-material-shader-layout.js';
+import { buildUniformPbrBindGroupLayouts } from '../kernel-frame/standard-renderer-resources.js';
+import type { KernelStandardPipelineFrame } from '../kernel-frame/types.js';
 
 const names = ['t_albedo', 't_normal', 't_metallic_roughness', 't_emissive', 't_occlusion'];
 const programs = [

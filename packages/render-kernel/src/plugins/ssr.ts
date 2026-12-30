@@ -7,7 +7,7 @@ import {
   importKernelForwardInlineSsrHistory,
   packSsrViewUbo,
   WGSL_KERNEL_SSR_HISTORY_COPY,
-} from '@forgeax/engine-shader/srp-ssr';
+} from '@forgeax/engine-shader/feature-ssr';
 import type {} from '../graph/render-plugin-host.js';
 
 export const ssrPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

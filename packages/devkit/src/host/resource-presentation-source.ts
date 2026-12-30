@@ -429,11 +429,233 @@ const scenePreviewLightingImports = `
 import { Disabled } from '@forgeax/engine/ecs';
 import { box3, quat } from '@forgeax/engine/math';
 import { collectSubtree, Name, Transform, propagateTransforms, readPresentationWorldMatrix, worldGetSceneInstanceState } from '@forgeax/engine/scene';
-import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
+import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, Fog, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight, VolumetricCloudLayer } from '@forgeax/engine/render';
 `;
 const scenePreviewLightingSource = `
 const scenePreviewLightingDefaults = { environment: 'builtin', intensity: 1, color: [1, 1, 1], rotation: [0, 0, 0], keyIntensity: ${previewKeyLight.intensity}, keyColor: ${JSON.stringify(previewKeyLight.color)}, keyAzimuth: ${Math.atan2(-keyX, -keyZ) * toDegrees}, keyElevation: ${Math.atan2(-keyY, Math.hypot(keyX, keyZ)) * toDegrees} };
 const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere];
+const envOverrideChannel = 'forgeax:env-override:v1';
+const envOverrideComponents = [
+  ['DirectionalLight', DirectionalLight],
+  ['Skylight', Skylight],
+  ['Atmosphere', Atmosphere],
+  ['Fog', Fog],
+  ['VolumetricCloudLayer', VolumetricCloudLayer],
+  ['Camera', Camera],
+];
+const envOverrideComponentMap = new Map(envOverrideComponents);
+function envCloneValue(value) {
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  if (Array.isArray(value)) return value.map((item) => envCloneValue(item));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = envCloneValue(v);
+    return out;
+  }
+  return value;
+}
+function envValuesEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => Math.abs(Number(v) - Number(b[i])) <= 1e-6);
+  if (typeof a === 'number' && typeof b === 'number') return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-6;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function envFieldEditable(schema, value) {
+  if (!schema || schema.simulationTransient === true) return false;
+  const type = typeof schema.type === 'string' ? schema.type : '';
+  if (/^(?:shared|unique|asset)<|^array<asset<|^string$/.test(type)) return false;
+  if (type === 'bool' || type === 'enum') return typeof value === 'boolean' || typeof value === 'number';
+  if (/^(?:f32|f64|u32|i32)$/.test(type)) return typeof value === 'number' && Number.isFinite(value);
+  if (/^array<(?:f32|f64),\\s*[234]>$|^vec[234]$|^quat$/.test(type)) {
+    const arr = ArrayBuffer.isView(value) ? Array.from(value) : Array.isArray(value) ? value : null;
+    return Boolean(arr && arr.length >= 2 && arr.length <= 4 && arr.every((v) => typeof v === 'number' && Number.isFinite(v)));
+  }
+  return typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
+}
+function envColorKey(key) {
+  return /(?:color|albedo|luminance|tint)$/i.test(key);
+}
+function envDescribeField(key, schema, value, baseline) {
+  const type = typeof schema.type === 'string' ? schema.type : typeof value;
+  const normalized = envCloneValue(value);
+  const baseNormalized = envCloneValue(baseline);
+  const isVec = Array.isArray(normalized);
+  const isColor = isVec && normalized.length === 3 && envColorKey(key);
+  const labels = schema.labels && typeof schema.labels === 'object' ? { ...schema.labels } : undefined;
+  return {
+    key,
+    type,
+    value: normalized,
+    baseline: baseNormalized,
+    overridden: !envValuesEqual(normalized, baseNormalized),
+    ...(isColor ? { isColor: true } : {}),
+    ...(labels ? { enumLabels: labels } : {}),
+  };
+}
+function envValidateValue(schema, rawValue) {
+  const type = typeof schema.type === 'string' ? schema.type : '';
+  if (type === 'bool') return typeof rawValue === 'boolean' ? { ok: true, value: rawValue } : { ok: false };
+  if (type === 'enum' || /^(?:f32|f64|u32|i32)$/.test(type)) {
+    return typeof rawValue === 'number' && Number.isFinite(rawValue) ? { ok: true, value: rawValue } : { ok: false };
+  }
+  const vecMatch = /^array<(?:f32|f64),\\s*([234])>$|^vec([234])$|^quat$/.exec(type);
+  if (vecMatch) {
+    const size = Number(vecMatch[1] ?? vecMatch[2] ?? 4);
+    if (!Array.isArray(rawValue) || rawValue.length !== size || !rawValue.every((v) => typeof v === 'number' && Number.isFinite(v))) return { ok: false };
+    return { ok: true, value: type.startsWith('array<') ? new Float32Array(rawValue) : rawValue.slice() };
+  }
+  if (typeof rawValue === 'boolean' || (typeof rawValue === 'number' && Number.isFinite(rawValue))) return { ok: true, value: rawValue };
+  return { ok: false };
+}
+function envCollectEntities(world, root, fallbackCamera) {
+  const seen = new Set();
+  const list = [];
+  const pushEntity = (entity) => {
+    if (entity === undefined || seen.has(entity)) return;
+    seen.add(entity);
+    if (envOverrideComponents.some(([, Comp]) => world.hasComponent(entity, Comp))) list.push(entity);
+  };
+  for (const entity of collectSubtree(world, root)) pushEntity(entity);
+  pushEntity(fallbackCamera);
+  return list;
+}
+function attachSceneEnvironmentOverride({ world, assets, asset, sceneRoot, fallbackCamera }) {
+  const baselines = new Map();
+  const overrides = new Map();
+  const entryKey = (entity, compName) => String(entity) + ':' + compName;
+  const entityLabel = (entity) => {
+    const nameRes = world.get(entity, Name);
+    const label = nameRes.ok && typeof nameRes.value?.value === 'string' && nameRes.value.value.trim() ? nameRes.value.value.trim() : '';
+    return label || ('Entity ' + String(entity));
+  };
+  const ensureBaseline = (entity, compName, Comp) => {
+    const key = entryKey(entity, compName);
+    let stored = baselines.get(key);
+    if (stored) return stored;
+    const read = world.get(entity, Comp);
+    if (!read.ok || !read.value) return undefined;
+    stored = {};
+    for (const fieldKey of Object.keys(Comp.fields ?? {})) {
+      const value = read.value[fieldKey];
+      if (envFieldEditable(Comp.fields[fieldKey], value)) stored[fieldKey] = envCloneValue(value);
+    }
+    baselines.set(key, stored);
+    return stored;
+  };
+  const buildSnapshot = () => {
+    const root = sceneRoot();
+    const entities = [];
+    const diff = {};
+    let overrideCount = 0;
+    for (const entity of envCollectEntities(world, root, fallbackCamera)) {
+      const label = entityLabel(entity);
+      const components = [];
+      for (const [compName, Comp] of envOverrideComponents) {
+        if (!world.hasComponent(entity, Comp)) continue;
+        const read = world.get(entity, Comp);
+        if (!read.ok || !read.value) continue;
+        const base = ensureBaseline(entity, compName, Comp);
+        if (!base) continue;
+        const fields = [];
+        for (const [fieldKey, schema] of Object.entries(Comp.fields ?? {})) {
+          if (!(fieldKey in base)) continue;
+          const desc = envDescribeField(fieldKey, schema, read.value[fieldKey], base[fieldKey]);
+          fields.push(desc);
+          if (desc.overridden) {
+            overrideCount += 1;
+            const eKey = label + ' (#' + String(entity) + ')';
+            diff[eKey] = diff[eKey] ?? {};
+            diff[eKey][compName] = diff[eKey][compName] ?? {};
+            diff[eKey][compName][fieldKey] = desc.value;
+          }
+        }
+        if (fields.length > 0) components.push({ name: compName, fields });
+      }
+      if (components.length > 0) entities.push({ entity: Number(entity), label, components });
+    }
+    const catalog = assets.catalogEntry(asset.guid);
+    return {
+      channel: envOverrideChannel,
+      kind: 'snapshot',
+      sceneGuid: asset.guid,
+      sceneName: catalog?.name ?? catalog?.sourceKey ?? asset.guid,
+      entities,
+      overrides: diff,
+      overrideCount,
+    };
+  };
+  const postSnapshot = (target) => {
+    const destination = target ?? (typeof window !== 'undefined' && window.parent !== window ? window.parent : null);
+    if (!destination || typeof destination.postMessage !== 'function') return;
+    const origin = typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+    destination.postMessage(buildSnapshot(), origin);
+  };
+  const applyPatch = (msg) => {
+    const Comp = envOverrideComponentMap.get(msg.component);
+    if (!Comp || !world.hasComponent(msg.entity, Comp)) return;
+    const schema = Comp.fields?.[msg.field];
+    if (!schema) return;
+    const checked = envValidateValue(schema, msg.value);
+    if (!checked.ok) return;
+    const base = ensureBaseline(msg.entity, msg.component, Comp);
+    if (!base || !(msg.field in base)) return;
+    world.set(msg.entity, Comp, { [msg.field]: checked.value }).unwrap();
+    const key = entryKey(msg.entity, msg.component);
+    let compOverrides = overrides.get(key);
+    if (envValuesEqual(envCloneValue(checked.value), base[msg.field])) {
+      compOverrides?.delete(msg.field);
+      if (compOverrides && compOverrides.size === 0) overrides.delete(key);
+    } else {
+      if (!compOverrides) { compOverrides = new Set(); overrides.set(key, compOverrides); }
+      compOverrides.add(msg.field);
+    }
+  };
+  const applyReset = (msg) => {
+    for (const [key, fieldSet] of [...overrides.entries()]) {
+      const sep = key.indexOf(':');
+      const entity = Number(key.slice(0, sep));
+      const compName = key.slice(sep + 1);
+      if (msg.entity !== undefined && entity !== msg.entity) continue;
+      if (msg.component !== undefined && compName !== msg.component) continue;
+      const Comp = envOverrideComponentMap.get(compName);
+      const base = baselines.get(key);
+      if (!Comp || !base || !world.hasComponent(entity, Comp)) { overrides.delete(key); continue; }
+      const patch = {};
+      for (const fieldKey of [...fieldSet]) {
+        if (msg.field !== undefined && fieldKey !== msg.field) continue;
+        const val = base[fieldKey];
+        const schema = Comp.fields?.[fieldKey];
+        patch[fieldKey] = schema?.type?.startsWith?.('array<') && Array.isArray(val) ? new Float32Array(val) : envCloneValue(val);
+        fieldSet.delete(fieldKey);
+      }
+      if (Object.keys(patch).length > 0) world.set(entity, Comp, patch).unwrap();
+      if (fieldSet.size === 0) overrides.delete(key);
+    }
+  };
+  const onMessage = (event) => {
+    if (typeof window === 'undefined') return;
+    if (window.location?.origin && window.location.origin !== 'null' && event.origin !== window.location.origin) return;
+    if (event.source && window.parent && event.source !== window.parent && event.source !== window) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object' || msg.channel !== envOverrideChannel) return;
+    if (msg.sceneGuid && msg.sceneGuid !== asset.guid) return;
+    if (msg.kind === 'snapshot') postSnapshot(event.source);
+    else if (msg.kind === 'patch') { applyPatch(msg); postSnapshot(event.source); }
+    else if (msg.kind === 'reset') { applyReset(msg); postSnapshot(event.source); }
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('message', onMessage);
+    setTimeout(() => postSnapshot(), 0);
+  }
+  return {
+    refresh() { postSnapshot(); },
+    close() {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
+      baselines.clear();
+      overrides.clear();
+    },
+  };
+}
 function sceneDeclaresLighting(world, root) {
   const instance = worldGetSceneInstanceState(world, root).unwrap();
   for (const entity of instance.entityToLocalId.keys()) if (authoredLightingComponents.some((c) => world.hasComponent(entity, c))) return true;
@@ -492,7 +714,7 @@ function openScenePreviewLighting({ app, assets, asset, sceneRoot, fallbackCamer
       const handle = keepEnvironment ? environmentHandle : loaded, [rx, ry, rz] = next.rotation.map((a) => (a % 360) * Math.PI / 180);
       quat.fromEuler(rotation, rx, ry, rz, 'YXZ');
       const az = (next.keyAzimuth % 360) * Math.PI / 180, el = next.keyElevation * Math.PI / 180, h = Math.cos(el);
-      skylight = upsertLight(skylight, 'Preview Skylight', Skylight, { equirect: handle ?? 0, color: next.color, intensity: next.intensity, rotation });
+      skylight = upsertLight(skylight, 'Preview Skylight', Skylight, { equirect: handle ?? 0, color: next.color, intensity: next.intensity, sourceCubemapAngle: next.rotation[1] });
       keyLight = upsertLight(keyLight, 'Preview Key Light', DirectionalLight, { direction: [-Math.sin(az) * h, -Math.sin(el), -Math.cos(az) * h], intensity: next.keyIntensity, color: next.keyColor });
       if (!keepEnvironment) { if (environmentHandle !== undefined) assets.release(environmentHandle); environmentHandle = loaded; loaded = undefined; }
       enabled = nextEnabled; settings = next;
@@ -501,7 +723,8 @@ function openScenePreviewLighting({ app, assets, asset, sceneRoot, fallbackCamer
     return get();
   };
   let opening = available ? set({}) : undefined;
-  return { initialCameraPivot, lighting: { async get() { await opening; return get(); }, set }, refreshContent() { const next = !sceneDeclaresLighting(world, sceneRoot()); if (available !== next) { available = next; opening = set({}); } }, close() { pending = undefined; removeLights(); } };
+  const envOverride = attachSceneEnvironmentOverride({ world, assets, asset, sceneRoot, fallbackCamera });
+  return { initialCameraPivot, lighting: { async get() { await opening; return get(); }, set }, refreshContent() { const next = !sceneDeclaresLighting(world, sceneRoot()); if (available !== next) { available = next; opening = set({}); } envOverride.refresh(); }, close() { pending = undefined; envOverride.close(); removeLights(); } };
 }
 `;
 
@@ -685,10 +908,11 @@ export function toolPreviewHostSource(pluginsExpr: string): string {
     globalThis.__forgeaxToolReplayHost = { ready: true, async run(capture) { const { replayToolPreviewCapture } = await import('@forgeax/engine/app'); const r = await replayToolPreviewCapture(capture); return r.ok ? { ok: true, result: r.value } : { ok: false, error: r.error }; } };
   } else if (recipeValue !== null) {
     const { createToolPreviewRecipe, createToolPreviewHost } = await import('@forgeax/engine/app');
+    const previewBundler = bundler.attachGpuDeviceRecorder !== undefined ? bundler : { ...bundler, attachGpuDeviceRecorder: async (device, surface) => (await import('@forgeax/engine/app/host-adapter')).attachBrowserGpuDeviceRecorder(device, surface) };
     const previewRecipe = createToolPreviewRecipe(JSON.parse(recipeValue)), previewVfx = await vfxRuntimeHost;
     const previewWater = resource?.kind === 'material' ? (await import('@forgeax/engine/water/app')).appWater : undefined;
     const host = await createToolPreviewHost({
-      ...(runIdValue === null ? {} : { runId: runIdValue }), recipe: previewRecipe, snapshot: JSON.parse(snapshotValue ?? 'null'), ...(resource === undefined ? {} : { resource }), canvas, bundler, prepare: prepareProject,
+      ...(runIdValue === null ? {} : { runId: runIdValue }), recipe: previewRecipe, snapshot: JSON.parse(snapshotValue ?? 'null'), ...(resource === undefined ? {} : { resource }), canvas, bundler: previewBundler, prepare: prepareProject,
       app: { plugins: [${pluginsExpr}], ...(previewWater === undefined ? {} : { water: previewWater }), ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), ...(previewVfx === undefined ? {} : { features: [previewVfx.feature] }) },
       async collectResourceFacts(app, current) {
         if (current === undefined) return current;

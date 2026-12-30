@@ -29,7 +29,7 @@ import {
 } from './workspace';
 import { parseRuntimeAssetGuid } from './workspace-asset-references';
 import type { EngineWorkspaceAssistanceIntent } from './workspace-editor-assistance';
-import type { MaterialPreviewMesh } from './workspace-material-preview';
+import type { MaterialPreviewBackdrop, MaterialPreviewMesh } from './workspace-material-preview';
 import type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
 import type { ScenePreviewLightingUpdate } from './workspace-scene-preview';
 import {
@@ -318,6 +318,7 @@ export function snapshotEngineWorkspace(
       ? {
           target: target(runtime.play.target),
           phase: runtime.play.phase,
+          rhiCapture: runtime.play.rhiCapture === true,
           ...(runtime.play.failure === undefined
             ? {}
             : { failure: workspaceFailureSnapshot(runtime.play.failure) }),
@@ -544,6 +545,9 @@ export function createEngineWorkspaceTools(
     'play.start': {
       summary:
         'Start an isolated game from the current project, returning its Engine URL before readiness.',
+      properties: {
+        rhiCapture: { type: 'boolean' },
+      },
       async run(args, context) {
         requireWorkspaceCapability(runtime.startPlay, 'An Engine Play provider');
         const width =
@@ -558,6 +562,7 @@ export function createEngineWorkspaceTools(
           ...project(args),
           ...(width === undefined ? {} : { width }),
           ...(height === undefined ? {} : { height }),
+          ...(args.rhiCapture === true ? { rhiCapture: true } : {}),
           signal: context.signal,
         });
         return snapshotEngineWorkspace(runtime);
@@ -710,12 +715,30 @@ export function createEngineWorkspaceTools(
     },
     'preview.material.set': {
       summary:
-        'Select the primitive on the exact material preview without changing the material or camera.',
-      properties: { mesh: { type: 'string', enum: ['sphere', 'cylinder', 'plane', 'cube'] } },
-      run: (args) =>
-        cap(args, (o) => o.material, 'A material preview target').set(
-          args.mesh as MaterialPreviewMesh,
-        ),
+        'Select the primitive or studio backdrop on the exact material preview without changing the material or camera.',
+      properties: {
+        mesh: {
+          type: 'string',
+          enum: ['sphere', 'cylinder', 'plane', 'cube', 'shaderball'],
+        },
+        backdrop: {
+          type: 'string',
+          enum: ['grey', 'dark', 'checker'],
+        },
+      },
+      run: (args) => {
+        const update = {
+          ...(args.mesh === undefined ? {} : { mesh: args.mesh as MaterialPreviewMesh }),
+          ...(args.backdrop === undefined
+            ? {}
+            : { backdrop: args.backdrop as MaterialPreviewBackdrop }),
+        };
+        return cap(args, (o) => o.material, 'A material preview target').set(
+          args.backdrop === undefined && args.mesh !== undefined
+            ? (args.mesh as MaterialPreviewMesh)
+            : update,
+        );
+      },
     },
     'preview.material.rotate': {
       summary: 'Rotate only the exact material preview object by yaw and pitch in radians.',

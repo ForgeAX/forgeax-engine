@@ -366,6 +366,13 @@ export type {
   UnwrapOptions,
   UvChannel,
   UvPadding,
+  UvScaleSpec,
+  UvScaleUnit,
+} from '../uv';
+export {
+  CANONICAL_UV_SCALE_UNIT,
+  resolveMetersPerUv,
+  resolveUvPerMeter,
 } from '../uv';
 export type {
   VoxelFillOptions,

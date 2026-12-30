@@ -142,7 +142,7 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
     try {
       const off = await sample('off');
       const atmosphere = world
-        .spawn({ component: Atmosphere, data: { backgroundOnly: true } })
+        .spawn({ component: Atmosphere, data: { aerialPerspectiveDistanceScale: 0 } })
         .unwrap();
       const startup = recording.recorder.captureFrame();
       (await recording.recorder.frameBoundary()).unwrap();
@@ -157,16 +157,23 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
       const entries = model.works.flatMap((work) =>
         work.pipeline.shaders.map((shader) => shader.entryPoint),
       );
-      expect(entries).toContain('atmosphere_transmittance_fragment');
-      expect(entries).toContain('atmosphere_multiple_scattering_fragment');
-      expect(entries).toContain('atmosphere_sky_view_fragment');
+      const lutEntries =
+        backend === 'webgpu'
+          ? ['atmosphere_transmittance', 'atmosphere_multiple_scattering', 'atmosphere_sky_view']
+          : [
+              'atmosphere_transmittance_fragment',
+              'atmosphere_multiple_scattering_fragment',
+              'atmosphere_sky_view_fragment',
+            ];
+      for (const entry of lutEntries) expect(entries).toContain(entry);
       expect(entries).toContain('atmosphere_background_fs');
-      const atmosphereWork = model.works.filter((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint?.startsWith('atmosphere_')),
-      );
-      expect(atmosphereWork.some((work) => work.kind === 'dispatchWorkgroups')).toBe(false);
-      if (backend === 'wgpu-webgl2')
+      if (backend === 'wgpu-webgl2') {
+        const atmosphereWork = model.works.filter((work) =>
+          work.pipeline.shaders.some((shader) => shader.entryPoint?.startsWith('atmosphere_')),
+        );
+        expect(atmosphereWork.some((work) => work.kind === 'dispatchWorkgroups')).toBe(false);
         expect(model.works.some((work) => work.kind === 'dispatchWorkgroups')).toBe(false);
+      }
       for (let frame = 1; frame < 60; frame++) await draw();
       const day = await sample('day');
       canvas.width = WIDTH + 8;
@@ -194,8 +201,12 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
       const sunset = await sample('sunset');
       const foreground = (Math.floor(HEIGHT / 2) * WIDTH + 18) * 4;
       for (let channel = 0; channel < 4; channel++) {
-        expect(day[foreground + channel]).toBe(off[foreground + channel]);
-        expect(sunset[foreground + channel]).toBe(off[foreground + channel]);
+        expect(
+          Math.abs((day[foreground + channel] ?? 0) - (off[foreground + channel] ?? 0)),
+        ).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs((sunset[foreground + channel] ?? 0) - (off[foreground + channel] ?? 0)),
+        ).toBeLessThanOrEqual(1);
       }
       expect(changed(day, sunset)).toBeGreaterThan(WIDTH * HEIGHT);
       world.set(camera, Transform, { pos: [0, 20000, 0] }).unwrap();

@@ -9,5 +9,5 @@
   );
   let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
   let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let alpha = saturate(eff_tex_a * u_mat.albedo.a * __FX_TINT_ALPHA__ * v_a);
+  let alpha = saturate(eff_tex_a * u_mat.albedo.a * KERNEL_DEPTH_TINT_ALPHA * v_a);
   let alpha_cutoff = u_mat.pbr_params.z;

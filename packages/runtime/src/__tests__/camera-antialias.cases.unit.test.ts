@@ -8,7 +8,7 @@ import {
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   Camera,
 } from '@forgeax/engine-render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -37,13 +37,13 @@ afterEach(() => vi.restoreAllMocks());
   });
 
   describe('ANTIALIAS constants', () => {
-    it('matches UE 5.9 EAntiAliasingMethod codes', () => {
+    it('matches EAntiAliasingMethod codes', () => {
       expect(ANTIALIAS_INHERIT).toBe(-1);
       expect(ANTIALIAS_NONE).toBe(0);
       expect(ANTIALIAS_FXAA).toBe(1);
       expect(ANTIALIAS_TAA).toBe(2);
       expect(ANTIALIAS_MSAA).toBe(3);
-      expect(ANTIALIAS_TSR).toBe(4);
+      expect(ANTIALIAS_TEMPORAL_UPSCALER).toBe(4);
       expect(ANTIALIAS_SMAA).toBe(5);
       expect(ANTIALIAS_MSAA_FXAA).toBe(6);
     });

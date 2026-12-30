@@ -795,6 +795,14 @@
           "danger-fg": {
             "$type": "color",
             "$value": "{foundation.color.neutral.0}"
+          },
+          "danger-hover": {
+            "$type": "color",
+            "$value": "#9A2B36"
+          },
+          "danger-pressed": {
+            "$type": "color",
+            "$value": "#80222B"
           }
         },
         "selection": {
@@ -1075,6 +1083,14 @@
           "danger-fg": {
             "$type": "color",
             "$value": "{foundation.color.neutral.1000}"
+          },
+          "danger-hover": {
+            "$type": "color",
+            "$value": "#FFC7CB"
+          },
+          "danger-pressed": {
+            "$type": "color",
+            "$value": "#FFDCE0"
           }
         },
         "selection": {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Browser-live M3 gate: switch one scene between the built-in URP pipeline and
+// Browser-live M3 gate: switch one scene between the built-in forward pipeline and
 // a user-registered RenderGraph pipeline. The falsifier maps both selections to
-// URP so the framebuffer delta must disappear.
+// the forward pipeline so the framebuffer delta must disappear.
 
 import { chromium } from 'playwright';
 import browserLaunch from '../../../scripts/ci/browser-launch.json' with { type: 'json' };

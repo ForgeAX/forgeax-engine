@@ -19,7 +19,7 @@
 @group(0) @binding(4) var multiple: texture_2d<f32>;
 #endif
 
-// SkyAtmosphereCommon.ush::GetLightDiskLuminance and SkyAtmosphere.usf:358-377.
+// Solar disc limb luminance attenuated by planetary atmospheric transmittance (Hillaire EGSR 2020).
 // The half-float limit applies to the pre-exposed disk, independently of the sky.
 fn atmosphere_exposed_disc(
   origin: vec3f, direction: vec3f, light: AtmosphereIncident, radius: f32, preExposure: f32,
@@ -83,7 +83,7 @@ fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let uv = atmosphere_sky_uv_local(input.local * scale, input.observer.w, vec2f(textureDimensions(sky)));
 #else
   let ray=atmosphere_camera_ray(parameters.view.inverseViewProj, parameters.view.cameraPos, parameters.view.temporalProjection, input.uv);
-  // Planar reflection capture (UE 5.9 PlanarReflectionShaders.usf:100): rays from the mirrored
+  // Planar reflection capture: rays from the mirrored camera evaluate the sky-view LUT cleanly.
   // camera that do not cross the reflection plane into the valid half-space carry no valid
   // reflected sky/scene content (ValidContentMask alpha = 0.0) so receivers fall back to IBL.
   var belowPlanarHorizon = false;

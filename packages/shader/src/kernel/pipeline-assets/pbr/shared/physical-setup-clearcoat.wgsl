@@ -22,7 +22,7 @@
   var aniso_b = vec3<f32>(0.0, 1.0, 0.0);
   var aniso_geom_b = vec3<f32>(0.0, 1.0, 0.0);
   if (anisotropy > 0.001) {
-    // UE 5.8.1 ShadingCommon.ush / BRDF.ush:
+    // /:
     // 1. Construct a strict unit-orthonormal geometric basis (geom_t, geom_b, geom_n) for IBL
     //    bent-normal fiber direction (aniso_geom_b), unaffected by high-frequency normal-map ripples.
     //    Without explicit vertex tangents, derive from uv_b first (latitude/meridian bitangent) so

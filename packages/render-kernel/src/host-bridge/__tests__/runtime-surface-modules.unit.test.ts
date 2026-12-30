@@ -1,4 +1,4 @@
-import type { KernelSceneSource } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelSceneSource } from '@forgeax/engine-shader/kernel-frame';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {

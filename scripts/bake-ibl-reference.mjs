@@ -28,7 +28,7 @@
 //      changes the IBL diffuse / specular shader math; the corresponding
 //      requirements.md must record the visual delta as a planned AC.
 //   3. Vendor HDR replacement -- newport_loft.hdr swapped for a different
-//      LearnOpenGL chapter source; forgeax-engine-assets submodule pointer
+//      HDR environment fixture source; forgeax-engine-assets submodule pointer
 //      bump must accompany.
 //
 // Any other "the smoke fails so regenerate" usage is a charter F1 violation

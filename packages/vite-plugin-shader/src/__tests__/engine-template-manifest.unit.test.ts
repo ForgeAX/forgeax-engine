@@ -403,7 +403,7 @@ it('admits the shared source payload by producer path and digest', async () => {
     };
     await writeFile(receipt, JSON.stringify(envelope));
     await writeFile(join(root, payload), text);
-    const options = { pointShadows: false, hdrpSsao: true } as const;
+    const options = { pointShadows: false, screenSsao: true } as const;
     const engineWorkspace = join(root, 'engine-source');
     expect(loadSharedEngineShaderTemplates(receipt, options)).toEqual(expected);
     expect(

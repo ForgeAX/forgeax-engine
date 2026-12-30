@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { APPROXIMATE_DIRECT_DFG_WGSL } from '../embedded-wgsl.js';
 import { DFG_EDGE, UNIFORM_DFG_BINDINGS, UNIFORM_DFG_LOOKUP } from '../kernel/forward-dfg.js';
-import { bakeForwardDfgLut } from '../kernel-srp/forward-dfg-lut.js';
+import { bakeForwardDfgLut } from '../kernel-frame/forward-dfg-lut.js';
 
 it('matches the analytic DFG and energy at boundaries and between texels', async () => {
   const adapter = await navigator.gpu.requestAdapter();

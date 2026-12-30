@@ -429,8 +429,8 @@ export default async function smokeBrowser(play) {
     return values;
   }
 
-  // Bloom runs in `stage: 'after-transparent'` before Main TAA/TSR (matching UE 5.9
-  // RenderLightShaftBloom), so abrupt bloomScale -> 0 transitions settle over TAA history frames.
+  // Bloom runs in `stage: 'after-transparent'` before temporal anti-aliasing,
+  // so abrupt bloomScale -> 0 transitions settle over TAA history frames.
   async function shaftSweep(preset) {
     const alpine = preset === 2;
     const base = { bloomScale: 0, bloomThreshold: alpine ? 0.56 : 0.38,

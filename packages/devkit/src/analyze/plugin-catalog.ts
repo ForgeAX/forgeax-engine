@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import type { BundleChunkRecord, ObservedModuleRecord } from './attribution.js';
+import { type BundleChunkRecord, formatHop, type ObservedModuleRecord } from './attribution.js';
 import type {
   AnalyzeTarget,
   MriArchitectureCoverage,
@@ -403,11 +403,15 @@ function resolveRelativeModulePath(
   return undefined;
 }
 
-function collectTopLevelConsts(source: ts.SourceFile): ReadonlyMap<string, ts.Expression> {
+function collectTopLevelConsts(
+  source: ts.SourceFile,
+  allowVar = false,
+): ReadonlyMap<string, ts.Expression> {
   const local = new Map<string, ts.Expression>();
   for (const stmt of source.statements) {
     if (!ts.isVariableStatement(stmt)) continue;
-    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+    if (!isConst && !allowVar) continue;
     for (const decl of stmt.declarationList.declarations) {
       if (ts.isIdentifier(decl.name) && decl.initializer) {
         local.set(decl.name.text, decl.initializer);
@@ -444,10 +448,11 @@ function createConstResolver(pkgRoot: string): ConstResolver {
     if (cached !== undefined) return cached ?? undefined;
     try {
       const text = readFileSync(filePath, 'utf8');
-      const kind = DIST_EXT.test(filePath) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+      const isDistJs = DIST_EXT.test(filePath);
+      const kind = isDistJs ? ts.ScriptKind.JS : ts.ScriptKind.TS;
       const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, false, kind);
       const scope: ConstBindingScope = {
-        local: collectTopLevelConsts(source),
+        local: collectTopLevelConsts(source, isDistJs),
         imported: collectRelativeConstImports(source, filePath, pkgRoot),
       };
       cache.set(filePath, scope);
@@ -725,10 +730,11 @@ function parseDescriptorsFromSource(
   readonly identifierArrays: ReadonlyMap<string, readonly string[]>;
   readonly bundleArrayRefById: ReadonlyMap<string, string>;
 } {
-  const kind = DIST_EXT.test(filePath) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+  const isDistJs = DIST_EXT.test(filePath);
+  const kind = isDistJs ? ts.ScriptKind.JS : ts.ScriptKind.TS;
   const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind);
   const scope: ConstBindingScope = {
-    local: collectTopLevelConsts(source),
+    local: collectTopLevelConsts(source, isDistJs),
     imported: collectRelativeConstImports(source, filePath, resolver.pkgRoot),
   };
   const descriptors: ParsedDescriptorLiteral[] = [];
@@ -982,18 +988,6 @@ function buildStaticReachableSet(modules: readonly ObservedModuleRecord[]): Read
   return visited;
 }
 
-function formatHop(rawId: string, projectRoot: string): string {
-  if (rawId.startsWith('\0')) return `virtual:${rawId.slice(1)}`;
-  const normalized = normalizeSlashes(rawId);
-  const rootPrefix = `${normalizeSlashes(projectRoot).replace(/\/+$/, '')}/`;
-  const nmIndex = normalized.lastIndexOf('/node_modules/');
-  if (nmIndex >= 0) return normalized.slice(nmIndex + '/node_modules/'.length);
-  if (normalized.startsWith(rootPrefix)) return normalized.slice(rootPrefix.length);
-  const pkgIndex = normalized.lastIndexOf('/packages/');
-  if (pkgIndex >= 0) return normalized.slice(pkgIndex + 1);
-  return normalized;
-}
-
 function findPluginPullChain(
   modules: readonly ObservedModuleRecord[],
   targetIds: ReadonlySet<string>,
@@ -1052,16 +1046,34 @@ function findPluginPullChain(
   return { target: targetLabel, entry: hops[0] ?? targetLabel, hops, dynamic };
 }
 
+function workspaceDirForPackage(packageName: string): string | undefined {
+  if (packageName === '@forgeax/engine') return 'engine';
+  if (packageName.startsWith('@forgeax/engine-')) {
+    return packageName.slice('@forgeax/engine-'.length);
+  }
+  if (packageName.startsWith('@forgeax/')) {
+    return packageName.slice('@forgeax/'.length);
+  }
+  return undefined;
+}
+
+function moduleMatchesPath(normModId: string, matchPath: string, packageName: string): boolean {
+  if (normModId === matchPath) return true;
+  const pkgTail = matchPath.lastIndexOf('/packages/');
+  if (pkgTail >= 0 && normModId.endsWith(matchPath.slice(pkgTail))) return true;
+  const distTail = matchPath.lastIndexOf('/dist/');
+  if (distTail < 0) return false;
+  const relDist = matchPath.slice(distTail);
+  if (normModId.endsWith(`/${packageName}${relDist}`)) return true;
+  const pkgDir = workspaceDirForPackage(packageName);
+  return pkgDir !== undefined && normModId.endsWith(`/packages/${pkgDir}${relDist}`);
+}
+
 function moduleMatchesPlugin(modId: string, plugin: DiscoveredPluginRecord): boolean {
   const norm = normalizeSlashes(modId.split('?')[0] ?? modId);
-  for (const matchPath of plugin.matchPaths) {
-    if (norm === matchPath) return true;
-    const pkgTail = matchPath.lastIndexOf('/packages/');
-    if (pkgTail >= 0 && norm.endsWith(matchPath.slice(pkgTail))) return true;
-    const distTail = matchPath.lastIndexOf('/dist/');
-    if (distTail >= 0 && norm.endsWith(matchPath.slice(distTail))) return true;
-  }
-  return false;
+  return plugin.matchPaths.some((matchPath) =>
+    moduleMatchesPath(norm, matchPath, plugin.packageName),
+  );
 }
 
 function countMatchSharing(
@@ -1076,15 +1088,15 @@ function countMatchSharing(
   return counts;
 }
 
-function isSharedMatchModule(modId: string, sharing: ReadonlyMap<string, number>): boolean {
+function isSharedMatchModule(
+  modId: string,
+  plugin: DiscoveredPluginRecord,
+  sharing: ReadonlyMap<string, number>,
+): boolean {
   const norm = normalizeSlashes(modId.split('?')[0] ?? modId);
-  for (const [path, count] of sharing) {
-    if (count < 2) continue;
-    if (norm === path) return true;
-    const distTail = path.lastIndexOf('/dist/');
-    if (distTail >= 0 && norm.endsWith(path.slice(distTail))) return true;
-  }
-  return false;
+  return plugin.matchPaths.some(
+    (path) => (sharing.get(path) ?? 0) >= 2 && moduleMatchesPath(norm, path, plugin.packageName),
+  );
 }
 
 function buildTargetMatrix(
@@ -1119,11 +1131,13 @@ function isModuleMatchedForPlugin(
   sharing: ReadonlyMap<string, number>,
   hasEmittedId: boolean,
   hasEmissionManifest: boolean,
+  missingCapsCount: number,
 ): boolean {
   if (!moduleMatchesPlugin(mod.id, plugin)) return false;
   const isSharedOrChunk =
-    isSharedMatchModule(mod.id, sharing) || /\/chunk-[A-Za-z0-9_-]+\.[cm]?js/.test(mod.id);
-  if (isSharedOrChunk && hasEmissionManifest && !hasEmittedId) return false;
+    isSharedMatchModule(mod.id, plugin, sharing) || /\/chunk-[A-Za-z0-9_-]+\.[cm]?js/.test(mod.id);
+  const allowKernelChunk = plugin.tier === 'kernel' && missingCapsCount === 0;
+  if (isSharedOrChunk && hasEmissionManifest && !hasEmittedId && !allowKernelChunk) return false;
   return mod.renderedLength > 0 || hasEmittedId;
 }
 
@@ -1138,6 +1152,11 @@ function resolvePluginStatus(
   return isStatic ? 'bundled-eager' : 'bundled-lazy';
 }
 
+interface MatchedModuleRef {
+  readonly key: string;
+  readonly rawBytes: number;
+}
+
 function classifySinglePlugin(
   plugin: DiscoveredPluginRecord,
   context: {
@@ -1148,10 +1167,11 @@ function classifySinglePlugin(
     readonly targetCaps: ReadonlySet<string>;
     readonly sharing: ReadonlyMap<string, number>;
   },
-): MriPluginCatalogEntry {
+): { readonly entry: MriPluginCatalogEntry; readonly matchedModules: readonly MatchedModuleRef[] } {
   const matchedModuleIds = new Set<string>();
+  const matchedModules: MatchedModuleRef[] = [];
   const matchedChunks = new Set<string>();
-  let rawBytes = 0;
+  const missingCaps = plugin.capabilities.filter((cap) => !context.targetCaps.has(cap));
   let inEntryChunk = false;
 
   for (const chunk of context.chunks) {
@@ -1160,12 +1180,19 @@ function classifySinglePlugin(
     let chunkMatched = false;
     for (const mod of chunk.modules) {
       if (
-        !isModuleMatchedForPlugin(mod, plugin, context.sharing, hasEmittedId, hasEmissionManifest)
+        !isModuleMatchedForPlugin(
+          mod,
+          plugin,
+          context.sharing,
+          hasEmittedId,
+          hasEmissionManifest,
+          missingCaps.length,
+        )
       ) {
         continue;
       }
       matchedModuleIds.add(mod.id);
-      rawBytes += mod.renderedLength;
+      matchedModules.push({ key: `${chunk.fileName}\0${mod.id}`, rawBytes: mod.renderedLength });
       chunkMatched = true;
     }
     if (chunkMatched) {
@@ -1174,7 +1201,6 @@ function classifySinglePlugin(
     }
   }
 
-  const missingCaps = plugin.capabilities.filter((cap) => !context.targetCaps.has(cap));
   const isBundled = matchedModuleIds.size > 0 || matchedChunks.size > 0;
   const pullChain = isBundled
     ? findPluginPullChain(context.modules, matchedModuleIds, plugin.id, context.projectRoot)
@@ -1186,25 +1212,69 @@ function classifySinglePlugin(
   const status = resolvePluginStatus(plugin, isBundled, missingCaps.length, isStatic);
 
   return {
-    id: plugin.id,
-    displayName: plugin.displayName,
-    packageName: plugin.packageName,
-    domain: plugin.domain,
-    realm: plugin.realm,
-    tier: plugin.tier,
-    sourcePath: plugin.sourcePath,
-    capabilities: plugin.capabilities,
-    dependsOn: plugin.dependsOn,
-    ...(plugin.fallbackGroup !== undefined ? { fallbackGroup: plugin.fallbackGroup } : {}),
-    ...(plugin.priority !== undefined ? { priority: plugin.priority } : {}),
-    ...(plugin.children !== undefined ? { children: plugin.children } : {}),
-    ...(plugin.summary !== undefined ? { summary: plugin.summary } : {}),
-    status,
-    rawBytes,
-    chunks: [...matchedChunks].sort(),
-    ...(pullChain ? { pullChain } : {}),
-    ...(missingCaps.length > 0 && !isBundled ? { unsupportedCapabilities: missingCaps } : {}),
-    ...(plugin.isBundle ? { isBundle: true } : {}),
+    matchedModules,
+    entry: {
+      id: plugin.id,
+      displayName: plugin.displayName,
+      packageName: plugin.packageName,
+      domain: plugin.domain,
+      realm: plugin.realm,
+      tier: plugin.tier,
+      sourcePath: plugin.sourcePath,
+      capabilities: plugin.capabilities,
+      dependsOn: plugin.dependsOn,
+      ...(plugin.fallbackGroup !== undefined ? { fallbackGroup: plugin.fallbackGroup } : {}),
+      ...(plugin.priority !== undefined ? { priority: plugin.priority } : {}),
+      ...(plugin.children !== undefined ? { children: plugin.children } : {}),
+      ...(plugin.summary !== undefined ? { summary: plugin.summary } : {}),
+      status,
+      rawBytes: 0,
+      chunks: [...matchedChunks].sort(),
+      ...(pullChain ? { pullChain } : {}),
+      ...(missingCaps.length > 0 && !isBundled ? { unsupportedCapabilities: missingCaps } : {}),
+      ...(plugin.isBundle ? { isBundle: true } : {}),
+    },
+  };
+}
+
+function allocateSharedPluginBytes(
+  results: readonly {
+    readonly entry: MriPluginCatalogEntry;
+    readonly matchedModules: readonly MatchedModuleRef[];
+  }[],
+): { readonly plugins: readonly MriPluginCatalogEntry[]; readonly pluginBytes: number } {
+  const ownersByModKey = new Map<string, string[]>();
+  const bytesByModKey = new Map<string, number>();
+  for (const item of results) {
+    for (const ref of item.matchedModules) {
+      const owners = ownersByModKey.get(ref.key) ?? [];
+      if (!owners.includes(item.entry.id)) owners.push(item.entry.id);
+      ownersByModKey.set(ref.key, owners);
+      bytesByModKey.set(ref.key, Math.max(bytesByModKey.get(ref.key) ?? 0, ref.rawBytes));
+    }
+  }
+
+  const allocatedByPlugin = new Map<string, number>();
+  let pluginBytes = 0;
+  for (const [key, owners] of ownersByModKey) {
+    const total = bytesByModKey.get(key) ?? 0;
+    pluginBytes += total;
+    owners.sort();
+    const base = Math.floor(total / owners.length);
+    const remainder = total - base * owners.length;
+    for (let i = 0; i < owners.length; i += 1) {
+      const id = owners[i];
+      if (!id) continue;
+      allocatedByPlugin.set(id, (allocatedByPlugin.get(id) ?? 0) + base + (i < remainder ? 1 : 0));
+    }
+  }
+
+  return {
+    pluginBytes,
+    plugins: results.map((item) => ({
+      ...item.entry,
+      rawBytes: allocatedByPlugin.get(item.entry.id) ?? 0,
+    })),
   };
 }
 
@@ -1230,7 +1300,7 @@ export function classifyCatalogAgainstBuild(input: ClassifyCatalogInput): MriArc
   );
   const sharing = countMatchSharing(input.catalog.plugins);
 
-  const plugins = input.catalog.plugins.map((plugin) =>
+  const classified = input.catalog.plugins.map((plugin) =>
     classifySinglePlugin(plugin, {
       projectRoot: input.projectRoot,
       modules: input.modules,
@@ -1240,6 +1310,7 @@ export function classifyCatalogAgainstBuild(input: ClassifyCatalogInput): MriArc
       sharing,
     }),
   );
+  const { plugins, pluginBytes } = allocateSharedPluginBytes(classified);
 
   const byDomain = Object.fromEntries(ALL_DOMAINS.map((domain) => [domain, 0])) as Record<
     MriPluginDomain,
@@ -1250,11 +1321,9 @@ export function classifyCatalogAgainstBuild(input: ClassifyCatalogInput): MriArc
   let prunedCount = 0;
   let unsupportedCount = 0;
   let kernelCount = 0;
-  let pluginBytes = 0;
 
   for (const entry of plugins) {
     byDomain[entry.domain] += 1;
-    pluginBytes += entry.rawBytes;
     if (entry.status === 'kernel') kernelCount += 1;
     else if (entry.status === 'bundled-eager') bundledEagerCount += 1;
     else if (entry.status === 'bundled-lazy') bundledLazyCount += 1;

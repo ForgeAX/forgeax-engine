@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { TargetCapability } from '@forgeax/engine-plugin/core';
+import ts from 'typescript';
 import type { BuildOptions } from '../types.js';
 
 export type RenderPluginTargetKind = NonNullable<BuildOptions['target']> | 'player' | 'desktop';
@@ -33,9 +34,9 @@ function kernelPlugin(slug: string, exportName: string): [string, PluginSpec] {
 const PLUGIN_SPECS = new Map<string, PluginSpec>([
   kernelPlugin('hzb', 'hzbPlugin'),
   kernelPlugin('ssao', 'ssaoPlugin'),
-  kernelPlugin('lumen-hwrt', 'lumenHwrtPlugin'),
+  kernelPlugin('dynamic-gi', 'dynamicGiPlugin'),
   kernelPlugin('ssgi', 'ssgiPlugin'),
-  kernelPlugin('tsr', 'tsrPlugin'),
+  kernelPlugin('temporal-upscaler', 'temporalUpscalerPlugin'),
   kernelPlugin('taa', 'taaPlugin'),
   kernelPlugin('smaa', 'smaaPlugin'),
   kernelPlugin('vsm', 'vsmPlugin'),
@@ -47,6 +48,10 @@ const PLUGIN_SPECS = new Map<string, PluginSpec>([
   kernelPlugin('volumetric-fog', 'volumetricFogPlugin'),
   kernelPlugin('clouds', 'cloudsPlugin'),
   ['cloud-sync', { exportName: 'cloudSyncPlugin', module: '@forgeax/engine/render/cloud' }],
+  [
+    'cluster-lod-streaming',
+    { exportName: 'clusterLodStreamingPlugin', module: '@forgeax/engine/render/cluster-lod' },
+  ],
   ['glyph-geometry', { exportName: 'glyphGeometryPlugin', module: '@forgeax/engine/render/glyph' }],
   kernelPlugin('water-slw', 'waterSlwPlugin'),
   kernelPlugin('dof', 'dofPlugin'),
@@ -172,9 +177,10 @@ const PLUGIN_RULES: readonly PluginRule[] = [
     dependsOn: ['scene-velocity'],
   },
   {
-    slug: 'tsr',
-    exportName: 'tsrPlugin',
-    pattern: /\b(?:ANTIALIAS_TSR|enableTsr|tsrQuality)\b|['"]tsr['"]/,
+    slug: 'temporal-upscaler',
+    exportName: 'temporalUpscalerPlugin',
+    pattern:
+      /\b(?:ANTIALIAS_TEMPORAL_UPSCALER|enableTemporalUpscaler|temporalUpscalerQuality)\b|['"]temporal-upscaler['"]/,
     dependsOn: ['scene-velocity'],
   },
   {
@@ -258,7 +264,9 @@ const PLUGIN_RULES: readonly PluginRule[] = [
   {
     slug: 'cluster-lod',
     exportName: 'clusterLodPlugin',
-    pattern: /\b(?:clusterLod|CLUSTER_LOD_\w+)\b/,
+    pattern:
+      /\b(?:clusterLod|clusterLodStreaming|clusterLodRootPack|registerMeshClusterLod|geometryRoutingDebug|geometryRoutingReadbackTicketId|CLUSTER_LOD_\w+)\b/,
+    dependsOn: ['cluster-lod-streaming'],
   },
   {
     slug: 'vis-buffer',
@@ -278,9 +286,9 @@ const PLUGIN_RULES: readonly PluginRule[] = [
     dependsOn: ['hzb'],
   },
   {
-    slug: 'lumen-hwrt',
-    exportName: 'lumenHwrtPlugin',
-    pattern: /\b(?:lumen(?:-hwrt|Hwrt)|LUMEN_HWRT_FEATURE_IDENTITY|enableLumenHwrt)\b/,
+    slug: 'dynamic-gi',
+    exportName: 'dynamicGiPlugin',
+    pattern: /\b(?:dynamic-gi|dynamicGi|DYNAMIC_GI_FEATURE_IDENTITY|enableDynamicGi)\b/,
     requires: ['ray-query'],
   },
   {
@@ -307,6 +315,51 @@ export function targetCapabilitiesForBuild(
   return ['webgpu', 'compute', 'workers', 'webaudio', 'dom'];
 }
 
+/**
+ * Strip JS/TS single-line and block comments using the TypeScript lexer while
+ * preserving code, string/template literals, and partial snippets verbatim.
+ */
+export function stripJsTsComments(source: string): string {
+  if (!source.includes('//') && !source.includes('/*')) return source;
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    ts.LanguageVariant.Standard,
+    source,
+  );
+  const templateBraces: number[] = [];
+  let result = '';
+  let lastPos = 0;
+  for (;;) {
+    let token = scanner.scan();
+    if (token === ts.SyntaxKind.EndOfFileToken) break;
+    if (token === ts.SyntaxKind.TemplateHead) {
+      templateBraces.push(0);
+    } else if (token === ts.SyntaxKind.OpenBraceToken && templateBraces.length > 0) {
+      templateBraces[templateBraces.length - 1] =
+        (templateBraces[templateBraces.length - 1] ?? 0) + 1;
+    } else if (token === ts.SyntaxKind.CloseBraceToken && templateBraces.length > 0) {
+      const top = templateBraces[templateBraces.length - 1] ?? 0;
+      if (top === 0) {
+        templateBraces.pop();
+        token = scanner.reScanTemplateToken(false);
+        if (token === ts.SyntaxKind.TemplateMiddle) templateBraces.push(0);
+      } else {
+        templateBraces[templateBraces.length - 1] = top - 1;
+      }
+    }
+    if (
+      token === ts.SyntaxKind.SingleLineCommentTrivia ||
+      token === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      result += source.slice(lastPos, scanner.getTokenPos());
+      result += ' ';
+      lastPos = scanner.getTextPos();
+    }
+  }
+  return lastPos === 0 ? source : result + source.slice(lastPos);
+}
+
 function collectProjectSourceText(projectRoot: string): string {
   const assetsDir = resolve(projectRoot, 'assets');
   if (!existsSync(assetsDir)) return '';
@@ -319,7 +372,8 @@ function collectProjectSourceText(projectRoot: string): string {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) visit(full);
       else if (entry.isFile() && /\.(?:ts|mts|js|mjs|json)$/.test(entry.name)) {
-        chunks.push(readFileSync(full, 'utf8'));
+        const raw = readFileSync(full, 'utf8');
+        chunks.push(entry.name.endsWith('.json') ? raw : stripJsTsComments(raw));
       }
     }
   };
@@ -339,7 +393,7 @@ function addPluginWithDeps(slug: string, target: Set<string>, visited: Set<strin
 
 /**
  * Derive minimal pure-ESM render plugins from project sources + target capabilities.
- * Never emits `lumen-hwrt` on targets lacking `'ray-query'` (browser / WeChat).
+ * Never emits `dynamic-gi` on targets lacking `'ray-query'` (browser / WeChat).
  */
 export function selectDemandedRenderPlugins(
   projectRoot: string,

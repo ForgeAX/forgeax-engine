@@ -48,7 +48,7 @@ const CORE_GENERATION_NAMED_IMPORTS: Readonly<Record<string, readonly string[]>>
     'ANTIALIAS_FXAA',
     'ANTIALIAS_SMAA',
     'ANTIALIAS_TAA',
-    'ANTIALIAS_TSR',
+    'ANTIALIAS_TEMPORAL_UPSCALER',
     'ANTIALIAS_MSAA',
     'ANTIALIAS_MSAA_FXAA',
     'Atmosphere',

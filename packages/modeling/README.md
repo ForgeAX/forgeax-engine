@@ -11,26 +11,27 @@ This package lives directly in the `forgeax-engine` monorepo at
 
 ```mermaid
 flowchart LR
-  P["pack.ts build"]
-  M["model(): session"]
-  S["sel.*: selector expressions"]
-  O["operators: box, extrude, inset, mirror, ..."]
-  F["finish: exact split + normals"]
+  P["pack.ts / runtime"]
+  L["loadModeling(): unified WASM"]
+  C["modelingScope((m) => ...)"]
+  O["Solid ops: bevel, shell, sweep, join, ..."]
+  F["toMeshAsset / finish"]
   A["MeshAsset: mesh/key"]
-  P --> M
-  S --> O
-  M --> O
+  P --> L
+  L --> C
+  C --> O
   O --> F
   F --> A
 ```
 
 ## Entry points
 
-[Procedural and hard-surface modeling](features/procedural-modeling.md) covers primitive builders, editable meshes and finished mesh statistics.
+[Procedural and hard-surface modeling](features/procedural-modeling.md) covers primitive builders, composable `Solid` ops, spatial checks, and finished mesh export.
 
 | Import | Purpose | Maturity | Reference |
 |:--|:--|:--|:--|
-| `@forgeax/engine/modeling` (`.`) | Stateless composable `Solid` API (`loadModeling`, `modelingScope`, 9 `FaceDir` selectors, batch `at: Vec3[]`, CSG/`smoothAdd`, `join`, 6 spatial checks, canonical interleaved `MeshAsset` export) alongside legacy editable polygon sessions (`model()`, `sel.*`, `finish`). | Default surface; composable `Solid` is the primary AI-facing API | [operations](reference/operations.md) |
+| `@forgeax/engine/modeling` (`.`) | Stateless composable `Solid` API (`loadModeling`, `modelingScope`, `Modeling`/`Solid`/option types, 9 `FaceDir` selectors, batch `at: Vec3[]`, CSG/`smoothAdd`, `join`, 6 spatial checks, canonical interleaved `MeshAsset` export), zero-WASM foliage/surface helpers, and `ModelingError`. | Default surface; composable `Solid` is the primary AI-facing API | [procedural-modeling](features/procedural-modeling.md), [foliage-and-surfaces](features/foliage-and-surfaces.md) |
+| `@forgeax/engine/modeling/edit` (`./edit`) | Legacy mutable polygon session API (`model()`, `sel.*`, `path`, `rig()`, `region2d`, `sketch`, `batchMeshDeliveryParts`, `modelingCorePlugin`, `loadModelingFull()`, `loadModelingKernel()`, `loadModelingKernelPoly()`). | Legacy / specialist editing subpath | [operations](reference/operations.md) |
 | `@forgeax/engine/modeling/bake` (`./bake`) | High-to-low texture baking (`bakeMaps`, `bakeMapsWithGpu`, `bakeCorrespond`, `evaluateBakeMaps`), surface composition, and procedural PBR texture/material generators. | Opt-in build-time baking & texturing subpath | [uv-bake](reference/uv-bake.md), [materials](reference/materials.md) |
 | `@forgeax/engine/modeling/surface` (`./surface`) | NURBS curves/surfaces, patch layouts, continuity analysis, and fairing helpers. | Opt-in NURBS surface subpath | [surfaces](reference/surfaces.md) |
 | `@forgeax/engine/modeling/quad` (`./quad`) | Triangle pairing with edge constraints, provenance and quality measurements. | Opt-in; exported from its own subpath and not wired into the default `.` surface | [triangle pairing](reference/voxels-remesh.md#pair-triangles-into-quads) |
@@ -40,45 +41,33 @@ flowchart LR
 ## Smallest useful example
 
 ```ts
-import { model, sel } from '@forgeax/engine/modeling/edit';
+import { loadModeling, modelingScope } from '@forgeax/engine/modeling';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 
 export default definePack({
   schemaVersion: '2.0.0',
   packageId: definePackageId('01900000-0000-7000-8000-00000000a0de'),
   parameters: [{ name: 'depth', type: 'f32', default: 0.03, minimum: 0.005, maximum: 0.1 }],
-  build: ({ values: p }) => {
-    const m = model();
-    m.box({ size: [0.42, 0.3, 0.36], tag: 'shell' });
-    m.inset(sel.tag('shell').and(sel.facing('+z', 10)).largest().one(), {
-      thickness: 0.02,
-      region: 'merged',
-      label: 'visor',
-    });
-    m.extrude(sel.createdBy('visor', 'inner'), {
-      distance: -p.depth,
-      region: 'merged',
-      label: 'visor-depth',
-    });
-    m.attributes(sel.edges.dihedral('>', 40), { sharp: true });
-    m.uv.project({ mode: 'box', scale: 0.5 });
-    m.attributes(sel.createdBy('visor-depth', 'top'), { material: 'glow' });
-    return m.finish({ key: 'helmet', normals: { mode: 'weighted' } });
+  build: async ({ values: p }) => {
+    await loadModeling();
+    return modelingScope((m) =>
+      m
+        .box([0.42, 0.3, 0.36], { material: 'alloy' })
+        .bevel('vertical', { width: 0.02, segments: 2 })
+        .inset('front', { thickness: 0.02, depth: -p.depth, material: 'glass' })
+        .unwrapUvs({ mode: 'box', scale: 0.5 })
+        .finish({ key: 'enclosure', normals: 'weighted' }),
+    ).unwrap();
   },
 });
 ```
 
 ## Modeling kernel initialization
 
-`box`, `plane`, `polygon`, `loopCut`, `flip`, `orient` and `uv.project` use Rust through WASM. Remaining
-operators still honor their existing backend selection.
+The modeling kernel uses a single JS WASM singleton slot (`cachedExports`) and one shared `Arena<EditMesh>` per JS realm (Workers keep independent instances):
 
-Node authoring and ScriptablePack Workers load the packaged WASM on the first
-operation that needs it (zero runtime WASM in shipped builds when cooked via `*.pack.ts`).
-In browser authoring or a browser Worker, prepare the lightweight polyhedral/boolean WASM kernel
-via `loadModelingKernelPoly()` before running synchronous modeling operations (or call
-`loadModelingKernel()` when browser code also needs `bevel`, `shell`, `loft`, `cutPanelLine`,
-`uv.unwrap`/`uv.auto`, NURBS, voxel, remesh, or bake kernels):
+- **Composable `Solid` (`@forgeax/engine/modeling`):** `await loadModeling()` loads the unified `modeling_kernel.wasm` (`full`) carrier on demand (coalescing concurrent calls with `loadModelingFull()`). Node hosts and Pack workers auto-initialize on first `modelingScope()` use; browser and browser-Worker callers must await `loadModeling()` first. Pure foliage/surface helpers (`createRibbonGeometry`, etc.) remain zero-WASM and tree-shake cleanly (`0 B` WASM).
+- **Legacy `/edit`, NURBS, recipes, and bake (`@forgeax/engine/modeling/edit`):** `await loadModelingFull()` (alias of `loadModelingKernel()`) reuses the same unified `modeling_kernel.wasm` instance. For the retained published slim contract, `await loadModelingKernelPoly()` loads `modeling_kernel_poly.wasm` (`runtime-poly`, including `Solid` C-ABI without NURBS/quad/bake/drawing):
 
 ```ts
 import { loadModelingKernelPoly, model } from '@forgeax/engine/modeling/edit';
@@ -204,7 +193,9 @@ Exact option types and defaults are the TSDoc on each options interface in `src/
 into `dist/*.d.ts`); exact command flags are `forgeax help model <command>`. Examples,
 smallest first, with what each teaches: [examples/README.md](examples/README.md).
 
-## Session contract and errors
+## Session contract and errors (`/edit`)
+
+The bullets below describe the legacy mutable `@forgeax/engine/modeling/edit` `model()` session contract. The default composable `Solid` API in `@forgeax/engine/modeling` has no mutable cursor or `m.try()`: each op returns a derived `Solid`, poisons only that derived handle on failure, leaves prior handles intact for branching, and surfaces the `Result` at spatial checks or `toMeshAsset`/`finish`.
 
 - Every operation returns an `OpReport` (`status`, per-role face counts, optional
   `diagnostics` warnings) and is recorded in the journal with its topology stamps.

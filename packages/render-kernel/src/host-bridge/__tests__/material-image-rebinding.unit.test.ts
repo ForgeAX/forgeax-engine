@@ -2,7 +2,7 @@ import type {
   KernelSceneSource,
   KernelStandardMaterialInput,
   KernelStandardRenderObjectInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { ok } from '../../errors.js';

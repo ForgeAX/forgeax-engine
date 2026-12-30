@@ -1,6 +1,6 @@
 import {
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   DEFAULT_STANDARD_PROFILE,
   DepthOfField,
   DepthOfFieldSideValue,
@@ -13,7 +13,7 @@ import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDepthOfFieldScene } from './depth-of-field-scene.fixture';
 
 it.each([
-  { backend: 'webgpu', renderPath: 'deferred', antialias: ANTIALIAS_TSR },
+  { backend: 'webgpu', renderPath: 'deferred', antialias: ANTIALIAS_TEMPORAL_UPSCALER },
   { backend: 'webgpu', renderPath: 'forward', antialias: ANTIALIAS_TAA },
   { backend: 'wgpu-webgl2', renderPath: 'forward', antialias: ANTIALIAS_TAA },
 ] as const)('renders pre-temporal depth of field on $backend $renderPath', async ({
@@ -113,7 +113,9 @@ it.each([
       const passes = inspection.perFramePassNames;
       expect(passes).toContain(backend === 'webgpu' ? 'dof-tiles' : 'dof-tile-influence');
       const dof = passes.indexOf('dof-composite');
-      const resolve = passes.indexOf(antialias === ANTIALIAS_TAA ? 'taa-resolve' : 'tsr-analyze');
+      const resolve = passes.indexOf(
+        antialias === ANTIALIAS_TAA ? 'taa-resolve' : 'temporal-upscaler-analyze',
+      );
       expect(dof).toBeGreaterThanOrEqual(0);
       expect(resolve).toBeGreaterThan(dof);
       expect(sharp.inside).toBeGreaterThan(100);

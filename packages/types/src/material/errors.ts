@@ -3,7 +3,10 @@ import { type ErrorGuidance, errorGuidanceTables } from '../domain-error.js';
 export const MATERIAL_ERROR_CODES = [
   'material-output-contract-invalid',
   'material-not-found',
-  'material-parent-unsupported',
+  'material-parent-not-found',
+  'material-circular-inheritance',
+  'material-inheritance-depth-exceeded',
+  'material-child-contract-invalid',
   'material-no-effective-pass',
   'material-value-unknown',
   'material-value-type-mismatch',
@@ -44,11 +47,39 @@ export interface MaterialNotFoundDetail {
   readonly material: string;
 }
 
-export interface MaterialParentUnsupportedDetail {
-  readonly code: 'material-parent-unsupported';
+export interface MaterialParentNotFoundDetail {
+  readonly code: 'material-parent-not-found';
+  readonly leaf: string;
+  readonly missingParent: string;
+  readonly chain: readonly string[];
+}
+
+export interface MaterialCircularInheritanceDetail {
+  readonly code: 'material-circular-inheritance';
+  readonly leaf: string;
+  readonly chain: readonly string[];
+}
+
+export interface MaterialInheritanceDepthExceededDetail {
+  readonly code: 'material-inheritance-depth-exceeded';
+  readonly leaf: string;
+  readonly maxDepth: number;
+  readonly chain: readonly string[];
+}
+
+export interface MaterialChildContractInvalidDetail {
+  readonly code: 'material-child-contract-invalid';
   readonly material: string;
   readonly parent: string;
-  readonly action: 'inline-material';
+  readonly forbidden: readonly (
+    | 'colorSpace'
+    | 'passes'
+    | 'parameters'
+    | 'surface'
+    | 'domain'
+    | 'lightFunction'
+  )[];
+  readonly action: 'remove-forbidden-fields';
 }
 
 export interface MaterialNoEffectivePassDetail {
@@ -344,7 +375,10 @@ export interface MaterialOutputContractInvalidDetail {
 interface MaterialErrorDetailByCode {
   readonly 'material-output-contract-invalid': MaterialOutputContractInvalidDetail;
   readonly 'material-not-found': MaterialNotFoundDetail;
-  readonly 'material-parent-unsupported': MaterialParentUnsupportedDetail;
+  readonly 'material-parent-not-found': MaterialParentNotFoundDetail;
+  readonly 'material-circular-inheritance': MaterialCircularInheritanceDetail;
+  readonly 'material-inheritance-depth-exceeded': MaterialInheritanceDepthExceededDetail;
+  readonly 'material-child-contract-invalid': MaterialChildContractInvalidDetail;
   readonly 'material-no-effective-pass': MaterialNoEffectivePassDetail;
   readonly 'material-value-unknown': MaterialValueUnknownDetail;
   readonly 'material-value-type-mismatch': MaterialValueTypeMismatchDetail;
@@ -400,9 +434,21 @@ const MATERIAL_ERROR_POLICY: Record<MaterialErrorCode, ErrorGuidance> = /* @__PU
     expected: 'the requested material GUID resolves to a MaterialAsset',
     hint: 'fix the material GUID or register the material before resolving',
   },
-  'material-parent-unsupported': {
-    expected: 'material assets are flat explicit definitions without parent inheritance',
-    hint: 'compose the complete flat MaterialAsset in TypeScript and remove the legacy parent field',
+  'material-parent-not-found': {
+    expected: 'every parent GUID resolves to a MaterialAsset',
+    hint: 'fix the parent GUID or include the parent material before resolving',
+  },
+  'material-circular-inheritance': {
+    expected: 'the parent chain is acyclic',
+    hint: 'remove the repeated GUID from the parent chain',
+  },
+  'material-inheritance-depth-exceeded': {
+    expected: 'material inheritance depth does not exceed the bounded maximum',
+    hint: 'flatten the material inheritance chain to at most the maximum supported depth',
+  },
+  'material-child-contract-invalid': {
+    expected: 'a parent-bearing material child contains only parent, overrides, and switches',
+    hint: 'remove domain, colorSpace, passes, parameters, surface, and lightFunction from the child; let the parent root provide the shader and parameter contract',
   },
   'material-output-contract-invalid': {
     expected: 'ordered named color outputs with valid formats and independent blend/write states',
@@ -410,7 +456,7 @@ const MATERIAL_ERROR_POLICY: Record<MaterialErrorCode, ErrorGuidance> = /* @__PU
   },
   'material-no-effective-pass': {
     expected: 'the resolved material has at least one pass',
-    hint: 'add a pass to the material',
+    hint: 'add a pass to the root material or an inherited parent',
   },
   'material-value-unknown': {
     expected: 'every value name is declared by the effective contract',

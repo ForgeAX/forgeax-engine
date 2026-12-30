@@ -9,9 +9,7 @@ import {
   computeTangentVec4,
   copyMeshAttribute,
   geometryError,
-  interleavedMesh,
   meshAttributeChannels,
-  packInterleavedVertexAttributes,
   withVertexColors,
   writeNormalPlaneTangent,
 } from '@forgeax/engine-geometry';
@@ -24,6 +22,7 @@ import {
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
 import { acos, cbrt, cos, hypot3, pow, sin } from '../dmath';
+import { packMeshAttributesForStorage } from './mesh-ops-ext';
 
 const NORM_EPSILON = 1e-8;
 const SPATIAL_GRID_THRESHOLD = 64;
@@ -446,16 +445,7 @@ export function withNormals(
     normal: normalized,
     ...(tangent !== undefined ? { tangent } : {}),
   };
-  const packed = packInterleavedVertexAttributes(attributes, vertexCount);
-  if (!packed.ok) return packed;
-
-  const result: MeshAsset = {
-    ...mesh,
-    attributeStorage: undefined,
-    vertices: packed.value.vertices,
-    attributes,
-  };
-  return ok(mesh.attributeStorage === 'interleaved' ? interleavedMesh(result) : result);
+  return packMeshAttributesForStorage(mesh, attributes, vertexCount, mesh.attributeStorage);
 }
 
 function resolveEllipsoidRadii(

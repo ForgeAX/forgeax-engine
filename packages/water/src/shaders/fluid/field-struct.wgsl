@@ -1,4 +1,4 @@
-// PostSim & ComputeNormals uniform layout for shallow-water body solver (SimStage[11..12]) & RiverBake.
+// Post-simulation normal/elevation extraction uniform layout for the shallow-water solver & river bake.
 const SW_FIELD_MAX_COLLIDERS: u32 = 12u;
 const SW_FIELD_MAX_IMPACTS: u32 = 16u;
 
@@ -21,7 +21,7 @@ struct FluidFieldUniforms {
   counts: vec4<f32>,
   // 12 rigid colliders * 4 vec4
   colliders: array<vec4<f32>, 48>,
-  // 16 NDC impacts / impulse spheres * 2 vec4
+  // 16 transient impact / impulse spheres * 2 vec4
   impacts: array<vec4<f32>, 32>,
 };
 

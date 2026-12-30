@@ -16,8 +16,8 @@ struct Bounds {
 @group(0) @binding(1) var t_pyramid: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read> s_bounds: Bounds;
 @group(0) @binding(3) var<storage, read> s_rows: array<u32>;
-__FX_TPL_0__
-__FX_TPL_1__
-
-__FX_TPL_2__
-__FX_TPL_3__
+#ifdef OCCLUSION_RETEST
+@group(0) @binding(4) var t_first: texture_2d<f32>;
+#else
+@group(0) @binding(4) var t_verdict: texture_storage_2d<rgba8unorm, write>;
+#endif

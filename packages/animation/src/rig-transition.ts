@@ -1,5 +1,5 @@
-// Inertialized transitions (Bollo, "Inertialization", GDC 2018; Unreal's
-// CalcInertialFloat). A request records the gap between the last committed pose
+// Inertialized transitions (Bollo, "Inertialization", GDC 2018).
+// A request records the gap between the last committed pose
 // and the new stage output, then decays it with a quintic whose value, velocity
 // and acceleration reach zero together. Only one source per layer is ever sampled,
 // so interruptions cost nothing extra: the next request starts from the current output.

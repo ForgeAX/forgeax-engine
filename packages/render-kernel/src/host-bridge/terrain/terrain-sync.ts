@@ -1,7 +1,7 @@
 import {
   assembleVelocityDrawItem,
   type VelocityMeshRecordInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 // Automatic synchronization of ECS `Terrain` heightfield entities onto `KernelSceneSource`
 // using GPU-baked `rgba16float` `2d-array` layer textures (`KernelTerrainLayerBaker`) on both
@@ -2367,7 +2367,7 @@ export class EcsTerrainSync {
 
   /**
    * Emits rigid depth-prepass / velocity draws for active terrain sections so Reverse-Z
-   * `standard-depth-prepass`, HZB occlusion, HDRP SSAO, and TSR reprojection see real terrain depth.
+   * `standard-depth-prepass`, HZB occlusion, Screen SSAO, and TemporalUpscaler reprojection see real terrain depth.
    * LOD/mesh transitions mark `untrackedDisp` so temporal history invalidates cleanly.
    */
   collectVelocityDraws(

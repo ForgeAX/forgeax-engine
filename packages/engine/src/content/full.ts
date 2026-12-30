@@ -30,7 +30,7 @@ export {
   waterContentTextureGuid,
 };
 
-/** Full package ID table combining the 4 base namespaces and the 4 Water namespaces. */
+/** Full package ID table combining the base namespaces and the Water namespaces. */
 export const FULL_CONTENT_PACKAGE_IDS = Object.freeze({
   ...CONTENT_PACKAGE_IDS,
   ...WATER_CONTENT_PACKAGE_IDS,
@@ -44,5 +44,5 @@ export const FULL_CONTENT_SOURCE_KEYS = Object.freeze({
   waterSampler: WATER_CONTENT_SOURCE_KEYS.sampler,
 });
 
-/** Explicit full-selection content catalog (28 base GUIDs + complete Water GUID set). */
+/** Explicit full-selection content catalog (base Engine Content + complete Water GUID set). */
 export const FullEngineContent = composeEngineContent(WaterContent);

@@ -190,7 +190,7 @@ export const cloudShowcaseEngine: Plugin.Object<Record<string, never>> = {
           .spawn(
             { component: Name, data: { value: 'Physical Atmosphere' } },
             { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-            { component: Atmosphere, data: { backgroundOnly: false } },
+            { component: Atmosphere, data: {} },
           )
           .unwrap(),
       );

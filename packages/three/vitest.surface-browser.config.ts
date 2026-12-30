@@ -19,7 +19,7 @@ export default defineConfig({
           'name' in plugin &&
           plugin.name === 'forgeax:shader'
             ? forgeaxShader({
-                engineEntries: { pointShadows: false, hdrpSsao: true },
+                engineEntries: { pointShadows: false, screenSsao: true },
                 materialPackages: [],
               })
             : plugin,

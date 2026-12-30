@@ -21,7 +21,11 @@ function engineShaderGroups(eng: EngineShaderInputs) {
       eng.probeBackground,
       eng.fxaa,
     ],
-    light: [eng.hdrpGtaoCompute, eng.lightTextureResampleCompute, eng.lightTextureResampleFragment],
+    light: [
+      eng.screenGtaoCompute,
+      eng.lightTextureResampleCompute,
+      eng.lightTextureResampleFragment,
+    ],
     bloom: [eng.bloomHorizontal, eng.bloomVertical, eng.bloomComposite],
     atmosphere: [
       eng.atmosphereCube,
@@ -72,7 +76,7 @@ export function engineManifestFiles(
     eng.analyticFog,
     ...groups.view,
     eng.skybox,
-    eng.hdrpSsao,
+    eng.screenSsao,
     ...groups.light,
     ...groups.bloom,
     ...groups.atmosphere,
@@ -88,7 +92,7 @@ export async function visitViteEngineShaders(
   eng: EngineShaderInputs,
   packageMaterialShaders: readonly EngineShaderFile[],
   wantPointShadows: boolean,
-  wantHdrpSsao: boolean,
+  wantScreenSsao: boolean,
   visit: (file: EngineShaderFile, pointShadows: boolean) => Promise<void>,
 ): Promise<void> {
   const groups = engineShaderGroups(eng);
@@ -105,6 +109,6 @@ export async function visitViteEngineShaders(
   await compile(groups.surface);
   await compile(groups.atmosphere);
   await compile(packageMaterialShaders, wantPointShadows);
-  await compile(wantHdrpSsao ? [eng.skybox, eng.hdrpSsao] : [eng.skybox]);
+  await compile(wantScreenSsao ? [eng.skybox, eng.screenSsao] : [eng.skybox]);
   await compile(groups.light);
 }

@@ -50,7 +50,7 @@
 | 换用更快的表示后，雾或光照发生变化 | 让各路径共享光源项、积分输入与绑定规则。精度选择控制存储和混合方式。同时核对 CPU 写入的视图常量和实际执行的着色器。 | 用同一相机步对比 RGB 和标量透射率。检查地平线、透明表面、显式关闭、近端淡入、体积深度、打包行偏移和 A→B→A 切换。注册列表包含未执行的程序，绘制次数以抓帧为准。 |
 | 捷径可能改变画面 | 先对齐输出质量。只有范围确为 0 到 1 才用 `saturate`，结合目标编译器输出判断实际指令。 | 强制全粗糙、删除天光或高光、改变分辨率或 PCF 采样会影响画质，需单独决策。 |
 
-用 [shared-shaders.ts](../../packages/shader/src/kernel-srp/shared-shaders.ts) 里的 `writeKernelMaterialUniform` 和[前向输入测试](../../packages/shader/src/__tests__/forward-surface-inputs.unit.test.ts)复核。高光颜色 `[-1, 0, 2]` 应上传为 `[0, 0, 2]`。后续菲涅耳乘积的输入已经变化，其范围保护留在着色器中。
+用 `writeKernelMaterialUniform`（参见[Standard 材质输入](../../packages/shader/README.zh-CN.md#standard-材质输入)）和[前向输入测试](../../packages/shader/src/__tests__/forward-surface-inputs.unit.test.ts)复核。高光颜色 `[-1, 0, 2]` 应上传为 `[0, 0, 2]`。后续菲涅耳乘积的输入已经变化，其范围保护留在着色器中。
 
 ## 复验与持续积累
 

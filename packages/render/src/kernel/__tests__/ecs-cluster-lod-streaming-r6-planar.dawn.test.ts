@@ -21,6 +21,7 @@ import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/s
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import { clusterLodStreamingPlugin } from '../../cluster-lod/plugin';
 import { Camera, perspective } from '../../components/camera';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { DirectionalLight, Materials, MeshFilter, MeshRenderer } from '../../index';
@@ -292,7 +293,7 @@ describe.skipIf(SKIP_DAWN)(
     it('proves exact raw unpatched 1-hit inside and 0-hit outside independent reference mask across all 7 streaming commits and fails on the exact first bad frame for missing-patch and duplicate-patch negative controls', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
-        renderPlugins: [standard3dBrowserPlugin()],
+        renderPlugins: [standard3dBrowserPlugin(), clusterLodStreamingPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 256,

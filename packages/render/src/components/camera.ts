@@ -2,12 +2,15 @@ import { defineComponent, type SchemaOf, type ShapeOf } from '@forgeax/engine-ec
 import {
   ANTIALIAS_INHERIT,
   AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
+  AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
   BLOOM_QUALITY_HIGH,
   buildCameraBasePod,
   CAMERA_EXPOSURE_MODE_MANUAL,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   CAMERA_PROJECTION_PERSPECTIVE,
   type CameraBuilderCommonOpts,
+  DEFAULT_WHITE_TEMPERATURE,
   TONEMAP_FILMIC,
   TRANSPARENCY_SORTED,
   validateCameraPerspectiveFov,
@@ -21,9 +24,11 @@ export {
   ANTIALIAS_NONE,
   ANTIALIAS_SMAA,
   ANTIALIAS_TAA,
-  ANTIALIAS_TSR,
+  ANTIALIAS_TEMPORAL_UPSCALER,
   type Antialias,
   AUTO_EXPOSURE_DEFAULT_BIAS_EV,
+  AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS,
+  AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS,
   AUTO_EXPOSURE_MIDDLE_GREY,
   assertCameraProjectionOffset,
   BLOOM_DISABLED,
@@ -110,23 +115,23 @@ export const Camera = defineComponent('Camera', {
   postEffects: { type: 'array<asset<material>>', default: [] },
   tonemap: cf32(TONEMAP_FILMIC),
   exposure: cf32(1.0),
-  // Raw Camera columns default to Manual exposure with compensationEv=+1.0 EV and rangeEv=[-8, 8].
+  // Raw Camera columns default to Manual exposure with compensationEv=+1.0 EV and
+  // EV100 brightness bounds [minBrightness, maxBrightness] = [-8, 8].
   // Manual mode ignores compensationEv; opting into CAMERA_EXPOSURE_MODE_AUTO directly or via
   // perspective({ exposure: { kind: 'auto', ... } }) shares the same +1.0 EV default bias.
   exposureMode: cf32(CAMERA_EXPOSURE_MODE_MANUAL),
   compensationEv: cf32(AUTO_EXPOSURE_DEFAULT_BIAS_EV),
-  rangeEv: { type: 'array<f32, 2>', default: new Float32Array([-8, 8]) },
+  minBrightness: cf32(AUTO_EXPOSURE_DEFAULT_MIN_BRIGHTNESS),
+  maxBrightness: cf32(AUTO_EXPOSURE_DEFAULT_MAX_BRIGHTNESS),
   rates: { type: 'array<f32, 2>', default: new Float32Array([3, 1]) },
-  whitePoint: cf32(4.0),
   outputGamma: cf32(0),
-  temperature: cf32(6504),
+  temperature: cf32(DEFAULT_WHITE_TEMPERATURE),
   tint: cf32(0),
   colorLut: { type: 'asset<texture>', default: 0 as never },
-  generatedColorLut: { type: 'asset<gpu-texture>', default: 0 as never },
   colorLutStrength: cf32(1),
   antialias: cf32(ANTIALIAS_INHERIT),
   // -1 inherits the host settings. 0..3 select low, medium, high and epic.
-  tsrQuality: cf32(-1),
+  temporalUpscalerQuality: cf32(-1),
   taaFlickering: cf32(1),
   transparency: cf32(TRANSPARENCY_SORTED),
   historyVersion: cu32(0),
@@ -148,11 +153,7 @@ export const Camera = defineComponent('Camera', {
 export type CameraData = ShapeOf<SchemaOf<typeof Camera>>;
 type CameraPod = CameraData;
 
-type CameraCommonOpts = CameraBuilderCommonOpts<
-  CameraPod['postEffects'],
-  CameraPod['colorLut'],
-  CameraPod['generatedColorLut']
->;
+type CameraCommonOpts = CameraBuilderCommonOpts<CameraPod['postEffects'], CameraPod['colorLut']>;
 type CameraPerspectiveOpts = CameraCommonOpts &
   Record<'fov' | 'aspect', number> & { autoAspect?: boolean; infiniteFarPlane?: boolean };
 type CameraOrthographicOpts = CameraCommonOpts &

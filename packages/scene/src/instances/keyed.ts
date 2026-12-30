@@ -47,10 +47,22 @@ export interface KeyedSceneCompileContext {
 }
 
 function fail(reason: string, detail: Record<string, unknown> = {}): Result<never, unknown> {
+  const pathParts = [
+    typeof detail.entity === 'string' && detail.entity.length > 0 ? detail.entity : undefined,
+    typeof detail.component === 'string' && detail.component.length > 0
+      ? detail.component
+      : undefined,
+    typeof detail.field === 'string' && detail.field.length > 0 ? detail.field : undefined,
+  ].filter((part): part is string => part !== undefined);
+  const path = pathParts.join('.');
   return err({
     code: 'asset-package-invalid',
-    expected: 'a keyed SceneAsset with schema-valid fields and entity/instance addresses',
-    hint: 'repair the SceneAsset source and recook the asset',
+    expected: path
+      ? `a keyed SceneAsset with schema-valid fields and entity/instance addresses (${path})`
+      : 'a keyed SceneAsset with schema-valid fields and entity/instance addresses',
+    hint: path
+      ? `repair ${path} in the SceneAsset source (${reason}) and recook the asset`
+      : 'repair the SceneAsset source and recook the asset',
     detail: { reason, ...detail },
   });
 }
@@ -138,7 +150,11 @@ function entityAddressSlot(
   resolveAddress: (address: unknown, field: string) => number | undefined,
 ): Result<number, unknown> {
   const parts = addressParts(value);
-  const detail = { component: input.component, field: input.field };
+  const detail = {
+    component: input.component,
+    field: input.field,
+    ...(input.entity === undefined ? {} : { entity: input.entity }),
+  };
   if (parts === undefined) return fail('invalid entity address', { ...detail, address: value });
   const slot = resolveAddress(parts, `${input.component}.${input.field}`);
   return slot === undefined
@@ -163,6 +179,7 @@ function entityField(
     return fail('array entity field is not an array', {
       component: input.component,
       field: input.field,
+      ...(input.entity === undefined ? {} : { entity: input.entity }),
     });
   const numeric: number[] = [];
   for (const item of value) {
@@ -182,7 +199,11 @@ function* fieldRemapSteps(
   incremental: boolean,
 ): Generator<void, Result<Record<string, unknown>, unknown>, void> {
   const token = world.components.resolve(componentName);
-  if (token === undefined) return fail('unknown component', { component: componentName });
+  if (token === undefined)
+    return fail('unknown component', {
+      component: componentName,
+      ...(entityKey === undefined ? {} : { entity: entityKey }),
+    });
   const schema = componentSchema(token) as Record<string, string>;
   const definition = componentDefinition(token);
   const out: Record<string, unknown> = {};

@@ -89,18 +89,32 @@ export interface IndexedFacadeRecord {
 export type CachedComponentFields = Readonly<Record<string, { readonly default?: unknown }>>;
 
 export interface ApiInspectDiskIndex {
-  readonly schemaVersion: 5;
+  readonly schemaVersion: 6;
   readonly enginePkgRealpath: string;
   readonly engineVersion: string;
   readonly enginePkgStat?: { readonly mtimeMs: number; readonly size: number };
   readonly facadeContentDigest: string;
   readonly fileTable: readonly string[];
+  /** Compact `[mtimeMs, size]` array parallel to `fileTable` for mutable-checkout freshness checks. */
+  readonly fileStats?: readonly (readonly [mtimeMs: number, size: number])[];
   readonly facadeOrder: readonly string[];
   readonly facadeStats: Readonly<
     Record<string, { readonly mtimeMs: number; readonly size: number }>
   >;
   readonly facades: Readonly<Record<string, IndexedFacadeRecord>>;
-  readonly files: readonly IndexedFileRecord[];
+  /**
+   * Public member names keyed by `${fileId}:${localName}` for symbols exported by facades,
+   * enabling `--search` and member-suggestion queries without loading sharded file buckets.
+   */
+  readonly publicMembers?: Readonly<Record<string, readonly string[]>>;
+  /** Pre-extracted WGSL contracts cached alongside the API index to avoid disk walks on `--search`/`--wgsl`. */
+  readonly wgslContracts?: readonly WgslContractEntry[];
+  /** When sharded on disk, number of `IndexedFileRecord` entries per `.b<N>.json` bucket file. */
+  readonly fileBucketSize?: number;
+  /** Number of sibling `.b<N>.json` bucket files written beside the hot index. */
+  readonly fileBucketCount?: number;
+  /** Eager file records (present in memory/shared cache; omitted in sharded project hot index). */
+  readonly files?: readonly IndexedFileRecord[];
   /**
    * Lazily populated cache of ECS Component field defaults keyed by
    * `${facade}::${symbolName}` so warm queries never dynamically import
@@ -147,3 +161,5 @@ export const BATCH_MAX_RELATED_TYPES = 4;
 export const BATCH_MAX_RELATED_DECL_CHARS = 3_200;
 export const BATCH_CONCISE_TARGET_CHARS = 8_800;
 export const BATCH_JSON_TARGET_CHARS = 9_600;
+export const SINGLE_CONCISE_TARGET_CHARS = 7_000;
+export const SINGLE_SECONDARY_CAP_CHARS = 4_800;

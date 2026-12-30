@@ -10,6 +10,7 @@ import type {
   ClusterLodRejectionReason,
   CustomCardCaptureQueueEntry,
   CustomQueueTableState,
+  DynamicGiCustomHitMaterialEntry,
   KernelCustomDeferredGbufferQueue,
   KernelResourceKey,
   KernelStandardCameraInput,
@@ -33,7 +34,6 @@ import type {
   KernelTextureRegionUpdateInput,
   KernelUniformFallbackDraw,
   KernelVisibleSurfaceData,
-  LumenCustomHitMaterialEntry,
   PassShaderResolution,
   PlanarPrefilterMipGenDesc,
   PreparedVisibilityViewPlan,
@@ -45,7 +45,7 @@ import type {
   VirtualShadowMapOwnershipSnapshot,
   VisibilityBufferFrameDiagnostics,
   VisibilityBufferInspectionBuffers,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   assignCustomCardCaptureQueueEntry,
   buildAsyncExternalReceipt,
@@ -66,6 +66,8 @@ import {
   DirectRowIndirectDrawPool,
   type DirectRowIndirectMaterialMeta,
   type DirectRowIndirectObjectInfo,
+  EMPTY_CLUSTER_LOD_BUNDLE,
+  EMPTY_CLUSTER_LOD_MAIN_DRAWS,
   findFreeCustomGBufferQueue,
   findFreeCustomShadowQueue,
   findFreeForwardOnlyCustomQueue,
@@ -82,7 +84,6 @@ import {
   PendingMaterialParamQueue,
   packMaterialParams,
   prepareWaveEMaterialInput,
-  RendererClusterLodState,
   resetWaveERendererState,
   resolveCachedCustomShader,
   resolveCustomBindingTexIds,
@@ -98,7 +99,7 @@ import {
   SINGLE_WEIGHT_VERTEX_BYTES,
   uniformVertexLayoutId,
   updateCustomShadowQueueListEntry,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import type {
   FrameSubmitReceipt,
   KernelAssetApi,
@@ -136,16 +137,16 @@ import type {
 } from '../handles.js';
 import { LAYOUT_FAMILY_SCENE_4BGL } from '../pso-key.js';
 import {
+  adaptRenderPathFeatureToKernel,
+  type RenderPathFeature,
+  type RenderPathKernelGraphSink,
+} from '../render-paths/index.js';
+import {
   KernelScenePublication,
   SCENE_DELTA_HEADER_BYTES,
   type SceneDeltaWriter,
 } from '../scene-delta.js';
 import { KernelSceneObjects, sceneObjectFlags } from '../scene-objects.js';
-import {
-  adaptSrpFeatureToKernel,
-  type SrpKernelGraphSink,
-  type SrpRenderFeature,
-} from '../srp/index.js';
 import { PendingMipGenQueue } from './alpha-coverage-mipgen.js';
 import type { KernelClusterLightingStats } from './cluster-lighting.js';
 import {
@@ -171,7 +172,7 @@ import {
   requiresSynchronousReadback,
   resolveSplitMesh,
   resolveStandardMeshVertexCount,
-  resolveWaterSlwLumenPrepassKey,
+  resolveWaterSlwDynamicGiPrepassKey,
   type ScenePacket,
   type StagedScene,
   type StandardFrameShorthand,
@@ -261,7 +262,7 @@ export class KernelStandardSceneRenderer {
   supportsStorageTexture: boolean;
   readonly maxColorAttachmentBytesPerSample: number | undefined;
   readonly headless: boolean;
-  /** Shared double-buffered temporal history pool for SRP features (GTAO, TAA, Volumetric Fog, SSR). */
+  /** Shared double-buffered temporal history pool for RenderPath features (GTAO, TAA, Volumetric Fog, SSR). */
   readonly historyPool: TemporalHistoryPool;
   /** Thin RenderGraph Slot Host carrying only installed pure-ESM Cordis render plugins. */
   readonly slots: RenderPluginSlotRegistry;
@@ -284,7 +285,6 @@ export class KernelStandardSceneRenderer {
   private readonly meshesById = new Map<MeshId, CachedMeshRecord>();
   private readonly materialMetaById = new Map<MaterialId, DirectRowIndirectMaterialMeta>();
   private readonly directRowIndirect: DirectRowIndirectDrawPool;
-  private readonly clusterLod: RendererClusterLodState;
   private readonly slotSubs: ReturnType<typeof bindStandardSlotSubsystems>;
   private readonly textures = new Map<KernelResourceKey, TextureId>();
   private readonly externalImageTexMeta = new Map<
@@ -316,7 +316,7 @@ export class KernelStandardSceneRenderer {
     [];
   private customCardCaptureQueueList: CustomCardCaptureQueueEntry[] = [];
   private customHitEvalCacheRev = -1;
-  private customHitEvalCache: readonly LumenCustomHitMaterialEntry[] = [];
+  private customHitEvalCache: readonly DynamicGiCustomHitMaterialEntry[] = [];
   private readonly occlusionBoundsTable = new PersistentObjectBoundsTable();
   private readonly translucencyCullScratch = createStandardTranslucencyCullScratch();
   private occlusionFramePrepared = false;
@@ -344,6 +344,7 @@ export class KernelStandardSceneRenderer {
   private activeClipCaps = false;
   private readonly waveEState = createWaveERendererState();
   private discardFeaturesActive = false;
+  private lodFadeUsed = false;
   private readonly skinPalettes = new Map<
     KernelResourceKey,
     { offset: number; jointCount: number; matrices: Float32Array; linearJointCount: number }
@@ -414,11 +415,6 @@ export class KernelStandardSceneRenderer {
     this.kernel = kernel;
     this.assets = assets;
     this.directRowIndirect = directRowIndirect;
-    this.clusterLod = new RendererClusterLodState(
-      kernel,
-      assets,
-      () => this.supportsCompute && this.supportsScene4Bgl,
-    );
     this.supportsScene4Bgl = resolveSupportsScene4Bgl(kernel);
     this.supportsSplitVertexStreams =
       this.supportsScene4Bgl && this.assets.supportsSplitVertexStreams === true;
@@ -452,6 +448,7 @@ export class KernelStandardSceneRenderer {
     this.retainsForRecovery = this.recovery.enabled;
 
     this.resources = resources;
+    const owner = this;
     const gpuDrivenHost = {
       objects: this.objects,
       sceneSources: this.sceneSources,
@@ -459,16 +456,16 @@ export class KernelStandardSceneRenderer {
       materials: this.materials,
       materialMetaById: this.materialMetaById,
       customShaders: this.customShaders,
-      clusterController: this.clusterLod.controller,
+      get clusterController() {
+        return owner.slotSubs.clusterLod?.controller;
+      },
       defaultWhiteTexture: this.resources.defaultWhiteTexture,
       defaultMaterialSampler: this.resources.defaultMaterialSampler,
       getRowToObjectId: () => this.assets.getSceneRowToObjectId?.(),
       resolveObject: this.resolveDirectRowObject,
       supportsGpu: () => this.supportsCompute && this.supportsScene4Bgl,
     };
-    this.clusterLod.bindHost(gpuDrivenHost);
     this.slotSubs = bindStandardSlotSubsystems(this.slots, gpuDrivenHost, kernel, assets);
-    const owner = this;
     const passHost: StandardRendererPassHost = {
       kernel: this.kernel,
       assets: this.assets,
@@ -514,6 +511,16 @@ export class KernelStandardSceneRenderer {
       unfoggedOpaqueMaterials: this.unfoggedOpaqueMaterials,
       clipMaterials: this.clipMaterials,
       clipShadowMaterials: this.clipShadowMaterials,
+      get hasLodFade() {
+        if (owner.lodFadeUsed) return true;
+        for (const source of owner.sceneSources.values()) {
+          if (source.hasLodFade) {
+            owner.lodFadeUsed = true;
+            return true;
+          }
+        }
+        return false;
+      },
       opaqueDepthSnapshot: this.opaqueDepthSnapshot,
       opaqueColorSnapshot: this.opaqueColorSnapshot,
       get resources() {
@@ -547,11 +554,11 @@ export class KernelStandardSceneRenderer {
         return owner.getCustomHitEvalMaterials();
       },
       resolveShaderForPass: (key) => owner.resolveShaderForPass(key),
-      get waterSlwLumenPrepassShaderKey() {
-        return resolveWaterSlwLumenPrepassKey(owner.customShaders);
+      get waterSlwDynamicGiPrepassShaderKey() {
+        return resolveWaterSlwDynamicGiPrepassKey(owner.customShaders);
       },
-      get waterSlwLumenPrepassShaderId() {
-        const key = resolveWaterSlwLumenPrepassKey(owner.customShaders);
+      get waterSlwDynamicGiPrepassShaderId() {
+        const key = resolveWaterSlwDynamicGiPrepassKey(owner.customShaders);
         return key === undefined ? undefined : owner.customShaders.get(key)?.compiledShaderId;
       },
       get uiDynamicTexId() {
@@ -571,8 +578,11 @@ export class KernelStandardSceneRenderer {
       },
       syncVisibleSurfaceFrame: this.syncVisibleSurfaceFrame.bind(this),
       supportsHzbOcclusion: this.supportsHzbOcclusion.bind(this),
-      prepareClusterLodForTopology: this.clusterLod.prepareFromPassHost,
-      prepareGeometryRoutingForTopology: this.clusterLod.prepareGeometryRoutingFromPassHost,
+      prepareClusterLodForTopology: (i, sh, vps, cullVps, camPos, masks, w, h) =>
+        this.slotSubs.clusterLod?.prepareFromPassHost(i, sh, vps, cullVps, camPos, masks, w, h) ??
+        EMPTY_CLUSTER_LOD_BUNDLE,
+      prepareGeometryRoutingForTopology: (i, sc, vb, mainPlan) =>
+        this.slotSubs.clusterLod?.prepareGeometryRoutingFromPassHost(i, sc, vb, mainPlan),
       prepareVisibilityBufferForTopology: this.prepareVisibilityBufferForTopology.bind(this),
       capturePendingVirtualShadowBounds: (o) => this.slotSubs.shadowBounds.capturePendingBounds(o),
       prepareVirtualShadowMapForTopology: (i, t, w, h, s, c) =>
@@ -922,12 +932,12 @@ export class KernelStandardSceneRenderer {
     return ok(undefined);
   }
 
-  registerSrpFeature(
-    feature: SrpRenderFeature<SrpKernelGraphSink>,
+  registerRenderPathFeature(
+    feature: RenderPathFeature<RenderPathKernelGraphSink>,
     stage: KernelRenderFeatureStage = 'post',
     enabled = true,
   ): Result<void, KernelError> {
-    return this.registerFeature(adaptSrpFeatureToKernel(feature, stage, enabled));
+    return this.registerFeature(adaptRenderPathFeatureToKernel(feature, stage, enabled));
   }
 
   unregisterFeature(name: string): boolean {
@@ -1175,7 +1185,7 @@ export class KernelStandardSceneRenderer {
     return this.passes.inspectShadowCache();
   }
 
-  private getCustomHitEvalMaterials(): readonly LumenCustomHitMaterialEntry[] {
+  private getCustomHitEvalMaterials(): readonly DynamicGiCustomHitMaterialEntry[] {
     if (this.customHitEvalCacheRev !== this.materialsRevision) {
       this.customHitEvalCacheRev = this.materialsRevision;
       this.customHitEvalCache = buildCustomHitEvalMaterials(this.materials, this.customShaders);
@@ -1924,6 +1934,7 @@ export class KernelStandardSceneRenderer {
     if (!this.discardFeaturesActive && this.sceneSources.size > 0) {
       for (const source of this.sceneSources.values()) {
         if (source.hasLodFade) {
+          this.lodFadeUsed = true;
           this.ensureDiscardFeaturesActive();
           break;
         }
@@ -1964,6 +1975,10 @@ export class KernelStandardSceneRenderer {
         ensureTexture: (t) => this.ensureTexture(t),
         ensureSampler: (k, d) => this.ensureSampler(k, d),
         registerCustomShader: (k, c, o) => this.registerCustomShader(k, c, o),
+        markSynthesizedStandardShadow: (k) => {
+          const rec = this.customShaders.get(k);
+          if (rec !== undefined) rec.synthesizedStandardShadow = true;
+        },
       },
       this.waveEState,
       raw,
@@ -2232,26 +2247,30 @@ export class KernelStandardSceneRenderer {
     readonly detail?: string | undefined;
   } {
     const rec = this.meshes.get(key);
-    const res = this.clusterLod.register(key, rec, tables);
+    const cl = this.slotSubs.clusterLod;
+    if (cl === undefined) {
+      return { ok: false, reason: 'disabled', detail: 'clusterLodPlugin is not installed' };
+    }
+    const res = cl.register(key, rec, tables);
     if (res.ok && rec !== undefined) this.slotSubs.vsm?.invalidateMesh(rec.meshId);
     return res;
   }
 
   unregisterMeshClusterLod(key: KernelResourceKey): boolean {
     const rec = this.meshes.get(key);
-    const okUnreg = this.clusterLod.unregister(key, rec);
+    const okUnreg = this.slotSubs.clusterLod?.unregister(key, rec) ?? false;
     if (okUnreg && rec !== undefined) this.slotSubs.vsm?.invalidateMesh(rec.meshId);
     return okUnreg;
   }
 
   hasMeshClusterLod(key: KernelResourceKey): boolean {
-    return this.clusterLod.has(this.meshes.get(key));
+    return this.slotSubs.clusterLod?.has(this.meshes.get(key)) ?? false;
   }
 
   removeMesh(key: KernelResourceKey): boolean {
     const rec = this.meshes.get(key);
     if (rec === undefined) return false;
-    this.clusterLod.onRemoveMesh(key, rec.meshId);
+    this.slotSubs.clusterLod?.onRemoveMesh(key, rec.meshId);
     if (!this.supportsScene4Bgl) {
       for (const source of this.sceneSources.values()) source.retireFallbackMesh(rec.meshId);
     }
@@ -2590,7 +2609,10 @@ export class KernelStandardSceneRenderer {
     const skinLocal = obj.skinInLocalSpace === true || obj.skinAffinePoint === true;
     const invChannels = encodeInvertedChannelMask(obj.lightingChannels);
     const paramX = obj.lodFade ?? 0;
-    if (paramX !== 0) this.ensureDiscardFeaturesActive();
+    if (paramX !== 0) {
+      this.lodFadeUsed = true;
+      this.ensureDiscardFeaturesActive();
+    }
     if (obj.drawParams !== undefined) {
       this.objects.updateParams(
         row,
@@ -2800,7 +2822,7 @@ export class KernelStandardSceneRenderer {
       hasActiveGpuDrivenCpuPrep(
         input,
         this.slotSubs.vis?.hasRetainedState() ?? false,
-        this.clusterLod.hadQueueOverrides,
+        this.slotSubs.clusterLod?.hadQueueOverrides ?? false,
         this.slotSubs.vsm?.hasRetainedState() ?? false,
       )
     )
@@ -2899,7 +2921,7 @@ export class KernelStandardSceneRenderer {
       !hasActiveGpuDrivenCpuPrep(
         normalizedInput,
         this.slotSubs.vis?.hasRetainedState() ?? false,
-        this.clusterLod.hadQueueOverrides,
+        this.slotSubs.clusterLod?.hadQueueOverrides ?? false,
         this.slotSubs.vsm?.hasRetainedState() ?? false,
       );
     // Only append to this view's staged partition. An authored light table can
@@ -3154,13 +3176,13 @@ export class KernelStandardSceneRenderer {
   }
 
   getClusterLodDiagnostics(): ClusterLodFrameDiagnostics | undefined {
-    return this.clusterLod.diagnostics;
+    return this.slotSubs.clusterLod?.diagnostics;
   }
   readClusterLodGpuCounters() {
-    return this.clusterLod.readGpuCounters();
+    return this.slotSubs.clusterLod?.readGpuCounters() ?? Promise.resolve(undefined);
   }
   getClusterLodMainDraws(): readonly ClusterLodPreparedInstanceDraw[] {
-    return this.clusterLod.mainDraws;
+    return this.slotSubs.clusterLod?.mainDraws ?? EMPTY_CLUSTER_LOD_MAIN_DRAWS;
   }
   getVirtualShadowMapDiagnostics(): VirtualShadowMapFrameDiagnostics | undefined {
     return this.slotSubs.vsm?.diagnostics;
@@ -3178,8 +3200,8 @@ export class KernelStandardSceneRenderer {
     this.slotSubs.vsm?.invalidate(target);
   }
   private notifyFeatures(submitted: boolean): void {
-    if (submitted) this.clusterLod.controller.commitSubmittedShadowCuts();
-    else this.clusterLod.controller.discardPreparedCuts();
+    if (submitted) this.slotSubs.clusterLod?.controller.commitSubmittedShadowCuts();
+    else this.slotSubs.clusterLod?.controller.discardPreparedCuts();
     if (!submitted) this.passes.invalidateShadowCache();
     for (let i = 0; i < this.features.length; i++) {
       const f = this.features[i];
@@ -3366,7 +3388,7 @@ export class KernelStandardSceneRenderer {
       );
       if (!flushedMatParams.ok) return flushedMatParams;
     }
-    this.clusterLod.syncQueues({
+    this.slotSubs.clusterLod?.syncQueues({
       opt: input.clusterLod,
       camera: input.camera,
       width,
@@ -3752,7 +3774,7 @@ export class KernelStandardSceneRenderer {
     const genRes = this.kernel.recoverDevice();
     if (!genRes.ok) return genRes;
 
-    const savedClusterLodByKey = this.clusterLod.snapshotForRecovery();
+    const savedClusterLodByKey = this.slotSubs.clusterLod?.snapshotForRecovery();
     this.directRowIndirect.resetForRecovery();
     this.slotSubs.vis?.resetForRecovery();
     this.slotSubs.vsm?.recover();
@@ -3823,7 +3845,9 @@ export class KernelStandardSceneRenderer {
     const replayRes = this.recovery.replay(this, savedCustomShaders, wasUiActive);
     if (!replayRes.ok) return replayRes;
     for (const src of this.sceneSources.values()) src.replayAfterRecovery();
-    this.clusterLod.replayAfterRecovery(savedClusterLodByKey, this.meshes);
+    if (savedClusterLodByKey !== undefined) {
+      this.slotSubs.clusterLod?.replayAfterRecovery(savedClusterLodByKey, this.meshes);
+    }
     return genRes;
   }
 
@@ -3962,7 +3986,7 @@ export class KernelStandardSceneRenderer {
   beginFrameBatch(): void {
     this.batchNotifications.begin();
     this.directRowIndirect.beginBatch();
-    if (!this.batchNotifications.nested) this.clusterLod.controller.beginBatch();
+    if (!this.batchNotifications.nested) this.slotSubs.clusterLod?.controller.beginBatch();
     this.slotSubs.vis?.beginBatch();
     this.slotSubs.vsm?.beginFrameBatch();
     this.kernel.beginFrameBatch?.();
@@ -3973,7 +3997,9 @@ export class KernelStandardSceneRenderer {
     else this.slotSubs.vsm?.abortFrameBatch();
     this.directRowIndirect.endBatch();
     if (!submitted || !this.batchNotifications.nested)
-      this.clusterLod.controller.endBatch(submitted && this.batchNotifications.readyForSubmission);
+      this.slotSubs.clusterLod?.controller.endBatch(
+        submitted && this.batchNotifications.readyForSubmission,
+      );
     this.slotSubs.vis?.endBatch();
   }
 
@@ -4024,7 +4050,7 @@ export class KernelStandardSceneRenderer {
       [
         this.passes,
         this.directRowIndirect,
-        this.clusterLod,
+        ...(this.slotSubs.clusterLod !== undefined ? [this.slotSubs.clusterLod] : []),
         ...(this.slotSubs.vis !== undefined ? [this.slotSubs.vis] : []),
         ...(this.slotSubs.vsm !== undefined ? [this.slotSubs.vsm] : []),
         this.resources,

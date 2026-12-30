@@ -36,6 +36,16 @@ export async function packEngineAuthoring({
     await mkdir(authoring);
     for (const name of ['templates', 'skills', 'build-cache', 'tools/view', 'licenses'])
       await cp(resolve(authoringStage, name), resolve(authoring, name), { recursive: true });
+    await cp(
+      resolve(authoring, 'licenses', 'ForgeAX-Apache-2.0.txt'),
+      resolve(packageRoot, 'LICENSE'),
+    );
+    await cp(resolve(authoring, 'licenses', 'NOTICE'), resolve(packageRoot, 'NOTICE'));
+    await cp(
+      resolve(authoring, 'licenses', 'THIRD_PARTY_LICENSES'),
+      resolve(packageRoot, 'THIRD_PARTY_LICENSES'),
+      { recursive: true },
+    );
     for (const file of await filesUnder(resolve(authoring, 'skills'))) {
       if (!file.endsWith('.md')) continue;
       const text = await readFile(file, 'utf8');
@@ -74,7 +84,15 @@ export async function packEngineAuthoring({
       fsevents: [...watcherVersions][0],
     };
     manifest.engines = { ...manifest.engines, node: manifest.engines?.node ?? '>=22.13.0' };
-    manifest.files = [...new Set([...(manifest.files ?? []), 'authoring'])];
+    manifest.files = [
+      ...new Set([
+        ...(manifest.files ?? []),
+        'LICENSE',
+        'NOTICE',
+        'THIRD_PARTY_LICENSES',
+        'authoring',
+      ]),
+    ];
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const skills = await Promise.all(
       skillIds.map(async (id) => {

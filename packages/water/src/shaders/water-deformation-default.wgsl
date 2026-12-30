@@ -10,9 +10,9 @@
 #import forgeax_material::water_fluid::{waterFluidActive, waterFluidSample}
 #endif
 
-// WaterBodyData flags matching water-waves.wgsl:25-27 (USE_WATER_INFO = 1, USE_FIXED_Z = 4)
+// WaterBodyData flags matching water-waves.wgsl (USE_WATER_INFO = 1, USE_FIXED_Z = 4)
 const WATER_DEFORM_FLAG_ENABLE_VS_MAPPING_MASK: u32 = 5u;
-// WaveVelocityMask @ 0x1ae2e (0000c842) — Velocity to Mask waves = 100.0 cm/s -> 1.0 m/s
+// Default river flow speed threshold (m/s) at which target waves are fully attenuated.
 const WATER_WAVE_VELOCITY_MASK_THRESHOLD_MPS: f32 = 1.0;
 
 fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
@@ -25,13 +25,13 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
   let currentMapped = waterHeightMappingVS(bodyIndex, input.positionM, vec3<f32>(0.0));
   let previousMapped = waterHeightMappingVS(bodyIndex, input.previousPositionM, vec3<f32>(0.0));
 
-  // Water_Material enables VS height mapping on QuadTree bodies (USE_WATER_INFO | USE_FIXED_Z),
-  // whereas Water_Material_CustomMesh sets Enable Water VS Mapping = false to preserve 3D mesh Y.
+  // Enable VS height mapping on quadtree bodies (USE_WATER_INFO | USE_FIXED_Z);
+  // custom static meshes leave both flags clear to preserve their authored 3D vertex Y.
   let enableVsHeightMapping = (input.waterInfoEncoding & WATER_DEFORM_FLAG_ENABLE_VS_MAPPING_MASK) != 0u;
   let baseCurrentPositionM = select(input.positionM, currentMapped.worldPositionM, enableVsHeightMapping);
   let basePreviousPositionM = select(input.previousPositionM, previousMapped.worldPositionM, enableVsHeightMapping);
 
-  // 2. Water_Material Exp[64, 67, 68] & WaveVelocityMask Exp[10] material parameter controls.
+  // 2. Material wave enable and flow-velocity attenuation controls.
 #if WATER_SURFACE_MATERIAL_PARAMETERS == true
   let materialWavesEnabled = material.enableWaves > 0.5;
   let materialVelocityMaskEnabled = material.enableWaveVelocityMask > 0.5;
@@ -42,7 +42,7 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
   let velocityMaskThresholdMps = WATER_WAVE_VELOCITY_MASK_THRESHOLD_MPS;
 #endif
 
-  // 3. GerstnerWaveFunctions:358-375, 423-431: loop-external unified depth-attenuated Gerstner waves.
+  // 3. Unified depth-attenuated Gerstner wave superposition.
   var currentTimeSeconds = input.timeSeconds;
   var prevTimeSeconds = input.prevTimeSeconds;
   var numWaves = input.waveCount;
@@ -82,8 +82,8 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
     previousNormalYUp = previousWaves.normal;
     waterMask = currentWaves.attenuation;
 
-    // 4. WaveVelocityMask Exp[5, 6] (River->Lake / River->Ocean transitions):
-    // Linearly masks wave WPO -> 0 and WaveNormal -> (0, 1, 0) without re-normalization as river speed reaches velocityToMaskWavesMps (1.0 m/s).
+    // 4. Flow-velocity wave masking on river-to-lake / river-to-ocean transitions:
+    // Linearly blends wave displacement -> 0 and wave normal -> (0, 1, 0) as flow speed reaches velocityToMaskWavesMps (1.0 m/s).
     // Apply uniformly on WaterInfo-backed QuadTree vertices where decoded flow velocity is non-zero so shared
     // transition <-> ocean/lake tile edges evaluate identical 3D WPO (open lake/ocean has exact 0 flow and skips).
     let usesSharedWaterInfoFlow = (input.waterInfoEncoding & 1u) != 0u;
@@ -140,8 +140,7 @@ fn deform_water_vertex(input: WaterDeformationInput) -> WaterDeformationOutput {
     }
   }
 
-  // 5. SampleFluidSimulation Exp[20, 38, 54, 182, 191, 205] & MF_SampleInteractiveSim Exp[6, 16, 29]:
-  // ShallowWater heightfield vertical WPO displacement clamped to [-10.24 m, +10.24 m] and border-feathered.
+  // 5. Optional shallow-water heightfield vertical displacement clamped to [-10.24 m, +10.24 m] and border-feathered.
 #if WATER_FLUID_SIMULATION == true
   if (waterFluidActive(bodyIndex)) {
     let currentFluidSample = waterFluidSample(bodyIndex, baseCurrentPositionM.xz, 0u);

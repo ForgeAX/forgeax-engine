@@ -11,10 +11,20 @@
   } else if (_model_code == 3u) {
     shading_model = COMPACT_PREINTEGRATED_SKIN;
     custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
-  }__FX_TPL_2__ else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
+  }
+#ifdef SURFACE_DIFFUSE_TRANSMISSION
+  else if (_model_code == 0u) {
+    let dt = encodeStandardDiffuseTransmission(_fx_surf.diffuseTransmission, true);
+    if ((dt >> 24u) != 0u) {
+      shading_model = COMPACT_TWO_SIDED_FOLIAGE;
+      custom_d = dt;
+    }
+  }
+#endif
+  else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
     shading_model = select(
       COMPACT_TWO_SIDED_FOLIAGE,
-      COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_UE5_BIT,
+      COMPACT_TWO_SIDED_FOLIAGE | COMPACT_TWO_SIDED_FOLIAGE_WRAP_BIT,
       _model_code == 6u,
     );
     let _dt_rgb = select(vec3<f32>(1.0), u_mat.subsurface.rgb, any(u_mat.subsurface.rgb > vec3<f32>(0.0)));
@@ -31,4 +41,10 @@
   out.gbuffer_a = compact_words.x;
   out.gbuffer_b = compact_words.y;
   out.gbuffer_c = compact_words.z;
-  out.gbuffer_d = custom_d;__FX_TPL_0____FX_TPL_1__
+  out.gbuffer_d = custom_d;
+#ifdef COMPACT_CHANNELS
+  out.receiver_channels = in.obj_meta.y;
+#endif
+#ifdef WITH_TEMPORAL
+  out.temporal = temporal_out;
+#endif

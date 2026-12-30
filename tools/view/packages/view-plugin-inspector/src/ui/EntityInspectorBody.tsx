@@ -7,6 +7,7 @@ import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 're
 import {
   compactInspectorDisplay, inspectorComponentDisplayName, inspectorEntityHasTransform,
   inspectorFieldMatches, inspectorGroups, inspectorSectionMatches, inspectorSections,
+  isInternalInspectorComponent,
   type InspectorEntity, type InspectorField, type InspectorGroup, type InspectorResourceReference,
 } from '../inspection.ts';
 import { useTranslation } from '../i18n/useTranslation';
@@ -37,6 +38,65 @@ function InspectorMaterials({ references, truncated, openAsset, browseAsset, que
   </div>;
 }
 
+function inspectorFieldDisplayLabel(component: string, field: InspectorField, t: (key: string) => string): string {
+  if (component === 'Transform' && ['pos', 'quat', 'scale'].includes(field.key)) return t(`inspector.transformFields.${field.key}`);
+  if (component === 'VolumetricCloudLayer') {
+    const cloudKey = `inspector.cloudFields.${field.key}`;
+    const translated = t(cloudKey);
+    if (translated !== cloudKey) return translated;
+  }
+  const commonKey = `inspector.fields.${field.key}`;
+  const commonTranslated = t(commonKey);
+  return commonTranslated === commonKey ? field.label : commonTranslated;
+}
+
+function visibleInspectorComponents(components: InspectorEntity['components'], showInternalEcs: boolean) {
+  const nonInternal = showInternalEcs ? components : components.filter(component => !isInternalInspectorComponent(component.name));
+  const internalHiddenCount = components.length - nonInternal.length;
+  const effectiveShowInternal = showInternalEcs || nonInternal.length === 0;
+  return {
+    navComponents: effectiveShowInternal ? components : nonInternal,
+    internalHiddenCount,
+    effectiveShowInternal,
+  };
+}
+
+function InspectorComponentBrowser({ source, navComponents, internalHiddenCount, showInternalEcs, activeName, onToggleInternal, onBrowse }: {
+  source: InspectorEntity;
+  navComponents: InspectorEntity['components'];
+  internalHiddenCount: number;
+  showInternalEcs: boolean;
+  activeName?: string;
+  onToggleInternal: () => void;
+  onBrowse: (name: string) => void;
+}) {
+  const { t } = useTranslation();
+  return <nav className="insp-component-browser" aria-label={t('inspector.components')}>
+    <div className="insp-component-browser-head">
+      <Text as="div" variant="caption" tone="muted" className="insp-component-browser-heading">{t('inspector.components')}</Text>
+      {internalHiddenCount > 0 || showInternalEcs ? (
+        <button
+          type="button"
+          className={`insp-internal-toggle${showInternalEcs ? ' is-active' : ''}`}
+          data-testid="insp-toggle-internal-ecs"
+          aria-pressed={showInternalEcs}
+          onClick={onToggleInternal}
+        >
+          {t('inspector.showInternalEcs')}
+        </button>
+      ) : null}
+    </div>
+    <ul data-testid="insp-component-list">{navComponents.map(component => <li key={`${source.id}:${component.name}`}>
+      <button type="button" className="insp-component-browser-row" data-testid={`insp-comprow-${component.name}`}
+        data-action={INSPECTOR_ACTIONS.selectComponent} aria-current={activeName === component.name ? 'location' : undefined}
+        title={component.name} onClick={() => onBrowse(component.name)}>
+        {component.name === 'Transform' ? <Move3d size={13} /> : component.name === 'MeshRenderer' ? <Layers size={13} /> : <Box size={13} />}
+        <span>{inspectorComponentDisplayName(component.name, t)}</span>
+      </button>
+    </li>)}</ul>
+  </nav>;
+}
+
 export function EntityInspectorBody({ source, selectionCount = 1, focus, openAsset, browseAsset, renderAuthorField }: {
   renderAuthorField?: (component: string, field: InspectorField, fallback: ReactNode) => ReactNode;
   source: InspectorEntity;
@@ -53,6 +113,7 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
   const [chosenGroup, setGroup] = useState<InspectorGroup>('common');
   const group = groups.includes(chosenGroup) ? chosenGroup : defaultGroup;
   const [query, setQuery] = useState('');
+  const [showInternalEcs, setShowInternalEcs] = useState(false);
   const [collapsed, setCollapsed] = useState(() => new Set(inspectorSections(source, 'all').filter(section => section.defaultCollapsed).map(section => section.key)));
   const [menu, setMenu] = useState<{ anchor: AnchorRect; value?: unknown; settings?: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -60,15 +121,11 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
   const detailScroll = useRef<HTMLDivElement | null>(null);
   const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const queryText = query.trim().toLowerCase();
-  const sections = inspectorSections(source, group);
+  const { navComponents, internalHiddenCount, effectiveShowInternal } = visibleInspectorComponents(source.components, showInternalEcs);
+  const sections = inspectorSections(source, group, { showInternalEcs: effectiveShowInternal });
   const title = (section: (typeof sections)[number]) => section.titleKey
     ? t(`inspector.${section.titleKey}`) : inspectorComponentDisplayName(section.component, t);
-  const labelFor = (component: string, field: InspectorField) => {
-    if (component === 'Transform' && ['pos', 'quat', 'scale'].includes(field.key)) return t(`inspector.transformFields.${field.key}`);
-    const key = `inspector.cloudFields.${field.key}`;
-    const translated = component === 'VolumetricCloudLayer' ? t(key) : key;
-    return translated === key ? field.label : translated;
-  };
+  const labelFor = (component: string, field: InspectorField) => inspectorFieldDisplayLabel(component, field, t);
   const shown = sections.filter(section => inspectorSectionMatches(section, source, query, title(section),
     field => labelFor(section.component, field)));
   const sectionMatches = (section: (typeof sections)[number]) => !queryText
@@ -98,7 +155,8 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
     setComponentNavigation({ name });
     setGroup('all');
     setQuery('');
-    const first = inspectorSections(source, 'all').find(section => section.component === name)?.key ?? name;
+    if (isInternalInspectorComponent(name)) setShowInternalEcs(true);
+    const first = inspectorSections(source, 'all', { showInternalEcs: true }).find(section => section.component === name)?.key ?? name;
     setCollapsed(current => { const next = new Set(current); next.delete(first); return next; });
     setMenu(null);
   };
@@ -150,17 +208,15 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
         <span>{t('inspector.copied')}</span>
       </div>
     ) : null}
-    <nav className="insp-component-browser" data-testid="insp-component-list" aria-label={t('inspector.components')}>
-      <Text as="div" variant="caption" tone="muted" className="insp-component-browser-heading">{t('inspector.components')}</Text>
-      <ul>{source.components.map(component => <li key={component.name}>
-        <button type="button" className="insp-component-browser-row" data-testid={`insp-comprow-${component.name}`}
-          data-action={INSPECTOR_ACTIONS.selectComponent} aria-current={componentNavigation?.name === component.name ? 'location' : undefined}
-          title={component.name} onClick={() => browseComponent(component.name)}>
-          {component.name === 'Transform' ? <Move3d size={13} /> : component.name === 'MeshRenderer' ? <Layers size={13} /> : <Box size={13} />}
-          <span>{inspectorComponentDisplayName(component.name, t)}</span>
-        </button>
-      </li>)}</ul>
-    </nav>
+    <InspectorComponentBrowser
+      source={source}
+      navComponents={navComponents}
+      internalHiddenCount={internalHiddenCount}
+      showInternalEcs={showInternalEcs}
+      activeName={componentNavigation?.name}
+      onToggleInternal={() => setShowInternalEcs(current => !current)}
+      onBrowse={browseComponent}
+    />
     </div>
     <Toolbar className="insp-toolbar">
       <SearchField clearLabel={t('inspector.clearSearch')} value={query} onChange={event => setQuery(event.target.value)} onClear={() => setQuery('')} label={t('inspector.searchLabel')} placeholder={t('inspector.searchPlaceholder')} data-testid="insp-search" data-action={INSPECTOR_ACTIONS.search} />
@@ -213,6 +269,8 @@ export function EntityInspectorBody({ source, selectionCount = 1, focus, openAss
     </div>
     <FloatingMenu open={Boolean(menu)} anchorRect={menu?.anchor ?? null} onClose={() => setMenu(null)}>
       <Menu label={menu?.settings ? t('inspector.displaySettings') : t('inspector.contextMenu')} items={menu?.settings ? [
+        { id: 'internal-ecs', label: t('inspector.showInternalEcs'), selection: 'checkbox', checked: showInternalEcs, closeOnSelect: false, onSelect: () => setShowInternalEcs(current => !current) },
+        { type: 'separator' },
         { id: 'expand', label: t('inspector.expandAll'), icon: <Maximize2 size={14} />, buttonProps: { 'data-action': INSPECTOR_ACTIONS.expandAll }, onSelect: () => { setCollapsed(new Set()); setMenu(null); } },
         { id: 'collapse', label: t('inspector.collapseAll'), icon: <Minimize2 size={14} />, buttonProps: { 'data-action': INSPECTOR_ACTIONS.collapseAll }, onSelect: () => { setCollapsed(new Set(sections.map(section => section.key))); setMenu(null); } },
       ] : [

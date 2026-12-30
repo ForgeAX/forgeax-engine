@@ -7,7 +7,7 @@ import {
   kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
   kernelMat4PerspectiveStandard,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   buildGtaoHorizonWgsl,

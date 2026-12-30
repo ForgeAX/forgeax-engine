@@ -179,12 +179,13 @@ function addCubeToPmrem2dPass(
   prefix: string,
   dstCube: KernelGraphTextureHandle,
   pf2dTex: KernelGraphTextureHandle,
+  faceSize: number,
   mipCount: number,
   programs: BakePrograms,
 ): Result<void, KernelError> {
   const specMaxMip = Math.max(0, mipCount - 2);
-  const baseSize = 64;
-  const maxCubeUvMip = 6;
+  const baseSize = Math.max(64, Math.min(512, faceSize));
+  const maxCubeUvMip = Math.round(Math.log2(baseSize));
   interface TileSpec {
     readonly x: number;
     readonly y: number;
@@ -320,7 +321,8 @@ function installSingleJob(
   if (!pfRes.ok) return pfRes;
 
   if (job.prefilter2dTextureId !== undefined) {
-    const ext = pmremExtent(64);
+    const pf2dBaseSize = Math.max(64, Math.min(512, job.faceSize));
+    const ext = pmremExtent(pf2dBaseSize);
     const pf2dRes = builder.importTexture(
       `${prefix}/pmrem2d`,
       {
@@ -339,6 +341,7 @@ function installSingleJob(
       prefix,
       dstRes.value,
       pf2dRes.value,
+      pf2dBaseSize,
       job.mipCount,
       programs,
     );

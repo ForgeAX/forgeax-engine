@@ -15,7 +15,20 @@ use crate::mesh::EditMesh;
 use crate::ops::packet::{
     json_f64, json_vec3, BinReader, OpDiagnosticMsg, OpError, OpPacketResult, OpReportPacket,
 };
-use crate::ops::soft::{face_folded, MAX_REPORTED};
+use crate::error::KernelError;
+use crate::ops::soft::{face_folded, OpBudget, MAX_REPORTED};
+
+#[derive(Debug, Clone, Copy)]
+pub struct CageOptions<'a> {
+    pub points: &'a [Vec3],
+    pub deformed: &'a [Vec3],
+    pub faces: &'a [Vec<i32>],
+    pub tolerance: f64,
+}
+
+fn kernel_err_to_op(err: KernelError) -> OpError {
+    OpError::new(err.code.to_modeling_code(), err.reason)
+}
 
 #[inline]
 fn d_asin(x: f64) -> f64 {
@@ -273,6 +286,35 @@ pub fn cage_deform_full(
     faces: &[Vec<i32>],
     tolerance: f64,
 ) -> OpPacketResult {
+    cage_deform_full_with_budget(
+        mesh,
+        vertices,
+        points,
+        deformed,
+        faces,
+        tolerance,
+        &OpBudget::default(),
+    )
+}
+
+/// Budgeted `cage` deformation operator with cooperative cancellation and upfront work check.
+pub fn cage_deform_full_with_budget(
+    mesh: &mut EditMesh,
+    vertices: &[i32],
+    points: &[Vec3],
+    deformed: &[Vec3],
+    faces: &[Vec<i32>],
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> OpPacketResult {
+    budget.validate("cage").map_err(kernel_err_to_op)?;
+    budget.check_cancel("cage").map_err(kernel_err_to_op)?;
+    budget
+        .check_faces("cage", mesh.face_count())
+        .map_err(kernel_err_to_op)?;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(OpError::invalid_argument("tolerance is finite and >= 0"));
+    }
     if points.len() < 4 || faces.len() < 4 {
         return Err(OpError::invalid_argument(
             "cage has at least 4 points and 4 faces",
@@ -369,6 +411,11 @@ pub fn cage_deform_full(
     }
 
     let eps = tolerance * 1e-3;
+    let mut spent = 0.0f64;
+    let est_units = vertices.len().saturating_mul(triangles.len());
+    budget
+        .spend_work(&mut spent, "cage", est_units)
+        .map_err(kernel_err_to_op)?;
     let mut max_reproduction = 0.0f64;
     let mut failed: Option<Vec3> = None;
 
@@ -442,6 +489,7 @@ pub fn cage_deform_full(
 
     let (lo, hi) = bounds_of(mesh, vertices);
     let h = tolerance.max(length(sub(hi, lo)) * 1e-5);
+    budget.check_cancel("cage").map_err(kernel_err_to_op)?;
     let mut reversed: HashSet<i32> = HashSet::new();
     for &v in &moved_order {
         if jacobian_sign_cage(
@@ -588,6 +636,26 @@ pub fn cage_deform_full(
     }
 
     Ok(report)
+}
+
+/// Non-destructive `cage` deform returning a derived mesh and leaving `mesh` untouched.
+pub fn cage_deform_copy(
+    mesh: &EditMesh,
+    vertices: &[i32],
+    opts: &CageOptions<'_>,
+    budget: &OpBudget<'_>,
+) -> Result<(EditMesh, OpReportPacket), OpError> {
+    let mut copy = mesh.clone();
+    let report = cage_deform_full_with_budget(
+        &mut copy,
+        vertices,
+        opts.points,
+        opts.deformed,
+        opts.faces,
+        opts.tolerance,
+        budget,
+    )?;
+    Ok((copy, report))
 }
 
 /// Binary packet entrypoint for `cage`.

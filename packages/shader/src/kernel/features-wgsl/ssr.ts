@@ -4,6 +4,7 @@ import {
   SSR_TEMPORAL_COMPUTE_WGSL,
   SSR_TRACE_COMPUTE_WGSL,
 } from '../../ssr-wgsl.js';
+import { composeWgslModules, preprocessWgsl } from '../../wgsl-slice-helpers.js';
 import { SSR_WGSL_ASSETS } from '../wgsl-slices/ssr.js';
 
 function toCompactAoNormalLayoutWgsl(wgsl: string): string {
@@ -20,18 +21,30 @@ export const SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING = 6;
 const SSR_FULLSCREEN_VS_WGSL = /*#__PURE__*/ (() =>
   SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-fullscreen-vs'])();
 
+const SSR_COMPACT_TRACE_BINDINGS_WGSL = /*#__PURE__*/ preprocessWgsl(
+  SSR_WGSL_ASSETS['reflections/hzb-ssr/with-compact-build-ssr-trace-compact-compute'],
+  { macros: { SSR_COMPACT_TRACE_MATERIAL_BINDING } },
+);
+
+const SSR_COMPACT_COMPOSE_BINDINGS_WGSL = /*#__PURE__*/ preprocessWgsl(
+  SSR_WGSL_ASSETS['reflections/hzb-ssr/build-ssr-compose-compact'],
+  { macros: { SSR_COMPACT_COMPOSE_MATERIAL_BINDING } },
+);
+
+const SSR_FRAGMENT_COMPOSE_BINDINGS_WGSL = /*#__PURE__*/ preprocessWgsl(
+  SSR_WGSL_ASSETS['reflections/hzb-ssr/build-ssr-compose-fragment'],
+  { macros: { SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING } },
+);
+
 function buildSsrTraceCompactComputeWgsl(): string {
   const withCompact = toCompactAoNormalLayoutWgsl(SSR_TRACE_COMPUTE_WGSL).replace(
     '@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n',
-    SSR_WGSL_ASSETS['reflections/hzb-ssr/with-compact-build-ssr-trace-compact-compute'].replaceAll(
-      '__FX_TPL_0__',
-      String(SSR_COMPACT_TRACE_MATERIAL_BINDING),
-    ),
+    SSR_COMPACT_TRACE_BINDINGS_WGSL,
   );
-  return SSR_WGSL_ASSETS['reflections/hzb-ssr/with-compact-ssr-trace-compact'].replaceAll(
-    '__FX_TPL_0__',
-    String(withCompact),
-  );
+  return composeWgslModules([
+    withCompact,
+    SSR_WGSL_ASSETS['reflections/hzb-ssr/with-compact-ssr-trace-compact'],
+  ]);
 }
 
 function buildSsrTraceFragmentWgsl(compact: boolean): string {
@@ -39,9 +52,7 @@ function buildSsrTraceFragmentWgsl(compact: boolean): string {
   if (compact) {
     wgsl = wgsl.replace(
       '@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n',
-      SSR_WGSL_ASSETS[
-        'reflections/hzb-ssr/with-compact-build-ssr-trace-compact-compute'
-      ].replaceAll('__FX_TPL_0__', String(SSR_COMPACT_TRACE_MATERIAL_BINDING)),
+      SSR_COMPACT_TRACE_BINDINGS_WGSL,
     );
   }
   wgsl = wgsl
@@ -58,7 +69,7 @@ function buildSsrTraceFragmentWgsl(compact: boolean): string {
   const fsEntry = compact
     ? SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-trace-fragment-compact']
     : SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-trace-fragment'];
-  return `${body}\n${SSR_FULLSCREEN_VS_WGSL}\n${fsEntry}\n`;
+  return composeWgslModules([body, SSR_FULLSCREEN_VS_WGSL, fsEntry]);
 }
 
 function buildSsrTemporalFragmentWgsl(compact: boolean): string {
@@ -80,9 +91,11 @@ function buildSsrTemporalFragmentWgsl(compact: boolean): string {
     );
   const cut = wgsl.indexOf('@compute @workgroup_size(8, 8, 1)\nfn ssr_temporal(');
   const body = cut >= 0 ? wgsl.slice(0, cut) : wgsl;
-  return SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-temporal-fragment']
-    .replaceAll('__FX_TPL_0__', String(body))
-    .replaceAll('__FX_TPL_1__', String(SSR_FULLSCREEN_VS_WGSL));
+  return composeWgslModules([
+    body,
+    SSR_FULLSCREEN_VS_WGSL,
+    SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-temporal-fragment'],
+  ]);
 }
 
 function buildSsrReflectionMipFragmentWgsl(): string {
@@ -92,23 +105,19 @@ function buildSsrReflectionMipFragmentWgsl(): string {
   );
   const cut = withoutStorage.indexOf('@compute @workgroup_size(8, 8, 1)\nfn ssr_reflection_mip(');
   const body = cut >= 0 ? withoutStorage.slice(0, cut) : withoutStorage;
-  return SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-reflection-mip-fragment']
-    .replaceAll('__FX_TPL_0__', String(body))
-    .replaceAll('__FX_TPL_1__', String(SSR_FULLSCREEN_VS_WGSL));
+  return composeWgslModules([
+    body,
+    SSR_FULLSCREEN_VS_WGSL,
+    SSR_WGSL_ASSETS['reflections/hzb-ssr/ssr-reflection-mip-fragment'],
+  ]);
 }
 
 function buildSsrComposeCompactWgsl(): string {
   const wgsl = toCompactAoNormalLayoutWgsl(SSR_COMPOSE_WGSL).replace(
     '@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n',
-    SSR_WGSL_ASSETS['reflections/hzb-ssr/build-ssr-compose-compact'].replaceAll(
-      '__FX_TPL_0__',
-      String(SSR_COMPACT_COMPOSE_MATERIAL_BINDING),
-    ),
+    SSR_COMPACT_COMPOSE_BINDINGS_WGSL,
   );
-  return SSR_WGSL_ASSETS['reflections/hzb-ssr/fs-ssr-compose-compact'].replaceAll(
-    '__FX_TPL_0__',
-    String(wgsl),
-  );
+  return composeWgslModules([wgsl, SSR_WGSL_ASSETS['reflections/hzb-ssr/fs-ssr-compose-compact']]);
 }
 
 function buildSsrComposeFragmentWgsl(compact: boolean): string {
@@ -116,28 +125,22 @@ function buildSsrComposeFragmentWgsl(compact: boolean): string {
   if (compact) {
     wgsl = wgsl.replace(
       '@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n',
-      SSR_WGSL_ASSETS['reflections/hzb-ssr/build-ssr-compose-compact'].replaceAll(
-        '__FX_TPL_0__',
-        String(SSR_COMPACT_COMPOSE_MATERIAL_BINDING),
-      ),
+      SSR_COMPACT_COMPOSE_BINDINGS_WGSL,
     );
   }
   wgsl = wgsl
     .replace(
       '@group(0) @binding(5) var<uniform> view : View;\n',
-      SSR_WGSL_ASSETS['reflections/hzb-ssr/build-ssr-compose-fragment'].replaceAll(
-        '__FX_TPL_0__',
-        String(SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING),
-      ),
+      SSR_FRAGMENT_COMPOSE_BINDINGS_WGSL,
     )
     .replace('return textureNumLevels(radiance);', 'return max(reflectionMipCount.x, 1u);')
     .replace('@vertex fn vs_ssr_compose(', '@vertex fn vs_ssr_compose_fragment(')
     .replace('@fragment fn fs_ssr_compose(', '@fragment fn fs_ssr_compose_fragment(');
   if (compact) {
-    wgsl = SSR_WGSL_ASSETS['reflections/hzb-ssr/fs-ssr-compose-fragment-compact'].replaceAll(
-      '__FX_TPL_0__',
-      String(wgsl),
-    );
+    wgsl = composeWgslModules([
+      wgsl,
+      SSR_WGSL_ASSETS['reflections/hzb-ssr/fs-ssr-compose-fragment-compact'],
+    ]);
   }
   return wgsl;
 }

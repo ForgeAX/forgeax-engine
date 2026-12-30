@@ -2,12 +2,12 @@ import type {
   KernelStandardCameraInput,
   KernelStandardLightInput,
   KernelViewUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   FALLBACK_SCENE_UBO_FLOATS,
   kernelMat4Multiply,
   packFallbackSceneUniform,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { err, KernelError, ok } from '../errors.js';
 import type { DynamicTextureId } from '../handles.js';

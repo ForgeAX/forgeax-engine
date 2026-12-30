@@ -26,7 +26,7 @@ import type {
   KernelStandardMaterialInput,
   KernelStandardSubmeshInput,
   KernelStandardTextureInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   computeInterleavedBounds,
   type ExtendedTextureSlotName,
@@ -34,7 +34,7 @@ import {
   halfToFloat32,
   type KernelShadingModel,
   STANDARD_VERTEX_LOCATIONS,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   TEXTURE_FORMAT_R8_UNORM,
   TEXTURE_FORMAT_R16_FLOAT,
@@ -2731,7 +2731,7 @@ import type {
   KernelResourceKey,
   KernelSceneSource,
   KernelStandardMaterialCustomBinding,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { buildKernel4BglCustomShadowWgsl, buildKernel4BglCustomSurfaceWgsl } from './index.js';
 import {
   COMPACT_WGSL_FLAG_NO_TRANSPARENT_AERIAL,

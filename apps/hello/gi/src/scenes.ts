@@ -2,7 +2,7 @@
 // tool. Keep this module dependency-free: Node scripts import it through type
 // stripping and the Pack source derives cooked materials from the same table.
 
-import type { StandardGiLumenMode, StandardGiProfile } from '@forgeax/engine-render';
+import type { StandardGiProfile, StandardDynamicGiMode } from '@forgeax/engine-render';
 
 export type Vec3 = readonly [number, number, number];
 
@@ -11,8 +11,8 @@ export const GI_SCENE_IDS: readonly GiSceneId[] = ['cornell', 'leak', 'courtyard
 export type ProceduralSceneId = Exclude<GiSceneId, 'sponza'>;
 export const PROCEDURAL_SCENE_IDS: readonly ProceduralSceneId[] = ['cornell', 'leak', 'courtyard'];
 
-/** Unified GI selector: `off` or Lumen HWRT gather mode (`screen-probe` | `irradiance-field`). */
-export type GiMode = 'off' | StandardGiLumenMode;
+/** Unified GI selector: `off` or Dynamic GI gather mode (`screen-probe` | `irradiance-field`). */
+export type GiMode = 'off' | StandardDynamicGiMode;
 export const GI_MODES: readonly GiMode[] = ['off', 'screen-probe', 'irradiance-field'];
 
 export interface GiMaterialSpec {
@@ -254,7 +254,7 @@ export function giProfileFor(
   if (mode === 'off') return { mode: 'off' };
   const skyColor = options.sky === false ? ([0, 0, 0] as const) : (options.skyColor ?? scene.environment);
   return {
-    mode: 'lumen-hwrt',
+    mode: 'dynamic-gi',
     gather: mode,
     maxDistance: scene.maxDistance,
     skyColor,

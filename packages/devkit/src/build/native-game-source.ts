@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { ProjectFacts } from '../types.js';
+import type { ProjectBuildClosure } from './closure.js';
 import { selectDemandedRenderPlugins } from './render-plugin-selection.js';
 
 /** The bootstrap face and all Unicode subsets share the installed font stylesheet. */
@@ -91,19 +92,55 @@ export function nativeWasmPackages(
   ] as const;
 }
 
+export type NativeGameOptionalFeatures = Partial<
+  Pick<ProjectBuildClosure, 'terrain' | 'water' | 'audio' | 'vfx'>
+>;
+
+function nativeOptionalFeatureFragments(features?: NativeGameOptionalFeatures): {
+  readonly imports: string;
+  readonly plugins: string;
+} {
+  const imports: string[] = [];
+  const plugins: string[] = [];
+  if (features?.audio) {
+    imports.push("import { audioDecoderPlugin } from '@forgeax/engine/audio/decoder';");
+    plugins.push('audioDecoderPlugin()');
+  }
+  if (features?.vfx) {
+    imports.push("import { vfxCorePlugin } from '@forgeax/engine/vfx';");
+    plugins.push('vfxCorePlugin()');
+  }
+  if (features?.terrain) {
+    imports.push("import { terrainCorePlugin } from '@forgeax/engine/terrain';");
+    imports.push("import { terrainAssetPlugin } from '@forgeax/engine/terrain/assets';");
+    imports.push("import { terrainRenderPlugin } from '@forgeax/engine/terrain/render';");
+    plugins.push('terrainCorePlugin()', 'terrainAssetPlugin()', 'terrainRenderPlugin()');
+  }
+  if (features?.water) {
+    imports.push("import { waterScenePlugin } from '@forgeax/engine/water/scene';");
+    plugins.push('waterScenePlugin()');
+  }
+  return {
+    imports: imports.length > 0 ? `${imports.join('\n')}\n` : '',
+    plugins: plugins.length > 0 ? `${plugins.join(', ')}, ` : '',
+  };
+}
+
 export function nativeGameSource(
   target: 'wechat' | 'desktop' | 'player',
   physics: readonly ('2' | '3')[],
   facts: ProjectFacts,
+  features?: NativeGameOptionalFeatures,
 ): string {
   const startupTimeout = JSON.stringify(facts.startupTimeoutMs ?? null);
+  const optional = nativeOptionalFeatureFragments(features);
   return `import { activateExecutionRoot, gameHostPlugin } from '@forgeax/engine/app';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { scenePlugin } from '@forgeax/engine/scene';
 import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { renderComponentsPlugin } from '@forgeax/engine/render';
 import { animationClipsPlugin, animationPlugin } from '@forgeax/engine/animation';
-import { root as engineRoot } from 'virtual:forgeax/plugin-programs/engine';
+${optional.imports}import { root as engineRoot } from 'virtual:forgeax/plugin-programs/engine';
 import { createPrograms as frontendPrograms, root as frontendRoot } from 'virtual:forgeax/plugin-programs/frontend';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 ${target === 'wechat' ? "import { createWechatWasmHost } from '@forgeax/engine/platform-wechat';" : ''}
@@ -125,7 +162,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), animationClipsPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), animationClipsPlugin(), ${optional.plugins}gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');

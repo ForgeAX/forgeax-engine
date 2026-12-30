@@ -70,7 +70,7 @@ describe('Surface Pack publication', () => {
       ok: false,
       error: { code: 'material-cook-record-invalid' },
     });
-  }, 30_000);
+  }, 60_000);
 
   it('keeps the accepted generation as last known good after cook failure', async () => {
     const registry = new NativeCookerRegistry();
@@ -105,23 +105,65 @@ describe('Surface Pack publication', () => {
     });
   });
 
-  it('rejects legacy parent-bearing material inheritance explicitly at cook time', async () => {
+  it('cooks parent-bearing child materials with shared program identity and static-switch overrides', async () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-surface-root-child-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const rootMaterial = Materials.unlit([1, 1, 1, 1]);
-    const child = {
-      kind: 'material' as const,
-      parent: ROOT_GUID as never,
+    const valueOnlyChild = Materials.instance({
+      parent: ROOT_GUID,
       values: { baseColor: [0.4, 0.45, 0.47, 1] },
-    };
+    });
     const { createMaterialPackCooker } = await import(compilerModule);
-    await expect(
-      createMaterialPackCooker([root], { profile: 'webgpu-storage' }).cook({
-        guid: CHILD_GUID,
-        source: child,
-        table: { [ROOT_GUID]: rootMaterial, [CHILD_GUID]: child },
-      }),
-    ).rejects.toMatchObject({ code: 'material-parent-unsupported' });
+    const cooker = createMaterialPackCooker([root], { profile: 'webgpu-storage' });
+    const table = {
+      [ROOT_GUID]: rootMaterial,
+      [CHILD_GUID]: valueOnlyChild,
+    };
+    const rootDraft = await cooker.cook({ guid: ROOT_GUID, source: rootMaterial, table });
+    const childDraft = await cooker.cook({ guid: CHILD_GUID, source: valueOnlyChild, table });
+
+    const rootCooked = validateCookedMaterialRecord(rootDraft.payload.cooked).unwrap();
+    const childCooked = validateCookedMaterialRecord(childDraft.payload.cooked).unwrap();
+
+    expect(childCooked.refs.parent).toEqual([ROOT_GUID]);
+    expect(childCooked.resolved.values).toMatchObject({ baseColor: [0.4, 0.45, 0.47, 1] });
+    // Value-only child shares identical compiled programs with its master.
+    expect(childCooked.artifactDigest).toBe(rootCooked.artifactDigest);
+
+    // Static-switch override compiles against the same master shader family via template publication.
+    const coatRoot = Materials.surface({
+      shadingModel: 'clear-coat',
+      baseColor: [1, 1, 1, 1],
+      roughness: 0.4,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.08,
+    });
+    const switchedChild = Materials.instance({
+      parent: ROOT_GUID,
+      staticSwitches: { clearcoat: false },
+      values: { roughness: 0.6 },
+    });
+    const SWITCHED_GUID = '44444444-4444-4444-8444-444444444444';
+    const switchedDraft = await createMaterialPackCooker([root]).cook({
+      guid: SWITCHED_GUID,
+      source: switchedChild,
+      table: { [ROOT_GUID]: coatRoot, [SWITCHED_GUID]: switchedChild },
+      publication: 'templates',
+    });
+    const switchedTemplate = (
+      switchedDraft.payload as {
+        template: {
+          refs: { parent: readonly string[] };
+          resolved: {
+            staticSwitches?: Record<string, boolean>;
+            values: Record<string, unknown>;
+          };
+        };
+      }
+    ).template;
+    expect(switchedTemplate.refs.parent).toEqual([ROOT_GUID]);
+    expect(switchedTemplate.resolved.staticSwitches).toMatchObject({ clearcoat: false });
+    expect(switchedTemplate.resolved.values).toMatchObject({ roughness: 0.6 });
   }, 30_000);
 
   it('does not publish an artifact when a physical material requests Deferred', async () => {

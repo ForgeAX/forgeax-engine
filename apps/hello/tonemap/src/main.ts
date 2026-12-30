@@ -129,7 +129,6 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
         ...perspective({ fov: Math.PI / 4, aspect: 16 / 9 }),
         tonemap: TONEMAP_REINHARD_EXTENDED,
         exposure: 1.0,
-        whitePoint: 8.0,
       },
     },
   ).unwrap();

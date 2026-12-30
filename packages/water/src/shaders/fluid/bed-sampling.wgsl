@@ -1,6 +1,4 @@
-// Pure 1:1 SI-metric (m, m/s) & ForgeaX RH Y-up WaterInfoTexture decoder:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterUtils.cpp (MaxFlowVelocity = 10.24 m/s)
-// - Engine/Plugins/Experimental/WaterAdvanced/Source/WaterAdvanced/Private/ShallowWaterSubsystem.cpp (lines 1293-1406)
+// SI-metric (m, m/s) & ForgeaX RH Y-up WaterInfoTexture bed elevation and flow decoder.
 
 const SW_WATER_INFO_MAX_FLOW_MPS: f32 = 10.24;
 const SW_WATER_INFO_UNMAPPED_BELOW_GROUND_M: f32 = 2.56;
@@ -30,22 +28,22 @@ fn decodeFluidBedTexel(
   waterYMinM: f32,
   waterSpanM: f32,
 ) -> FluidBedTexelDecoded {
-  // WaterDataFunctions:182-190: GroundZ = GroundZMin + Alpha * (WaterZMax - GroundZMin)
+  // Ground elevation: groundMinYM + alpha * (waterYMaxM - groundMinYM)
   let groundYM = groundMinYM + clamp(sample.a, 0.0, 1.0) * groundSpanM;
-  // WaterDataFunctions:192-203: WaterZNormalized <= 0 -> GroundZ - 256 cm (2.56 m)
+  // Unmapped water height (b <= 0) falls back to 2.56 m below ground elevation.
   let mapped = sample.b > 1.0e-5;
   let waterYM = select(
     groundYM - SW_WATER_INFO_UNMAPPED_BELOW_GROUND_M,
     waterYMinM + clamp(sample.b, 0.0, 1.0) * waterSpanM,
     mapped,
   );
-  // WaterInfoFinalize:48-65 writes RG = (0, 0) on unmapped dry land, rim (WaterZ == GroundZ),
-  // and underground dilation bands (WaterZ < GroundZ). Only genuinely wet texels carry valid RG flow.
+  // Finalize writes RG = (0, 0) on unmapped dry land, shoreline rim (waterY == groundY),
+  // and underground dilation bands (waterY < groundY). Only wet texels carry valid RG flow.
   let isWet =
     mapped &&
     (waterYM > groundYM + 1.0e-4) &&
     (sample.r > 1.0e-4 || sample.g > 1.0e-4);
-  // WaterDataFunctions:209-213: Flow = (RG * 2 - 1) * MaxFlowVelocity (10.24 m/s)
+  // Horizontal flow velocity: (RG * 2 - 1) * maxFlowVelocity (10.24 m/s)
   let decodedFlow = (clamp(sample.rg, vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0)) *
     SW_WATER_INFO_MAX_FLOW_MPS;
   let flowXZ = select(vec2<f32>(0.0, 0.0), decodedFlow, isWet);

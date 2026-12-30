@@ -1,4 +1,9 @@
-import { decodeTape, type RhiDebugError, type Tape } from '@forgeax/engine-rhi-debug';
+import {
+  decodeTape,
+  decodeTapeAsync,
+  type RhiDebugError,
+  type Tape,
+} from '@forgeax/engine-rhi-debug';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { ViewerArtifactRef } from './viewer-model';
 
@@ -16,13 +21,13 @@ export function loadTapeFromBytes(bytes: Uint8Array): Result<Tape, TapeLoadError
 export async function loadTapeFromFile(file: File): Promise<Result<LoadedTape, TapeLoadError>> {
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const tape = loadTapeFromBytes(bytes);
+    const [tape, digest] = await Promise.all([decodeTapeAsync(bytes), digestBytes(bytes)]);
     if (!tape.ok) return tape;
     return ok({
       tape: tape.value,
       artifactRef: {
         kind: 'rhi-tape',
-        digest: await digestBytes(bytes),
+        digest,
         source: 'viewer.import',
         path: file.name,
       },
@@ -63,13 +68,13 @@ export async function loadTapeFromUrl(url: string): Promise<Result<LoadedTape, T
       });
     }
     const bytes = new Uint8Array(await response.arrayBuffer());
-    const tape = loadTapeFromBytes(bytes);
+    const [tape, digest] = await Promise.all([decodeTapeAsync(bytes), digestBytes(bytes)]);
     if (!tape.ok) return tape;
     return ok({
       tape: tape.value,
       artifactRef: {
         kind: 'rhi-tape',
-        digest: await digestBytes(bytes),
+        digest,
         source: 'viewer.url',
         path: url,
       },
@@ -87,10 +92,12 @@ export async function loadTapeFromUrl(url: string): Promise<Result<LoadedTape, T
 async function digestBytes(bytes: Uint8Array): Promise<string> {
   try {
     if (typeof globalThis.crypto?.subtle?.digest === 'function') {
-      // Copy into a fresh ArrayBuffer-backed view so older and newer TypeScript
-      // lib.dom definitions agree on the `BufferSource` input type.
-      const digestInput = new Uint8Array(bytes.byteLength);
-      digestInput.set(bytes);
+      const digestInput =
+        bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 &&
+        bytes.byteLength === bytes.buffer.byteLength
+          ? (bytes as Uint8Array<ArrayBuffer>)
+          : bytes.slice();
       const digest = await globalThis.crypto.subtle.digest('SHA-256', digestInput);
       return `sha256:${Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join('')}`;
     }

@@ -554,7 +554,8 @@ pub(crate) fn emit_draw_renderers(
         let (sort_band, sort_primary, sort_secondary, sort_tertiary) = match args.sort_mode {
             SORT_BACK_TO_FRONT => {
                 // Queue (when sort_by_queue) > [RenderOrder > sort_val when entity_order_first,
-                // else legacy depth > entity_order tie-breaker] > full 32-bit material_id > row.
+                // else legacy depth > entity_order tie-breaker] > queue (multi-pass tie-breaker at
+                // equal depth/order, immune to generational material_id reuse) > material_id > row.
                 let sort_val = object_transparent_sort_value(
                     scene,
                     row,
@@ -569,8 +570,9 @@ pub(crate) fn emit_draw_renderers(
                 } else {
                     (val_key << 32) | (scene.entity_orders[row] as u64)
                 };
-                let secondary = ((material_id as u64) << 32) | (row as u64);
-                (band, primary, secondary, 0u64)
+                let secondary = ((queue as u64) << 32) | (material_id as u64);
+                let tertiary = row as u64;
+                (band, primary, secondary, tertiary)
             }
             SORT_FRONT_TO_BACK => {
                 // Solid opaque strictly before masked, preserving opaque queue order, then
@@ -1454,6 +1456,47 @@ mod tests {
             rows,
             vec![r_near_first, r_far_second],
             "ECS entity_orders (RenderOrder) must override depth in SORT_BACK_TO_FRONT"
+        );
+    }
+
+    #[test]
+    fn sort_back_to_front_breaks_equal_depth_ties_by_queue_across_generations() {
+        let mut scene = RetainedRenderScene::new();
+        scene.sort_config_bits =
+            pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_DISTANCE, 1.0);
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        // Force a reused slot (generation 2, numerically higher u32 handle) for pass 0 (`queue 4000`)
+        // and a fresh slot (generation 1, numerically lower u32 handle) for pass 1 (`queue 4001`).
+        let doomed = scene.materials.insert(make_mat(1, 3000)).unwrap();
+        let _ = scene.materials.remove(doomed);
+        let mat_filter = scene.materials.insert(make_mat(1, 4000)).unwrap();
+        let mat_radiance = scene.materials.insert(make_mat(2, 4001)).unwrap();
+        assert!(
+            mat_filter > mat_radiance,
+            "reused slot handle ({mat_filter:#x}) must exceed fresh handle ({mat_radiance:#x})"
+        );
+
+        // Two stacked multi-pass panes at distinct depths (`z = 10` far, `z = 4` near),
+        // with identical entity_order so back-to-front depth governs between panes while
+        // ascending queue governs within each pane.
+        let r_far_rad = push_obj(&mut scene, 1, mesh, mat_radiance, OBJ_FLAG_VISIBLE, 4001, 10.0);
+        let r_far_flt = push_obj(&mut scene, 2, mesh, mat_filter, OBJ_FLAG_VISIBLE, 4000, 10.0);
+        let r_near_rad = push_obj(&mut scene, 3, mesh, mat_radiance, OBJ_FLAG_VISIBLE, 4001, 4.0);
+        let r_near_flt = push_obj(&mut scene, 4, mesh, mat_filter, OBJ_FLAG_VISIBLE, 4000, 4.0);
+        for row in [r_far_rad, r_far_flt, r_near_rad, r_near_flt] {
+            scene.entity_orders[row as usize] = 32768;
+        }
+
+        let (rows, _) = run_draw_list(
+            &scene,
+            &[r_near_rad, r_far_rad, r_near_flt, r_far_flt],
+            SORT_BACK_TO_FRONT,
+            0,
+        );
+        assert_eq!(
+            rows,
+            vec![r_far_flt, r_far_rad, r_near_flt, r_near_rad],
+            "each pane must draw pass 0 (4000) before pass 1 (4001) without interleaving panes"
         );
     }
 

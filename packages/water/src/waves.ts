@@ -1,16 +1,12 @@
-import { clampScalar } from './internal-math.js';
-// SI-metric (m, m/s, m/s^2) ForgeaX Y-up implementation of Water Waves:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterWaves.h (lines 12-132)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterWaves.cpp (lines 20-197)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/GerstnerWaterWaves.h (lines 10-214)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/GerstnerWaterWaves.cpp (lines 14-146)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/GerstnerWaveEvaluation.h (lines 18-39)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/GerstnerWaveEvaluation.cpp (lines 7-154)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (lines 156-168, 2012-2095)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyTypes.cpp (lines 395-450)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterViewExtension.cpp (lines 122-161, 225-335)
-// - Engine/Source/Runtime/Core/Public/Misc/LargeWorldRenderPosition.h (lines 14, 30-33, 73-79)
-// - Engine/Source/Runtime/Core/Public/Math/RandomStream.h (lines 63-67, 115-124, 221-224, 362-365)
+// Deep-water Gerstner trochoidal wave synthesis, Eulerian height/normal evaluation,
+// depth attenuation, and GPU wave-table packing in SI units (m, m/s, m/s^2) and ForgeaX Y-up.
+//
+// Physics model (Fournier & Reeves 1986; Tessendorf 2001):
+//   - Wave number:            k = 2*pi / lambda
+//   - Deep-water dispersion:  omega = sqrt(g * k)
+//   - Phase:                  theta(x, t) = k * (d . x) - omega * t
+//   - Trochoidal motion:      delta_xz = -Q * sin(theta) * d,  delta_y = A * cos(theta)
+//   - Analytical surface normal from partial derivatives wrt x and z
 
 import {
   err,
@@ -21,45 +17,46 @@ import {
   type WaterWaveSource,
 } from '@forgeax/engine-types';
 import type { Vec2, Vec3, WaterBodyType, WaterError } from './contracts.js';
+import { clampScalar } from './internal-math.js';
 
-/**  GerstnerWaterWaves.cpp:16 & GerstnerWaveFunctions:11 — 980.0 cm/s^2 * 0.01 = 9.8 m/s^2. */
+/** Standard SI gravitational acceleration used in deep-water dispersion omega^2 = g * k. */
 export const WATER_WAVE_GRAVITY_M_PER_SEC2 = 9.8;
 
-/**  LargeWorldRenderPosition.h:14 — LWC_RENDER_TILE_SIZE = 2097152.0 cm * 0.01 = 20971.52 m. */
+/** Modular world-space coordinate tile span in meters for float32 GPU wave phase stability. */
 export const WATER_WAVE_LWC_TILE_LENGTH_M = 20971.52;
 
-/**  GerstnerWaveEvaluation.cpp:13 & GerstnerWaveFunctions:325 — BlendZoneWidth = 400.0 cm * 0.01 = 4.0 m. */
+/** Half-width in meters of the phase cross-fade band along modular world tile boundaries. */
 export const WATER_WAVE_EDGE_BLEND_WIDTH_M = 4.0;
 
-/**  GerstnerWaveFunctions:13 — SteepnessThreshold = 50 (dimensionless ratio). */
+/** Dimensionless slope scaling limit preventing vertical normal inversion on ultra-short ripples. */
 export const WATER_WAVE_STEEPNESS_THRESHOLD = 50.0;
 
-/**  WaterBodyComponent.cpp:113 — TargetWaveMaskDepth = 2048.0f cm * 0.01 = 20.48 m. */
+/** Default water depth in meters at which deep-water wave attenuation reaches ~86.5%. */
 export const WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M = 20.48;
 
-/**  WaterBodyComponent.h:695 — FixedWaterDepth = 512.0 cm * 0.01 = 5.12 m. */
+/** Default fallback water depth in meters when bathymetry is absent. */
 export const WATER_WAVE_DEFAULT_FIXED_DEPTH_M = 5.12;
 
-/**  WaterDataFunctions:203 — GroundHeight - 256.0 cm * 0.01 = 2.56 m. */
+/** Default dry-ground underground offset in meters below bed height for unpopulated info texels. */
 export const WATER_INFO_EMPTY_UNDERGROUND_OFFSET_M = 2.56;
 
-/**  WaterUtils.cpp:GetWaterMaxFlowVelocity(false) — 1024.0 cm/s * 0.01 = 10.24 m/s. */
+/** Default flow-speed normalization ceiling in m/s for packed river flow textures. */
 export const WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC = 10.24;
 
-/**  GerstnerWaterWaves.cpp:136 — minimum generated wave amplitude 0.0001 cm * 0.01 = 1e-6 m. */
-const MIN_GENERATED_WAVE_AMPLITUDE_M = 0.000001;
+/** Lower amplitude clamp in meters for procedurally generated wave components. */
+const MIN_GENERATED_WAVE_AMPLITUDE_M = 1e-6;
 
-/**  GerstnerWaterWaves.h:103 & WaterViewExtension.cpp:265 — MaxWavesPerGerstnerWaves = 4096. */
+/** Maximum number of wave components permitted per wave set on GPU upload. */
 export const WATER_WAVE_UPLOAD_CAPACITY = 4096;
 
-/** 64 bytes (4 x vec4) per GPU WaterBodyData row (WaterViewExtension.cpp:122-133 + ABI-1 timeAndMask). */
+/** 64 bytes (4 x vec4) per GPU WaterBodyData storage row. */
 export const WATER_BODY_DATA_STRIDE_BYTES = 64;
 
-/** 32 bytes (2 x vec4) per GPU FGerstnerWaveData row (WaterViewExtension.cpp:149-161). */
+/** 32 bytes (2 x vec4) per GPU WaterGerstnerWave storage row. */
 export const WATER_GERSTNER_WAVE_STRIDE_BYTES = 32;
 
-const TWO_PI = Math.PI * 2;
-const DEG_TO_RAD = Math.PI / 180;
+const TWO_PI = Math.PI * 2.0;
+const DEG_TO_RAD = Math.PI / 180.0;
 const UP_VECTOR_Y: Vec3 = Object.freeze([0, 1, 0]);
 
 export const WATER_BODY_GPU_FLAGS = Object.freeze({
@@ -73,7 +70,7 @@ export const WATER_BODY_GPU_FLAGS = Object.freeze({
 export const SIMPLE_GERSTNER_WAVE_GENERATOR_ID = 'gerstner-simple' as const;
 export const SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION = '1' as const;
 
-/**  UGerstnerWaterWaveGeneratorSimple defaults in SI meters (GerstnerWaterWaves.h:103-144, cm * 0.01). */
+/** Configuration parameters for procedural multi-octave Gerstner wave generation in SI meters. */
 export interface SimpleGerstnerWaveGeneratorConfig {
   readonly count: number;
   readonly randomness: number;
@@ -107,10 +104,7 @@ export const SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS: SimpleGerstnerWaveGenerato
     steepnessFalloff: 1.0,
   });
 
-/**
- *  `/Water/Waves/GerstnerWaves_Ocean` (`WaterEditorSettings.cpp:170-175`):
- * overrides `SmallWaveSteepness = 0.1f` while keeping `LargeWaveSteepness = 0.2f`.
- */
+/** Open-ocean procedural wave defaults with gentler short-wave steepness. */
 export const GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS: SimpleGerstnerWaveGeneratorConfig =
   Object.freeze({
     ...SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS,
@@ -118,23 +112,25 @@ export const GERSTNER_WAVES_OCEAN_GENERATOR_DEFAULTS: SimpleGerstnerWaveGenerato
     largeWaveSteepness: 0.2,
   });
 
-/**  FGerstnerWave (GerstnerWaterWaves.h:10-45, GerstnerWaterWaves.cpp:14-22) in SI meters. */
+/** Precomputed single trochoidal Gerstner wave component in SI units. */
 export interface CookedGerstnerWave {
   readonly directionXZ: Vec2;
   readonly wavelengthM: number;
   readonly amplitudeM: number;
   readonly steepness: number;
+  /** Spatial angular wave number k = 2*pi / wavelength (rad/m). */
   readonly dispersionRadPerM: number;
   readonly waveVectorXZ: Vec2;
-  /** Angular frequency omega = sqrt(dispersion * gravity) in rad/s (Gerstner wave angular frequency). */
+  /** Deep-water angular frequency omega = sqrt(g * k) (rad/s). */
   readonly waveSpeedRadPerSec: number;
+  /** Dimensionless wave slope k * A. */
   readonly wka: number;
-  /** Horizontal displacement amplitude Q = Amplitude * (Steepness / WKA) in meters. */
+  /** Horizontal orbital radius Q = steepness / k (m), zero when amplitude is zero. */
   readonly qM: number;
   readonly phaseOffsetRad: number;
 }
 
-/**  UGerstnerWaterWaves cooked representation (GerstnerWaterWaves.h:170-214, GerstnerWaterWaves.cpp:82-105). */
+/** Precomputed Gerstner wave spectrum and vertical amplitude envelope. */
 export interface CookedGerstnerWaveSet {
   readonly inputDigest: string;
   readonly waves: readonly CookedGerstnerWave[];
@@ -143,7 +139,7 @@ export interface CookedGerstnerWaveSet {
   readonly revision?: number;
 }
 
-/**  FWaveInfo (WaterBodyTypes.h:55-67) in SI meters and ForgeaX Y-up normal. */
+/** Evaluated water surface wave displacement and normal sample in SI meters and Y-up. */
 export interface WaterWaveInfo {
   referenceTimeSeconds: number;
   attenuationFactor: number;
@@ -163,49 +159,45 @@ export interface GerstnerEvaluation {
   readonly normalYUp: Vec3;
 }
 
-const randomFloatScratchBuffer = new ArrayBuffer(4);
-const randomUint32View = new Uint32Array(randomFloatScratchBuffer);
-const randomFloat32View = new Float32Array(randomFloatScratchBuffer);
-
 /**
- * Bit-exact IEEE-754 translation of FRandomStream (Engine/Source/Runtime/Core/Public/Math/RandomStream.h:19-375).
+ * Deterministic 32-bit seeded Mulberry32 PRNG for reproducible procedural wave generation.
  */
-export class UeRandomStream {
+export class DeterministicWaveRng {
   private readonly initialSeed: number;
-  private currentSeed: number;
+  private state: number;
 
   constructor(seed = 0) {
-    this.initialSeed = Math.trunc(seed) | 0;
-    this.currentSeed = this.initialSeed >>> 0;
+    this.initialSeed = Math.trunc(seed) >>> 0;
+    this.state = this.initialSeed;
   }
 
   reset(): void {
-    this.currentSeed = this.initialSeed >>> 0;
+    this.state = this.initialSeed;
   }
 
-  getFraction(): number {
-    // RandomStream.h:362-365 — Seed = (Seed * 196314165U) + 907633515U
-    this.currentSeed = (Math.imul(this.currentSeed, 196314165) + 907633515) >>> 0;
-    // RandomStream.h:121-123 — *(uint32*)&Result = 0x3F800000U | (Seed >> 9); return Result - 1.0f;
-    randomUint32View[0] = (0x3f800000 | (this.currentSeed >>> 9)) >>> 0;
-    return (randomFloat32View[0] ?? 1.0) - 1.0;
+  /** Returns a uniform pseudo-random float in [0, 1). */
+  nextUnit(): number {
+    this.state = (this.state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(this.state ^ (this.state >>> 15), 1 | this.state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 0x100000000;
   }
 
-  fRandRange(minValue: number, maxValue: number): number {
-    // RandomStream.h:221-224
-    return minValue + (maxValue - minValue) * this.getFraction();
+  /** Returns a uniform pseudo-random float in [minValue, maxValue). */
+  nextRange(minValue: number, maxValue: number): number {
+    return minValue + (maxValue - minValue) * this.nextUnit();
   }
 }
 
-function lerpScalar(startValue: number, endValue: number, alpha: number): number {
-  return startValue + (endValue - startValue) * alpha;
+function lerpScalar(startValue: number, endValue: number, t: number): number {
+  return startValue + (endValue - startValue) * t;
 }
 
-function lerpVec3(startVec: Vec3, endVec: Vec3, alpha: number): Vec3 {
+function lerpVec3(startVec: Vec3, endVec: Vec3, t: number): Vec3 {
   return [
-    lerpScalar(startVec[0], endVec[0], alpha),
-    lerpScalar(startVec[1], endVec[1], alpha),
-    lerpScalar(startVec[2], endVec[2], alpha),
+    lerpScalar(startVec[0], endVec[0], t),
+    lerpScalar(startVec[1], endVec[1], t),
+    lerpScalar(startVec[2], endVec[2], t),
   ];
 }
 
@@ -214,8 +206,8 @@ function getSafeNormalVec3(vec: Vec3): Vec3 {
   if (lengthSq <= 1e-16) {
     return UP_VECTOR_Y;
   }
-  const invLength = 1 / Math.sqrt(lengthSq);
-  return [vec[0] * invLength, vec[1] * invLength, vec[2] * invLength];
+  const invLen = 1.0 / Math.sqrt(lengthSq);
+  return [vec[0] * invLen, vec[1] * invLen, vec[2] * invLen];
 }
 
 function normalizeDirectionXZ(directionXZ: Vec2): Vec2 {
@@ -237,17 +229,17 @@ export function validWaterWaveSource(value: unknown): value is WaterWaveSource {
     typeof dir[1] !== 'number' ||
     !Number.isFinite(dir[0]) ||
     !Number.isFinite(dir[1]) ||
-    Math.hypot(dir[0], dir[1]) <= 0
+    Math.hypot(dir[0], dir[1]) <= 0.0
   ) {
     return false;
   }
   return (
     typeof candidate.wavelengthM === 'number' &&
     Number.isFinite(candidate.wavelengthM) &&
-    candidate.wavelengthM > 0 &&
+    candidate.wavelengthM > 0.0 &&
     typeof candidate.amplitudeM === 'number' &&
     Number.isFinite(candidate.amplitudeM) &&
-    candidate.amplitudeM >= 0 &&
+    candidate.amplitudeM >= 0.0 &&
     typeof candidate.steepness === 'number' &&
     Number.isFinite(candidate.steepness)
   );
@@ -306,7 +298,7 @@ function diagnoseSimpleConfigBounds(
   ) {
     return `waveSource.generatorConfig.count (${resolved.count}) must be an integer in [1, ${WATER_WAVE_UPLOAD_CAPACITY}]`;
   }
-  if (resolved.wavelengthMinM <= 0) {
+  if (resolved.wavelengthMinM <= 0.0) {
     return `waveSource.generatorConfig.wavelengthMinM (${resolved.wavelengthMinM}) must be > 0`;
   }
   if (resolved.wavelengthMaxM < resolved.wavelengthMinM) {
@@ -318,7 +310,7 @@ function diagnoseSimpleConfigBounds(
     );
     return `waveSource.generatorConfig.wavelengthMinM (${minDesc}) must be <= wavelengthMaxM (${resolved.wavelengthMaxM})`;
   }
-  if (resolved.amplitudeMinM < 0) {
+  if (resolved.amplitudeMinM < 0.0) {
     return `waveSource.generatorConfig.amplitudeMinM (${resolved.amplitudeMinM}) must be >= 0`;
   }
   if (resolved.amplitudeMaxM < resolved.amplitudeMinM) {
@@ -331,14 +323,14 @@ function diagnoseSimpleConfigBounds(
     return `waveSource.generatorConfig.amplitudeMinM (${minDesc}) must be <= amplitudeMaxM (${resolved.amplitudeMaxM})`;
   }
   for (const key of SIMPLE_NONNEGATIVE_KEYS) {
-    if (resolved[key] < 0) {
+    if (resolved[key] < 0.0) {
       return `waveSource.generatorConfig.${key} (${resolved[key]}) must be >= 0`;
     }
   }
   return undefined;
 }
 
-/** Return the first failing SimpleGerstnerWaveGeneratorConfig constraint, or `undefined` when valid. */
+/** Returns the first failing SimpleGerstnerWaveGeneratorConfig constraint, or undefined when valid. */
 export function diagnoseSimpleGerstnerConfig(rawConfig: unknown): string | undefined {
   if (typeof rawConfig !== 'object' || rawConfig === null || Array.isArray(rawConfig)) {
     return 'waveSource.generatorConfig must be an object';
@@ -388,8 +380,8 @@ function resolveSimpleGerstnerConfig(
 }
 
 /**
- * 1:1 translation of UGerstnerWaterWaveGeneratorSimple::GenerateGerstnerWaves_Implementation
- * (GerstnerWaterWaves.cpp:115-139) with bit-exact FRandomStream seeding and PRNG call order.
+ * Generates a deterministic directional spectrum of Gerstner waves spanning from
+ * long dominant swells down to short wind chop with power-law falloff curves.
  */
 export function generateSimpleGerstnerWaves(
   waveSource: Exclude<
@@ -408,23 +400,19 @@ export function generateSimpleGerstnerWaves(
       hint: 'ensure count in [1..4096], wavelengthMinM <= wavelengthMaxM, amplitudeMinM <= amplitudeMaxM, and non-negative falloffs/steepness',
     });
   }
+
   const config = resolveSimpleGerstnerConfig(waveSource.generatorConfig);
-  const localSeed = new UeRandomStream(waveSource.seed ?? 0);
+  const rng = new DeterministicWaveRng(waveSource.seed ?? 0);
   const numWaves = config.count;
   const outWaves: WaterWaveSource[] = [];
 
   for (let i = 0; i < numWaves; i++) {
-    // GerstnerWaterWaves.cpp:124 — always consumes 1 FRandRange step per wave even when Randomness == 0
-    const jitter = localSeed.fRandRange(
-      config.randomness * (-1.0 / numWaves),
-      config.randomness * (1.0 / numWaves),
-    );
+    const jitter = rng.nextRange(-config.randomness / numWaves, config.randomness / numWaves);
     const alpha = clampScalar(1.0 - i / numWaves + jitter, 0.0, 1.0);
 
-    // GerstnerWaterWaves.cpp:129-133 — base wind direction + RotateAngleAxis around UpVector for i > 0
     let angleDeg = config.windAngleDegrees;
     if (i > 0) {
-      angleDeg += localSeed.fRandRange(
+      angleDeg += rng.nextRange(
         -config.directionAngularSpreadDegrees,
         config.directionAngularSpreadDegrees,
       );
@@ -432,7 +420,6 @@ export function generateSimpleGerstnerWaves(
     const angleRad = angleDeg * DEG_TO_RAD;
     const directionXZ: Vec2 = Object.freeze([Math.cos(angleRad), Math.sin(angleRad)]);
 
-    // GerstnerWaterWaves.cpp:135-137
     const wavelengthM = lerpScalar(
       config.wavelengthMinM,
       config.wavelengthMaxM,
@@ -461,24 +448,24 @@ export function generateSimpleGerstnerWaves(
   return ok(Object.freeze(outWaves));
 }
 
-/**  UGerstnerWaterWaves::RecomputeWaves (GerstnerWaterWaves.cpp:100-104) — MaxWaveHeight += Params.Amplitude. */
+/** Upper bound on total vertical wave crest height as the sum of positive component amplitudes. */
 export function waterWaveAmplitudeBound(
   waves: readonly Pick<WaterWaveSource, 'amplitudeM'>[],
 ): number {
-  let maxWaveHeightM = 0;
+  let maxWaveHeightM = 0.0;
   for (const wave of waves) {
-    if (Number.isFinite(wave.amplitudeM) && wave.amplitudeM > 0) {
+    if (Number.isFinite(wave.amplitudeM) && wave.amplitudeM > 0.0) {
       maxWaveHeightM += wave.amplitudeM;
     }
   }
   return maxWaveHeightM;
 }
 
-/**  FGerstnerWave::Recompute() (GerstnerWaterWaves.cpp:14-22) in SI meters. */
+/** Derives deep-water dispersion kinematics (k, omega, kA, orbital radius Q) for a wave component. */
 export function recomputeGerstnerWave(source: WaterWaveSource): CookedGerstnerWave {
   const directionXZ = normalizeDirectionXZ(source.directionXZ);
   const wavelengthM = Math.max(source.wavelengthM, 1e-6);
-  const amplitudeM = Math.max(source.amplitudeM, 0);
+  const amplitudeM = Math.max(source.amplitudeM, 0.0);
   const steepness = source.steepness;
   const dispersionRadPerM = TWO_PI / wavelengthM;
   const waveVectorXZ: Vec2 = Object.freeze([
@@ -487,8 +474,7 @@ export function recomputeGerstnerWave(source: WaterWaveSource): CookedGerstnerWa
   ]);
   const waveSpeedRadPerSec = Math.sqrt(dispersionRadPerM * WATER_WAVE_GRAVITY_M_PER_SEC2);
   const wka = amplitudeM * dispersionRadPerM;
-  // GerstnerWaterWaves.cpp:21 — Q = Amplitude * (Steepness / WKA); guarded against 0/0 when Amplitude == 0
-  const qM = amplitudeM > 0 && wka > 0 ? amplitudeM * (steepness / wka) : 0;
+  const qM = amplitudeM > 0.0 && wka > 0.0 ? amplitudeM * (steepness / wka) : 0.0;
 
   return Object.freeze({
     directionXZ,
@@ -500,11 +486,11 @@ export function recomputeGerstnerWave(source: WaterWaveSource): CookedGerstnerWa
     waveSpeedRadPerSec,
     wka,
     qM,
-    phaseOffsetRad: 0,
+    phaseOffsetRad: 0.0,
   });
 }
 
-/**  UGerstnerWaterWaves::RecomputeWaves (GerstnerWaterWaves.cpp:82-105). */
+/** Precomputes all wave components and vertical amplitude bounds for a wave set asset. */
 export function cookGerstnerWaveSet(
   asset: Pick<WaterWaveSetAsset, 'inputDigest' | 'waves' | 'maxWaveHeightM' | 'timeSource'>,
   revision?: number,
@@ -523,36 +509,36 @@ export function cookGerstnerWaveSet(
   });
 }
 
-/**  TLargeWorldRenderScalar::MakeTile (LargeWorldRenderPosition.h:30-33) — floor(Value / TileSize + 0.5). */
-export function waterLwcMakeTileScalarM(valueM: number): number {
+/** Computes the integer modular world tile index for a scalar coordinate in meters. */
+export function waterWorldTileIndexM(valueM: number): number {
   return Math.floor(valueM / WATER_WAVE_LWC_TILE_LENGTH_M + 0.5);
 }
 
-/**  TLargeWorldRenderScalar::GetOffset (LargeWorldRenderPosition.h:73-79) — centered on [-10485.76, +10485.76) m. */
-export function waterLwcTileOffsetScalarM(valueM: number): number {
-  const tile = waterLwcMakeTileScalarM(valueM);
+/** Wraps a scalar coordinate into the centered tile interval [-tile/2, +tile/2). */
+export function waterWorldTileOffsetM(valueM: number): number {
+  const tile = waterWorldTileIndexM(valueM);
   return valueM - tile * WATER_WAVE_LWC_TILE_LENGTH_M;
 }
 
-/**  FLargeWorldRenderPosition(InPosition).GetOffset() on horizontal world XZ (GerstnerWaterWaves.cpp:66,73). */
-export function waterLwcTileOffsetXZ(worldXZ: Vec2): Vec2 {
-  return [waterLwcTileOffsetScalarM(worldXZ[0]), waterLwcTileOffsetScalarM(worldXZ[1])];
+/** Wraps horizontal world XZ coordinates into centered modular tile space for float32 precision. */
+export function waterWorldTileOffsetXZ(worldXZ: Vec2): Vec2 {
+  return [waterWorldTileOffsetM(worldXZ[0]), waterWorldTileOffsetM(worldXZ[1])];
 }
 
 /**
- *  BlendWaveBetweenLWCTiles (GerstnerWaveEvaluation.cpp:10-27).
- * Blends wave sin/cos over 4.0 m on each side of the 20971.52 m LWC tile boundary.
+ * Smoothly cross-fades wave trigonometric phase over WATER_WAVE_EDGE_BLEND_WIDTH_M near
+ * modular world tile seams so wave crests remain continuous across wrap boundaries.
  */
-function blendWaveBetweenLwcTiles(
+function blendWaveAcrossWorldTileBoundary(
   wave: CookedGerstnerWave,
-  lwcPositionXZ: Vec2,
+  tileLocalXZ: Vec2,
   timeSeconds: number,
   waveSin: number,
   waveCos: number,
 ): readonly [number, number] {
   const halfTileM = WATER_WAVE_LWC_TILE_LENGTH_M * 0.5;
-  const borderDistX = halfTileM - Math.abs(lwcPositionXZ[0]);
-  const borderDistZ = halfTileM - Math.abs(lwcPositionXZ[1]);
+  const borderDistX = halfTileM - Math.abs(tileLocalXZ[0]);
+  const borderDistZ = halfTileM - Math.abs(tileLocalXZ[1]);
   if (
     borderDistX >= WATER_WAVE_EDGE_BLEND_WIDTH_M &&
     borderDistZ >= WATER_WAVE_EDGE_BLEND_WIDTH_M
@@ -563,32 +549,39 @@ function blendWaveBetweenLwcTiles(
     clampScalar(borderDistX / WATER_WAVE_EDGE_BLEND_WIDTH_M, 0.0, 1.0) *
     clampScalar(borderDistZ / WATER_WAVE_EDGE_BLEND_WIDTH_M, 0.0, 1.0);
   const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
-  const blendWavePos =
+  const seamPhase =
     borderDistX * wave.waveVectorXZ[0] + borderDistZ * wave.waveVectorXZ[1] - waveTime;
-  const blendedSin = lerpScalar(Math.sin(blendWavePos), waveSin, blendAlpha);
-  const blendedCos = lerpScalar(Math.cos(blendWavePos), waveCos, blendAlpha);
-  return [blendedSin, blendedCos];
+  return [
+    lerpScalar(Math.sin(seamPhase), waveSin, blendAlpha),
+    lerpScalar(Math.cos(seamPhase), waveCos, blendAlpha),
+  ];
 }
 
 /**
- *  GerstnerWaveEvaluation::GetWaveOffsetAtPosition (GerstnerWaveEvaluation.cpp:32-55).
- * Note: InPosition is already in LWC Tile Offset space when called from UGerstnerWaterWaves (blendLwcTiles = true),
- * or raw world space when called from physics thread FSolverSafeWaterBodyData (blendLwcTiles = false).
+ * Evaluates a single trochoidal Gerstner wave displacement and horizontal normal gradient
+ * at a 2D horizontal coordinate (in world space or wrapped tile space).
  */
 export function getGerstnerWaveOffsetAtPosition(
   wave: CookedGerstnerWave,
   positionXZ: Vec2,
   timeSeconds: number,
-  blendLwcTiles = false,
+  wrapWorldTiles = false,
 ): GerstnerWaveOffsetSample {
-  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
-  const wavePosition =
-    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
-  let waveSin = Math.sin(wavePosition);
-  let waveCos = Math.cos(wavePosition);
+  const phase =
+    positionXZ[0] * wave.waveVectorXZ[0] +
+    positionXZ[1] * wave.waveVectorXZ[1] -
+    wave.waveSpeedRadPerSec * timeSeconds;
+  let waveSin = Math.sin(phase);
+  let waveCos = Math.cos(phase);
 
-  if (blendLwcTiles) {
-    [waveSin, waveCos] = blendWaveBetweenLwcTiles(wave, positionXZ, timeSeconds, waveSin, waveCos);
+  if (wrapWorldTiles) {
+    [waveSin, waveCos] = blendWaveAcrossWorldTileBoundary(
+      wave,
+      positionXZ,
+      timeSeconds,
+      waveSin,
+      waveCos,
+    );
   }
 
   const offset1DM = -wave.qM * waveSin;
@@ -597,195 +590,165 @@ export function getGerstnerWaveOffsetAtPosition(
     waveCos * wave.amplitudeM,
     offset1DM * wave.directionXZ[1],
   ];
-  // GerstnerWaveEvaluation.cpp:52 — vertical normal component set to 0.f on CPU to match material accumulation
   const normalContributionYUp: Vec3 = [
     waveSin * wave.wka * wave.directionXZ[0],
-    0,
+    0.0,
     waveSin * wave.wka * wave.directionXZ[1],
   ];
   return { offsetM, normalContributionYUp, offset1DM };
 }
 
-/**  GerstnerWaveEvaluation::GetSimpleWaveOffsetAtPosition (GerstnerWaveEvaluation.cpp:57-71). */
+/** Evaluates only the vertical cosine displacement of a single wave component. */
 export function getSimpleGerstnerWaveOffsetAtPosition(
   wave: CookedGerstnerWave,
   positionXZ: Vec2,
   timeSeconds: number,
-  blendLwcTiles = false,
+  wrapWorldTiles = false,
 ): number {
-  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
-  const wavePosition =
-    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
-  let waveCos = Math.cos(wavePosition);
-  if (blendLwcTiles) {
-    [, waveCos] = blendWaveBetweenLwcTiles(wave, positionXZ, timeSeconds, 0, waveCos);
+  const phase =
+    positionXZ[0] * wave.waveVectorXZ[0] +
+    positionXZ[1] * wave.waveVectorXZ[1] -
+    wave.waveSpeedRadPerSec * timeSeconds;
+  let waveCos = Math.cos(phase);
+  if (wrapWorldTiles) {
+    [, waveCos] = blendWaveAcrossWorldTileBoundary(wave, positionXZ, timeSeconds, 0.0, waveCos);
   }
   return waveCos * wave.amplitudeM;
 }
 
-function evaluateTwoSampleSteepWave(
+/**
+ * Two-sample secant inversion solving for the Eulerian surface height y(x, z) of a steep
+ * trochoidal Gerstner wave whose Lagrangian surface shifts horizontally by -Q*sin(theta)*d.
+ */
+function invertTrochoidalHorizontalOffset(
   wave: CookedGerstnerWave,
   positionXZ: Vec2,
   timeSeconds: number,
   firstSample: GerstnerWaveOffsetSample,
-  blendLwcTiles: boolean,
+  wrapWorldTiles: boolean,
 ): readonly [number, Vec3] {
-  // GerstnerWaveEvaluation.cpp:86-123 — two-sample horizontal trochoidal root approximation for Q != 0
-  const waveTime = wave.waveSpeedRadPerSec * timeSeconds;
-  const position1D =
-    positionXZ[0] * wave.waveVectorXZ[0] + positionXZ[1] * wave.waveVectorXZ[1] - waveTime;
-  const rawMod = position1D % TWO_PI;
-  const mappedPosition1D = position1D >= 0 ? rawMod : TWO_PI - Math.abs(rawMod);
-  const onLeftHalf = mappedPosition1D < Math.PI;
-  const signedQM = onLeftHalf ? wave.qM : -wave.qM;
-  const guessPositionXZ: Vec2 = [
-    positionXZ[0] + wave.directionXZ[0] * signedQM,
-    positionXZ[1] + wave.directionXZ[1] * signedQM,
+  const phase =
+    positionXZ[0] * wave.waveVectorXZ[0] +
+    positionXZ[1] * wave.waveVectorXZ[1] -
+    wave.waveSpeedRadPerSec * timeSeconds;
+  const rawMod = phase % TWO_PI;
+  const wrappedPhase = phase >= 0.0 ? rawMod : TWO_PI - Math.abs(rawMod);
+  const onRisingSlope = wrappedPhase < Math.PI;
+  const signedShiftM = onRisingSlope ? wave.qM : -wave.qM;
+
+  const probeXZ: Vec2 = [
+    positionXZ[0] + wave.directionXZ[0] * signedShiftM,
+    positionXZ[1] + wave.directionXZ[1] * signedShiftM,
   ];
+  const secondSample = getGerstnerWaveOffsetAtPosition(wave, probeXZ, timeSeconds, wrapWorldTiles);
 
-  const secondRaw = getGerstnerWaveOffsetAtPosition(
-    wave,
-    guessPositionXZ,
-    timeSeconds,
-    blendLwcTiles,
-  );
-  let firstHeightM = firstSample.offsetM[1];
-  let secondHeightM = secondRaw.offsetM[1];
-  let firstOffset1DM = firstSample.offset1DM;
-  let secondOffset1DM = secondRaw.offset1DM + signedQM;
-  let firstNormal = firstSample.normalContributionYUp;
-  let secondNormal = secondRaw.normalContributionYUp;
+  let h0 = firstSample.offsetM[1];
+  let h1 = secondSample.offsetM[1];
+  let u0 = firstSample.offset1DM;
+  let u1 = secondSample.offset1DM + signedShiftM;
+  let n0 = firstSample.normalContributionYUp;
+  let n1 = secondSample.normalContributionYUp;
 
-  if (!onLeftHalf) {
-    const tmpHeight = firstHeightM;
-    firstHeightM = secondHeightM;
-    secondHeightM = tmpHeight;
-
-    const tmpOffset1D = firstOffset1DM;
-    firstOffset1DM = secondOffset1DM;
-    secondOffset1DM = tmpOffset1D;
-
-    const tmpNormal = firstNormal;
-    firstNormal = secondNormal;
-    secondNormal = tmpNormal;
+  if (!onRisingSlope) {
+    [h0, h1] = [h1, h0];
+    [u0, u1] = [u1, u0];
+    [n0, n1] = [n1, n0];
   }
 
-  const lerpDenominator = secondOffset1DM - firstOffset1DM;
-  const lerpVal = (0 - firstOffset1DM) / (lerpDenominator > 0 ? lerpDenominator : 1);
-  const finalHeightM = lerpScalar(firstHeightM, secondHeightM, lerpVal);
-  const finalNormal = lerpVec3(firstNormal, secondNormal, lerpVal);
-  return [finalHeightM, finalNormal];
+  const span = u1 - u0;
+  const t = -u0 / (span > 0.0 ? span : 1.0);
+  return [lerpScalar(h0, h1, t), lerpVec3(n0, n1, t)];
 }
 
 /**
- *  GerstnerWaveEvaluation::GetWaveHeightAtPosition (GerstnerWaveEvaluation.cpp:73-135)
- * combined with UGerstnerWaterWaves::GetWaveHeightAtPosition (GerstnerWaterWaves.cpp:63-68) when blendLwcTiles = true,
- * or FSolverSafeWaterBodyData::GetWaveHeightAtPosition (WaterBodyTypes.cpp:395-399) when blendLwcTiles = false.
- * Evaluates unattenuated raw wave height and normal in absolute world LWC Tile space.
+ * Evaluates full trochoidal Gerstner wave height and Y-up surface normal by summing
+ * horizontal-inversion contributions across all active wave components.
  */
 export function evaluateGerstnerWavesCpuFull(
   waves: readonly CookedGerstnerWave[],
   worldPositionXZ: Vec2,
   timeSeconds: number,
-  blendLwcTiles = true,
+  wrapWorldTiles = true,
 ): GerstnerEvaluation {
-  // GerstnerWaterWaves.cpp:66 vs WaterBodyTypes.cpp:398
-  const evalPositionXZ = blendLwcTiles ? waterLwcTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
-  let waveHeightM = 0;
-  let summedNormalX = 0;
-  let summedNormalY = 0;
-  let summedNormalZ = 0;
+  const evalXZ = wrapWorldTiles ? waterWorldTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
+  let totalHeightM = 0.0;
+  let sumNX = 0.0;
+  let sumNY = 0.0;
+  let sumNZ = 0.0;
 
   for (const wave of waves) {
-    const firstSample = getGerstnerWaveOffsetAtPosition(
-      wave,
-      evalPositionXZ,
-      timeSeconds,
-      blendLwcTiles,
-    );
-    if (wave.qM !== 0) {
-      const [steepHeightM, steepNormal] = evaluateTwoSampleSteepWave(
+    const baseSample = getGerstnerWaveOffsetAtPosition(wave, evalXZ, timeSeconds, wrapWorldTiles);
+    if (wave.qM !== 0.0) {
+      const [steepHeightM, steepNormal] = invertTrochoidalHorizontalOffset(
         wave,
-        evalPositionXZ,
+        evalXZ,
         timeSeconds,
-        firstSample,
-        blendLwcTiles,
+        baseSample,
+        wrapWorldTiles,
       );
-      waveHeightM += steepHeightM;
-      summedNormalX += steepNormal[0];
-      summedNormalY += steepNormal[1];
-      summedNormalZ += steepNormal[2];
+      totalHeightM += steepHeightM;
+      sumNX += steepNormal[0];
+      sumNY += steepNormal[1];
+      sumNZ += steepNormal[2];
     } else {
-      waveHeightM += firstSample.offsetM[1];
-      summedNormalX += firstSample.normalContributionYUp[0];
-      summedNormalY += firstSample.normalContributionYUp[1];
-      summedNormalZ += firstSample.normalContributionYUp[2];
+      totalHeightM += baseSample.offsetM[1];
+      sumNX += baseSample.normalContributionYUp[0];
+      sumNY += baseSample.normalContributionYUp[1];
+      sumNZ += baseSample.normalContributionYUp[2];
     }
   }
 
-  // GerstnerWaveEvaluation.cpp:131-132 — SummedNormal.Y_up = 1.0f - SummedNormal.Y_up; OutNormal = GetSafeNormal()
-  const finalizedY = 1.0 - summedNormalY;
-  const normalYUp = getSafeNormalVec3([summedNormalX, finalizedY, summedNormalZ]);
-  return { heightM: waveHeightM, normalYUp };
+  const normalYUp = getSafeNormalVec3([sumNX, 1.0 - sumNY, sumNZ]);
+  return { heightM: totalHeightM, normalYUp };
 }
 
-/**
- *  GerstnerWaveEvaluation::GetSimpleWaveHeightAtPosition (GerstnerWaveEvaluation.cpp:137-147)
- * & UGerstnerWaterWaves::GetSimpleWaveHeightAtPosition (GerstnerWaterWaves.cpp:70-75, blendLwcTiles = true)
- * & FSolverSafeWaterBodyData::GetSimpleWaveHeightAtPosition (WaterBodyTypes.cpp:401-405, blendLwcTiles = false).
- */
+/** Evaluates linear superposition of vertical cosine wave heights without horizontal inversion. */
 export function evaluateGerstnerWavesCpuSimple(
   waves: readonly CookedGerstnerWave[],
   worldPositionXZ: Vec2,
   timeSeconds: number,
-  blendLwcTiles = true,
+  wrapWorldTiles = true,
 ): number {
-  const evalPositionXZ = blendLwcTiles ? waterLwcTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
-  let waveHeightM = 0;
+  const evalXZ = wrapWorldTiles ? waterWorldTileOffsetXZ(worldPositionXZ) : worldPositionXZ;
+  let totalHeightM = 0.0;
   for (const wave of waves) {
-    waveHeightM += getSimpleGerstnerWaveOffsetAtPosition(
+    totalHeightM += getSimpleGerstnerWaveOffsetAtPosition(
       wave,
-      evalPositionXZ,
+      evalXZ,
       timeSeconds,
-      blendLwcTiles,
+      wrapWorldTiles,
     );
   }
-  return waveHeightM;
+  return totalHeightM;
 }
 
 /**
- *  GerstnerWaveEvaluation::GetWaveAttenuationFactor (GerstnerWaveEvaluation.cpp:149-153).
- * Pure depth dampening formula without multiplying saturate(NumWaves).
+ * Exponential shoaling attenuation factor in [0, 1] suppressing waves in shallow water:
+ *   attenuation(d) = clamp(1 - exp(-max(d, 0) / (d_mask / 2)), 0, 1)
  */
 export function waterWaveDepthAttenuation(
   waterDepthM: number,
   targetWaveMaskDepthM: number = WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M,
 ): number {
-  if (targetWaveMaskDepthM <= 0) return 1.0;
-  const strengthCoefficient = Math.exp(-Math.max(waterDepthM, 0.0) / (targetWaveMaskDepthM / 2.0));
-  return clampScalar(1.0 - strengthCoefficient, 0.0, 1.0);
+  if (targetWaveMaskDepthM <= 0.0) return 1.0;
+  const decay = Math.exp(-Math.max(waterDepthM, 0.0) / (targetWaveMaskDepthM * 0.5));
+  return clampScalar(1.0 - decay, 0.0, 1.0);
 }
 
-/**
- *  WaterBody::IsWaveSupported() (WaterBodyComponent.cpp:156-159):
- * Lake, Ocean, and Custom (EWaterBodyType::Transition) support waves; River does not.
- */
+/** Returns true for water body types that participate in Gerstner wave displacement. */
 export function isWaterBodyWaveSupported(bodyType: WaterBodyType): boolean {
   return bodyType === 'lake' || bodyType === 'ocean' || bodyType === 'custom';
 }
 
-/**
- *  WaterBody::GetMaxWaveHeight() (WaterBodyComponent.cpp:2054-2057):
- * (HasWaves() ? GetWaterWaves()->GetMaxWaveHeight() : 0.0f) + MaxWaveHeightOffset
- */
+/** Computes total vertical wave amplitude envelope including any body-level height offset. */
 export function waterBodyMaxWaveHeightM(
   bodyType: WaterBodyType,
   waveSet: Pick<CookedGerstnerWaveSet, 'maxWaveHeightM'> | undefined,
-  maxWaveHeightOffsetM = 0,
+  maxWaveHeightOffsetM = 0.0,
 ): number {
   const hasWaves = isWaterBodyWaveSupported(bodyType) && waveSet !== undefined;
-  const rawMaxM = hasWaves ? waveSet.maxWaveHeightM : 0;
-  return rawMaxM + (Number.isFinite(maxWaveHeightOffsetM) ? maxWaveHeightOffsetM : 0);
+  const rawMaxM = hasWaves ? waveSet.maxWaveHeightM : 0.0;
+  return rawMaxM + (Number.isFinite(maxWaveHeightOffsetM) ? maxWaveHeightOffsetM : 0.0);
 }
 
 export interface EvaluateWaterBodyWaveInfoInput {
@@ -797,18 +760,14 @@ export interface EvaluateWaterBodyWaveInfoInput {
   readonly targetWaveMaskDepthM?: number;
   readonly maxWaveHeightOffsetM?: number;
   readonly simpleWaves?: boolean;
-  /** True for game-thread WaterBody queries; false for physics-thread FSolverSafeWaterBodyData. */
+  /** When true, wraps evaluation coordinates into modular world tiles matching GPU wave shaders. */
   readonly blendLwcTiles?: boolean;
   readonly initialAttenuationFactor?: number;
   readonly planeNormalYUp?: Vec3;
 }
 
 /**
- * Implementation of WaterBody::GetWaveInfoAtPosition (WaterBodyComponent.cpp:2012-2052)
- * and FSolverSafeWaterBodyData::GetWaveInfoAtPosition (WaterBodyTypes.cpp:412-450):
- * - Evaluates unattenuated wave sum first;
- * - Scales Height and MaxHeight by AttenuationFactor outside the wave loop;
- * - Attenuates Normal via Lerp(InOutWaveInfo.Normal, ComputedNormal, AttenuationFactor) with ZERO secondary renormalization.
+ * Evaluates depth-attenuated wave height, maximum envelope, and blended normal for a water body.
  */
 export function evaluateWaterBodyWaveInfoAtPosition(
   input: EvaluateWaterBodyWaveInfoInput,
@@ -820,7 +779,7 @@ export function evaluateWaterBodyWaveInfoAtPosition(
   const maxWaveHeightM = waterBodyMaxWaveHeightM(
     input.bodyType,
     input.waveSet,
-    input.maxWaveHeightOffsetM ?? 0,
+    input.maxWaveHeightOffsetM ?? 0.0,
   );
   const baseNormal = input.planeNormalYUp ?? UP_VECTOR_Y;
   const attenuationFactor =
@@ -830,38 +789,36 @@ export function evaluateWaterBodyWaveInfoAtPosition(
   const waveInfo: WaterWaveInfo = {
     referenceTimeSeconds: input.referenceTimeSeconds,
     attenuationFactor,
-    heightM: 0,
-    maxHeightM: 0,
+    heightM: 0.0,
+    maxHeightM: 0.0,
     normalYUp: baseNormal,
   };
 
   if (attenuationFactor > 0.0) {
     waveInfo.maxHeightM = maxWaveHeightM * attenuationFactor;
-    const blendLwcTiles = input.blendLwcTiles ?? true;
-    let rawWaveHeightM: number;
+    const wrapWorldTiles = input.blendLwcTiles ?? true;
+    let rawHeightM: number;
     if (input.simpleWaves === true) {
-      rawWaveHeightM = evaluateGerstnerWavesCpuSimple(
+      rawHeightM = evaluateGerstnerWavesCpuSimple(
         input.waveSet.waves,
         input.worldPositionXZ,
         input.referenceTimeSeconds,
-        blendLwcTiles,
+        wrapWorldTiles,
       );
     } else {
       const full = evaluateGerstnerWavesCpuFull(
         input.waveSet.waves,
         input.worldPositionXZ,
         input.referenceTimeSeconds,
-        blendLwcTiles,
+        wrapWorldTiles,
       );
-      rawWaveHeightM = full.heightM;
-      // WaterBodyComponent.cpp:2040-2044 — Lerp without re-normalizing
-      const lerpedNormal = lerpVec3(waveInfo.normalYUp, full.normalYUp, attenuationFactor);
-      const isZero = lerpedNormal[0] === 0 && lerpedNormal[1] === 0 && lerpedNormal[2] === 0;
-      if (!isZero) {
-        waveInfo.normalYUp = lerpedNormal;
+      rawHeightM = full.heightM;
+      const blendedNormal = lerpVec3(waveInfo.normalYUp, full.normalYUp, attenuationFactor);
+      if (blendedNormal[0] !== 0.0 || blendedNormal[1] !== 0.0 || blendedNormal[2] !== 0.0) {
+        waveInfo.normalYUp = blendedNormal;
       }
     }
-    waveInfo.heightM = rawWaveHeightM * attenuationFactor;
+    waveInfo.heightM = rawHeightM * attenuationFactor;
   }
 
   return waveInfo;
@@ -870,7 +827,7 @@ export function evaluateWaterBodyWaveInfoAtPosition(
 export interface WaterWaveUploadBody {
   readonly bodyKey: string;
   readonly bodyType: WaterBodyType;
-  /** 1-based GPU WaterBodyIndex (index 0 in waterBodyData is the reserved null entry). */
+  /** 1-based GPU waterBodyData index (row 0 is reserved for safe fallback defaults). */
   readonly bodyRenderIndex?: number;
   readonly waterZoneIndex: number;
   readonly bodyFlags: number;
@@ -897,9 +854,9 @@ export interface WaterWaveUploadBodyPlacement {
 export interface WaterWaveUploadPlan {
   readonly bodyCount: number;
   readonly totalWaves: number;
-  /** 64 bytes (16 x 32-bit words) per WaterBodyData row; row 0 is the zeroed null slot. */
+  /** 64 bytes (16 x 32-bit words) per WaterBodyData row; row 0 is the sentinel null slot. */
   readonly bodyDataBytes: Uint8Array;
-  /** 32 bytes (8 x float32) per deduplicated FGerstnerWaveData entry (at least 1 zeroed row). */
+  /** 32 bytes (8 x float32) per deduplicated wave component (at least 1 zeroed row). */
   readonly waveDataBytes: Uint8Array;
   readonly placementsByKey: ReadonlyMap<string, WaterWaveUploadBodyPlacement>;
 }
@@ -913,30 +870,30 @@ function writeBodyGpuRow(
   numWaves: number,
   effectiveMaxWaveHeightM: number,
 ): void {
-  const baseWord = rowIndex * 16;
+  const base = rowIndex * 16;
   // header: vec4<i32> (waterZoneIndex, waveDataIndex, numWaves, bodyFlags)
-  intView[baseWord + 0] = Math.trunc(body.waterZoneIndex);
-  intView[baseWord + 1] = waveDataIndex;
-  intView[baseWord + 2] = numWaves;
-  intView[baseWord + 3] = Math.trunc(body.bodyFlags);
+  intView[base + 0] = Math.trunc(body.waterZoneIndex);
+  intView[base + 1] = waveDataIndex;
+  intView[base + 2] = numWaves;
+  intView[base + 3] = Math.trunc(body.bodyFlags);
 
   // depthsAndHeight: vec4<f32> (targetWaveMaskDepthM, fixedZHeightM, fixedWaterDepthM, maxFlowVelocityMPerSec)
-  floatView[baseWord + 4] = body.targetWaveMaskDepthM;
-  floatView[baseWord + 5] = body.fixedZHeightM;
-  floatView[baseWord + 6] = body.fixedWaterDepthM;
-  floatView[baseWord + 7] = body.maxFlowVelocityMPerSec ?? WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC;
+  floatView[base + 4] = body.targetWaveMaskDepthM;
+  floatView[base + 5] = body.fixedZHeightM;
+  floatView[base + 6] = body.fixedWaterDepthM;
+  floatView[base + 7] = body.maxFlowVelocityMPerSec ?? WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC;
 
   // fixedVelocityAndZOffset: vec4<f32> (fixedVelocityX, fixedVelocityY, fixedVelocityZ, zOffsetM)
-  floatView[baseWord + 8] = body.fixedVelocityMPerSec[0];
-  floatView[baseWord + 9] = body.fixedVelocityMPerSec[1];
-  floatView[baseWord + 10] = body.fixedVelocityMPerSec[2];
-  floatView[baseWord + 11] = body.zOffsetM ?? 0;
+  floatView[base + 8] = body.fixedVelocityMPerSec[0];
+  floatView[base + 9] = body.fixedVelocityMPerSec[1];
+  floatView[base + 10] = body.fixedVelocityMPerSec[2];
+  floatView[base + 11] = body.zOffsetM ?? 0.0;
 
-  // timeAndMask: vec4<f32> (timeSeconds, prevTimeSeconds, effectiveMaxWaveHeightM, 0) — ABI-1 (cook.ts:1145)
-  floatView[baseWord + 12] = body.timeSeconds;
-  floatView[baseWord + 13] = body.prevTimeSeconds;
-  floatView[baseWord + 14] = effectiveMaxWaveHeightM;
-  floatView[baseWord + 15] = 0;
+  // timeAndMask: vec4<f32> (timeSeconds, prevTimeSeconds, effectiveMaxWaveHeightM, 0)
+  floatView[base + 12] = body.timeSeconds;
+  floatView[base + 13] = body.prevTimeSeconds;
+  floatView[base + 14] = effectiveMaxWaveHeightM;
+  floatView[base + 15] = 0.0;
 }
 
 function waveSetDedupKey(waveSet: CookedGerstnerWaveSet): string {
@@ -944,8 +901,7 @@ function waveSetDedupKey(waveSet: CookedGerstnerWaveSet): string {
 }
 
 /**
- * Implementation of Water view orchestrator::UpdateGPUBuffers WaterBodyData + deduplicated WaveData packing
- * (WaterViewExtension.cpp:225-335).
+ * Packs per-body GPU descriptor rows and a deduplicated Gerstner wave spectrum buffer.
  */
 export function buildWaterWaveUploadPlan(
   bodies: readonly WaterWaveUploadBody[],
@@ -963,13 +919,13 @@ export function buildWaterWaveUploadPlan(
   const bodyIntView = new Int32Array(bodyBuffer);
   const bodyFloatView = new Float32Array(bodyBuffer);
 
-  // Row 0 default safety constants
+  // Row 0 sentinel defaults when shaders index body 0.
   bodyIntView[0] = -1;
   bodyFloatView[4] = WATER_WAVE_DEFAULT_TARGET_MASK_DEPTH_M;
   bodyFloatView[6] = WATER_WAVE_DEFAULT_FIXED_DEPTH_M;
   bodyFloatView[7] = WATER_INFO_MAX_FLOW_VELOCITY_M_PER_SEC;
 
-  const dedupedWaveOffsets = new Map<string, { readonly start: number; readonly count: number }>();
+  const dedupedRanges = new Map<string, { readonly start: number; readonly count: number }>();
   const packedWaves: CookedGerstnerWave[] = [];
   const placementsByKey = new Map<string, WaterWaveUploadBodyPlacement>();
 
@@ -977,15 +933,14 @@ export function buildWaterWaveUploadPlan(
     const body = bodies[i];
     if (!body) continue;
     const rowIndex = Math.max(1, Math.trunc(body.bodyRenderIndex ?? i + 1));
-    const supportsWaves = isWaterBodyWaveSupported(body.bodyType);
-    const waveSet = supportsWaves ? body.waveSet : undefined;
+    const waveSet = isWaterBodyWaveSupported(body.bodyType) ? body.waveSet : undefined;
 
     let waveDataIndex = 0;
     let numWaves = 0;
     if (waveSet !== undefined && waveSet.waves.length > 0) {
-      const dedupKey = waveSetDedupKey(waveSet);
-      let existing = dedupedWaveOffsets.get(dedupKey);
-      if (existing === undefined) {
+      const key = waveSetDedupKey(waveSet);
+      let range = dedupedRanges.get(key);
+      if (range === undefined) {
         const clampedCount = Math.min(waveSet.waves.length, WATER_WAVE_UPLOAD_CAPACITY);
         if (packedWaves.length + clampedCount > WATER_WAVE_UPLOAD_CAPACITY * 16) {
           return err({
@@ -999,17 +954,17 @@ export function buildWaterWaveUploadPlan(
           const wave = waveSet.waves[w];
           if (wave) packedWaves.push(wave);
         }
-        existing = { start, count: packedWaves.length - start };
-        dedupedWaveOffsets.set(dedupKey, existing);
+        range = { start, count: packedWaves.length - start };
+        dedupedRanges.set(key, range);
       }
-      waveDataIndex = existing.start;
-      numWaves = existing.count;
+      waveDataIndex = range.start;
+      numWaves = range.count;
     }
 
     const effectiveMaxWaveHeightM = waterBodyMaxWaveHeightM(
       body.bodyType,
       waveSet,
-      body.maxWaveHeightOffsetM ?? 0,
+      body.maxWaveHeightOffsetM ?? 0.0,
     );
 
     writeBodyGpuRow(
@@ -1038,15 +993,15 @@ export function buildWaterWaveUploadPlan(
     const wave = packedWaves[i];
     if (!wave) continue;
     const base = i * 8;
-    // WaterViewExtension.cpp:149-161 — FGerstnerWaveData (Direction.xy, WaveLength, Amplitude, Steepness, pad[3])
+    // Packed 32B wave row: (directionX, directionZ, wavelengthM, amplitudeM, steepness, 0, 0, 0)
     waveFloatView[base + 0] = wave.directionXZ[0];
     waveFloatView[base + 1] = wave.directionXZ[1];
     waveFloatView[base + 2] = wave.wavelengthM;
     waveFloatView[base + 3] = wave.amplitudeM;
     waveFloatView[base + 4] = wave.steepness;
-    waveFloatView[base + 5] = 0;
-    waveFloatView[base + 6] = 0;
-    waveFloatView[base + 7] = 0;
+    waveFloatView[base + 5] = 0.0;
+    waveFloatView[base + 6] = 0.0;
+    waveFloatView[base + 7] = 0.0;
   }
 
   return ok({

@@ -2832,6 +2832,50 @@ function lookDriver(
   // Heavy WebGPU frames or viewport resizes can block the main thread past 5 s.
   const camera = async (script: string): Promise<unknown> =>
     bridgeCall(state, script, 30_000).promise;
+  // Coalesce read-only pre-look probes (`cameraControl`, `temporalSettleFrames`, and initial
+  // `pendingReflectionProbes`) into a single bridge roundtrip before any camera mutation occurs.
+  interface PreLookProbe {
+    readonly control: 'game' | 'observer';
+    readonly settleFrames: number;
+    readonly pendingReflectionProbes: number;
+  }
+  let initialProbePromise: Promise<PreLookProbe> | undefined;
+  let initialProbesConsumed = false;
+  const readInitialProbe = (): Promise<PreLookProbe> => {
+    initialProbePromise ??= (
+      bridgeEval(
+        state,
+        `return (async () => {
+          const cam = simulation.observation?.camera.get();
+          const control = cam?.control === 'observer' ? 'observer' : 'game';
+          const aa = cam?.camera?.antialias;
+          let settleFrames = aa === 4 ? 16 : aa === 2 ? 8 : 2;
+          let pendingReflectionProbes = 0;
+          const needRenderer = (typeof aa === 'number' && aa < 0) || typeof simulation.execution.inspectRenderer === 'function';
+          if (needRenderer && typeof simulation.execution.inspectRenderer === 'function') {
+            const fields = typeof aa === 'number' && aa < 0
+              ? ['observation', 'viewConfiguration', 'reflectionProbes']
+              : ['reflectionProbes'];
+            const read = await simulation.execution.inspectRenderer({ fields });
+            if (read?.ok) {
+              if (typeof aa === 'number' && aa < 0) {
+                const eff = read.value.viewConfiguration?.effective?.antialias ?? read.value.observation?.antialias;
+                if (eff === 'temporal-upscaler') settleFrames = 16;
+                else if (eff === 'taa') settleFrames = 8;
+              }
+              const rp = read.value.reflectionProbes;
+              if (rp && typeof rp.acceptedCount === 'number' && typeof rp.activeCount === 'number') {
+                pendingReflectionProbes = Math.max(0, rp.acceptedCount - rp.activeCount);
+              }
+            }
+          }
+          return { control, settleFrames, pendingReflectionProbes };
+        })();`,
+        30_000,
+      ) as Promise<PreLookProbe>
+    ).catch(() => ({ control: 'game' as const, settleFrames: 2, pendingReflectionProbes: 0 }));
+    return initialProbePromise;
+  };
   return {
     execution: session.execution ?? { kind: 'page', ownerPage: session.page, realm: session.page },
     outputDir,
@@ -2839,12 +2883,7 @@ function lookDriver(
       waitForFrameAfter(session, await submittedFrameId(session), timeoutMs),
     waitForFrames: (count, perFrameTimeoutMs) =>
       waitForFramesAfter(session, count, perFrameTimeoutMs),
-    cameraControl: async () => {
-      const value = (await camera('return simulation.observation?.camera.get();')) as {
-        readonly control?: unknown;
-      } | null;
-      return value?.control === 'observer' ? 'observer' : 'game';
-    },
+    cameraControl: async () => (await readInitialProbe()).control,
     setCamera: async (preset) => {
       const { name: _name, file: _file, ...pose } = preset;
       await camera(`return simulation.observation?.camera.set(${JSON.stringify(pose)});`);
@@ -2852,28 +2891,13 @@ function lookDriver(
     releaseCamera: async () => {
       await camera('simulation.observation?.release();');
     },
-    temporalSettleFrames: async () => {
-      const value = (await camera('return simulation.observation?.camera.get();')) as {
-        readonly camera?: { readonly antialias?: unknown };
-      } | null;
-      const aa = value?.camera?.antialias;
-      // Match UE 5.9 r.TSR.History.SampleCount = 16 (ANTIALIAS_TSR = 4), Halton-8 for
-      // TAA (ANTIALIAS_TAA = 2), and +2 frames otherwise to drain the render-worker queue.
-      if (aa === 4) return 16;
-      if (aa === 2) return 8;
-      if (typeof aa === 'number' && aa < 0) {
-        const effective = await bridgeEval(
-          state,
-          "return simulation.execution.inspectRenderer?.({ fields: ['observation', 'viewConfiguration'] }).then((read) => read.ok ? (read.value.viewConfiguration?.effective?.antialias ?? read.value.observation?.antialias) : undefined);",
-          15_000,
-        );
-        if (effective === 'tsr') return 16;
-        if (effective === 'taa') return 8;
-      }
-      return 2;
-    },
+    temporalSettleFrames: async () => (await readInitialProbe()).settleFrames,
     // The Renderer owns capture progress; a realm without renderer inspection has none to wait for.
     pendingReflectionProbes: async () => {
+      if (!initialProbesConsumed) {
+        initialProbesConsumed = true;
+        return (await readInitialProbe()).pendingReflectionProbes;
+      }
       const pending = await bridgeEval(
         state,
         "return simulation.execution.inspectRenderer?.({ fields: ['reflectionProbes'] }).then((read) => read.ok ? read.value.reflectionProbes.acceptedCount - read.value.reflectionProbes.activeCount : 0) ?? 0;",
@@ -3712,19 +3736,23 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
     };
     // Let queued record writes finish first; the owner check below removes the record.
     await release(() => state.sessionWrite);
-    await release(() => state.session?.close());
-    await release(() => state.observationInFlight);
     rejectBridgePending(
       state,
       bridgeError('live-stop-cancelled', 'The live App execution was destroyed by stop.'),
     );
-    await release(() => state.bridge?.close());
-    await release(() => state.bridgeServer?.close());
-    await release(() => stopProjectProcess(state));
+    await Promise.all([
+      release(() => state.session?.close()),
+      release(() => state.observationInFlight),
+      release(() => state.bridge?.close()),
+      release(() => state.bridgeServer?.close()),
+      release(() => stopProjectProcess(state)),
+    ]);
     if (state.inputTimer !== undefined) clearTimeout(state.inputTimer);
-    await release(() => state.browser?.close());
-    await release(() => state.pendingBrowserClose);
-    await release(() => state.snapshotInFlight?.catch(() => {}));
+    await Promise.all([
+      release(() => state.browser?.close()),
+      release(() => state.pendingBrowserClose),
+      release(() => state.snapshotInFlight?.catch(() => {})),
+    ]);
     await release(() => {
       state.server?.close();
       state.server?.closeIdleConnections?.();

@@ -161,8 +161,8 @@ fn materialTextureFilteringWitness() {
 @group(1) @binding(22) var<uniform> skylight    : SkylightUniforms;
 // Global specular remains resident when the per-draw prefilter slot holds a probe.
 
-// feat-20260612-hdrp-ssao M7 (round 2) D-B + D-C, scope-amend-webgl2-ubo:
-// SSAO sampling lives on the HDRP unified BGL @group(2) alongside the
+// feat-20260612-screen-ssao M7 (round 2) D-B + D-C, scope-amend-webgl2-ubo:
+// SSAO sampling lives on the unified BGL @group(2) alongside the
 // cluster bindings (binding 7 = ssao texture, binding 8 = sampler). The
 // intensity scalar is folded into `cluster_uniform.near_far_log.w` (the
 // previously-unused std140 pad lane on @binding(6)) — declaring a
@@ -197,8 +197,8 @@ struct VsOut {
 #ifdef VERTEX_COLOR_AVAILABLE
   @location(14) color : vec4<f32>,
 #endif
-  @location(6) ndc : vec4<f32>,  // NDC for HDRP cluster lookup; .w = transmission basis tail
-  // feat-20260609-hdrp-cluster-fragment-ggx M4.5-followup: view-space z is
+  @location(6) ndc : vec4<f32>,  // NDC for clustered light lookup; .w = transmission basis tail
+  // View-space z is
   // needed by ndc_position_to_cluster (slice index uses log-z mapping that
   // takes negative view_z, NOT NDC z which is [0,1]). Earlier `in.ndc.z`
   // pass through view_z slot collapsed every fragment to slice 0, so cube
@@ -625,5 +625,5 @@ fn evaluateStandardSurfaceWithNormalMode(
   return output;
 }
 
-// ── G-buffer output struct (feat-20260612-hdrp-deferred-shading M2 / w12) ──
+// ── G-buffer output struct ──
 //

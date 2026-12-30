@@ -1,18 +1,18 @@
 // SI-metric (m, m/s, m/s^2) ForgeaX Y-up implementation of Water Waves & WaterData:
 #define_import_path forgeax_material::water_waves
 
-// GerstnerWaveFunctions:11 — Gravity = 980 cm/s^2 -> 9.8 m/s^2
+// Deep-water gravity acceleration in SI m/s^2
 const WATER_WAVE_GRAVITY_M_PER_SEC2: f32 = 9.8;
-// GerstnerWaveFunctions:13 — SteepnessThreshold = 50 (dimensionless ratio Amplitude*50/Wavelength)
+// Dimensionless steepness threshold ratio (amplitude * 50 / wavelength)
 const WATER_WAVE_STEEPNESS_THRESHOLD: f32 = 50.0;
-// LargeWorldRenderPosition.h:14 & GerstnerWaveFunctions:316,324 — 2097152.0 cm -> 20971.52 m
-const WATER_WAVE_LWC_TILE_SIZE_M: f32 = 20971.52;
-const WATER_WAVE_LWC_HALF_TILE_SIZE_M: f32 = 10485.76;
-// GerstnerWaveFunctions:325 — BlendZoneWidth = 400.0 cm -> 4.0 m
-const WATER_WAVE_LWC_BLEND_ZONE_WIDTH_M: f32 = 4.0;
-// WaterDataFunctions:203 — GroundHeight - 256.0 cm -> 2.56 m
+// Large-world periodic phase tile span (20971.52 m) to preserve f32 phase precision far from the origin
+const WATER_WAVE_WORLD_TILE_SIZE_M: f32 = 20971.52;
+const WATER_WAVE_WORLD_HALF_TILE_SIZE_M: f32 = 10485.76;
+// Tile-seam blending margin (m) across adjacent world phase tiles
+const WATER_WAVE_WORLD_TILE_BLEND_ZONE_WIDTH_M: f32 = 4.0;
+// Empty/unmapped WaterInfo water height fallback offset below ground elevation (m)
 const WATER_INFO_EMPTY_UNDERGROUND_OFFSET_M: f32 = 2.56;
-// WaterMeshVertexFactory:271 — MinRadius = 0.26f
+// Vertex morph threshold in normalized 4-quad cell coordinates
 const WATER_MESH_MORPH_MIN_RADIUS: f32 = 0.26;
 const WATER_TWO_PI: f32 = 6.283185307179586;
 
@@ -25,12 +25,12 @@ const WATER_BODY_FLAG_DISABLE_DYNAMIC_BOUNDS_CLIP: i32 = 16;
 const WATER_DRAW_FLAG_IS_QUADTREE: u32 = 1u;
 const WATER_DRAW_FLAG_LOD_MORPHING_ENABLED: u32 = 2u;
 
-// WaterQuadTree.cpp:88 & WaterMeshVertexFactory:356-367 — packed bit flags in InstanceData1.x
+// Packed per-tile LOD & morph flags in instanceDataB.x
 const WATER_TILE_FLAG_SHOULD_MORPH: u32 = 256u;
 const WATER_TILE_FLAG_CAN_MORPH_TWICE: u32 = 512u;
 const WATER_TILE_FLAG_FAR_MESH: u32 = 1024u;
 
-// 64B (4 x vec4) per WaterBody entry (WaterViewExtension.cpp:122-133, WaterDataFunctions:12-29 + ABI-1 timeAndMask):
+// 64B (4 x vec4) per-WaterBody GPU record:
 struct WaterBodyData {
   // x = waterZoneIndex (-1 if unbound), y = waveDataIndex, z = numWaves, w = bodyFlags
   header: vec4<i32>,
@@ -38,11 +38,11 @@ struct WaterBodyData {
   depthsAndHeight: vec4<f32>,
   // xyz = fixedVelocityMPerSec (Y-up m/s), w = zOffsetM
   fixedVelocityAndZOffset: vec4<f32>,
-  // ABI-1 (cook.ts:1145): x = timeSeconds, y = prevTimeSeconds, z = maxWaveHeightM, w = reserved
+  // x = timeSeconds, y = prevTimeSeconds, z = maxWaveHeightM, w = reserved
   timeAndMask: vec4<f32>,
 };
 
-// 32B (2 x vec4) per Gerstner wave — 1:1 FGerstnerWaveData (WaterViewExtension.cpp:149-161, WaterDataFunctions:113-122)
+// 32B (2 x vec4) per Gerstner wave component
 struct WaterGerstnerWave {
   // xy = directionXZ (unit horizontal), z = wavelengthM, w = amplitudeM
   waveDataA: vec4<f32>,
@@ -50,7 +50,7 @@ struct WaterGerstnerWave {
   waveDataB: vec4<f32>,
 };
 
-// 48B (3 x vec4) per-Zone uniform — 1:1 WaterZoneData + WaterZoneViewData (WaterDataFunctions:32-38, 48-51, 134-143)
+// 48B (3 x vec4) per-Zone uniform
 struct WaterZoneUniform {
   // xy = zoneViewLocationXZ (m), zw = dynamicWaterInfoExtentXZ (m)
   locationAndExtentXZ: vec4<f32>,
@@ -60,7 +60,7 @@ struct WaterZoneUniform {
   zoneAxesXZ: vec4<f32>,
 };
 
-// 64B (4 x vec4) per-draw uniform — 1:1 WaterVertexFactoryParameters (WaterVertexFactory.h:16-25) + ABI-1 bodyIndex + QuadTreePosition.xy
+// 64B (4 x vec4) per-draw quadtree & camera-morph uniform
 struct WaterMaterialDrawData {
   bodyIndex: u32,
   firstInstance: u32,
@@ -77,7 +77,7 @@ struct WaterMaterialDrawData {
   quadTreeOriginAndValid: vec4<f32>,
 };
 
-// 32B (2 x vec4) per QuadTree / FarMesh tile instance — 1:1 WaterInstanceDataBuffers (WaterQuadTree.cpp:74-95, 808-809)
+// 32B (2 x vec4) per quadtree / far-mesh tile instance
 struct WaterMeshInstanceData {
   // xyz = worldTranslationM (centerX, baseHeightY, centerZ), w = bitcast<f32>(waterBodyIndex)
   instanceDataA: vec4<f32>,
@@ -85,11 +85,10 @@ struct WaterMeshInstanceData {
   instanceDataB: vec4<f32>,
 };
 
-// 64B (4 x vec4) per WaterExclusionVolume entry (@group(1) @binding(8), ABI-3 resource-contract.ts:34-40):
+// 64B (4 x vec4) per WaterExclusionVolume entry (@group(1) @binding(8)):
 // - Table header entries [0..maxBodyIndex] store per-body OBB slice span in planeRowA.xy as bitcast<u32> (startOffset, count).
 // - OBB entries [startOffset .. startOffset + count) store 3x4 affine world-to-normalized-local-box rows in planeRowA..planeRowC:
-//   |dot(row_k, vec4(worldPos, 1.0))| <= 1.0 for k in {0, 1, 2} iff worldPos lies inside the rotated/tilted 3D OBB
-//   (WaterBodyExclusionVolume.cpp:62-82 & WaterBodyComponent.cpp:387-415).
+//   |dot(row_k, vec4(worldPos, 1.0))| <= 1.0 for k in {0, 1, 2} iff worldPos lies inside the rotated/tilted 3D OBB.
 struct WaterExclusionVolumeGpu {
   planeRowA: vec4<f32>,
   planeRowB: vec4<f32>,
@@ -150,20 +149,20 @@ fn readWaterBodyData(bodyIndex: u32) -> WaterBodyData {
   return waterBodyData[bodyIndex];
 }
 
-// LargeWorldCoordinates:529-530 & GerstnerWaveFunctions:316-317 — absolute world LWC tile offset
-fn lwcTileOffsetXZ(worldXZ: vec2<f32>) -> vec2<f32> {
-  let tile = round(worldXZ / WATER_WAVE_LWC_TILE_SIZE_M);
-  return worldXZ - tile * WATER_WAVE_LWC_TILE_SIZE_M;
+// World-space periodic tile offset for large-coordinate f32 wave phase precision.
+fn worldTileOffsetXZ(worldXZ: vec2<f32>) -> vec2<f32> {
+  let tile = round(worldXZ / WATER_WAVE_WORLD_TILE_SIZE_M);
+  return worldXZ - tile * WATER_WAVE_WORLD_TILE_SIZE_M;
 }
 
-// ABI-1 (cook.ts:1147): returns absolute world LWC tile offset without subtracting WaterBody Actor origin
+// Returns absolute world-tile phase offset in XZ without subtracting body origin.
 fn waterMeshWavePhaseAt(instanceIndex: u32, coverageXZ: vec2<f32>, worldXZ: vec2<f32>) -> vec2<f32> {
   _ = instanceIndex;
   _ = coverageXZ;
-  return lwcTileOffsetXZ(worldXZ);
+  return worldTileOffsetXZ(worldXZ);
 }
 
-// WaterMeshVertexFactory:252-282 — MorphTranslatedWorldPosition (returns vec4(morphedPos, lodFactor))
+// Continuous camera-distance vertex morphing (returns vec4(morphedPos, lodFactor)).
 fn morphTranslatedWorldPosition(
   originalWorldPos: vec3<f32>,
   morphOriginXZ: vec2<f32>,
@@ -225,13 +224,13 @@ fn waterMeshTileWaveBodyIndex(instanceIndex: u32, fallbackBodyIndex: u32) -> u32
   return select(fallbackBodyIndex, explicitWaveBody, explicitWaveBody != 0u);
 }
 
-// ABI-1 (cook.ts:1045) & WaterMeshVertexFactory:354-426
+// Unpacks quadtree / far-mesh tile vertex position, morphing, and body metadata.
 fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMeshTileVertex {
   if (!isQuadTreeDrawActive()) {
     let fallbackBody = waterMaterialDrawData.bodyIndex;
     return WaterMeshTileVertex(
       localPosition,
-      lwcTileOffsetXZ(localPosition.xz),
+      worldTileOffsetXZ(localPosition.xz),
       localPosition.xz,
       localPosition.xz,
       fallbackBody,
@@ -312,7 +311,7 @@ fn waterMeshTileVertex(localPosition: vec3<f32>, instanceIndex: u32) -> WaterMes
 
   return WaterMeshTileVertex(
     worldPos,
-    lwcTileOffsetXZ(worldPos.xz),
+    worldTileOffsetXZ(worldPos.xz),
     worldPos.xz,
     worldPos.xz,
     bodyIndex,
@@ -495,7 +494,7 @@ fn sampleWaterInfoVelocityNormalizedAtWorldXZ(worldXZ: vec2<f32>) -> vec2<f32> {
   );
 }
 
-// WaterDataFunctions:182-190 — DecodeWaterInfoGroundHeight
+// Decodes normalized ground elevation from WaterInfoTexture.w
 fn decodeWaterInfoGroundHeight(waterInfoSample: vec4<f32>) -> f32 {
   let groundNormalized = waterInfoSample.w;
   let waterHeightMax = waterZoneData.heightExtentAndGroundMin.y;
@@ -504,7 +503,7 @@ fn decodeWaterInfoGroundHeight(waterInfoSample: vec4<f32>) -> f32 {
   return groundNormalized * groundScale + groundMin;
 }
 
-// WaterDataFunctions:192-207 — DecodeWaterInfoZHeight (hardware linear sample, <= 0 pushed to GroundHeight - 2.56 m)
+// Decodes normalized water surface elevation from WaterInfoTexture.z (unmapped <= 0 pushed 2.56 m below ground)
 fn decodeWaterInfoZHeight(waterInfoSample: vec4<f32>) -> f32 {
   let waterNormalized = waterInfoSample.z;
   let waterMin = waterZoneData.heightExtentAndGroundMin.x;
@@ -516,7 +515,7 @@ fn decodeWaterInfoZHeight(waterInfoSample: vec4<f32>) -> f32 {
   return waterY;
 }
 
-// WaterDataFunctions:209-213 — DecodeWaterInfoVelocity
+// Decodes signed horizontal flow velocity (m/s) from WaterInfoTexture.xy
 fn decodeWaterInfoVelocity(waterInfoSample: vec4<f32>, maxVelocityMPerSec: f32) -> vec2<f32> {
   let normalizedFlow = waterInfoSample.xy;
   return (normalizedFlow - vec2<f32>(0.5)) * 2.0 * maxVelocityMPerSec;
@@ -554,7 +553,7 @@ fn waterHeightMappingVS(
   return WaterHeightMappingResult(mappedPos, waterHeightM, groundHeightM, waterDepthM);
 }
 
-// Water_FarMesh (@ 0x2488..0x2b28): UseWaterInfoTexture = false, UseFixedZ = true, UseFixedWaterDepth = true.
+// Far-mesh height mapping: fixed surface elevation and fixed depth without WaterInfo sampling.
 fn waterHeightMappingFixed(
   bodyIndex: u32,
   worldPositionM: vec3<f32>,
@@ -621,7 +620,7 @@ fn waterBodyVelocity(
   return vertexFlowMPerSec;
 }
 
-// GerstnerWaveFunctions:282-285 — FinalizeNormalNew (ForgeaX Y-up: normalize(nx, 1.0 - solveNormalY, nz))
+// Finalizes accumulated Gerstner partial derivatives into a unit RH Y-up surface normal.
 fn finalizeGerstnerNormalYUp(accumulatedNormalXYSolveY: vec3<f32>) -> vec3<f32> {
   let candidate = vec3<f32>(
     accumulatedNormalXYSolveY.x,
@@ -635,11 +634,11 @@ fn finalizeGerstnerNormalYUp(accumulatedNormalXYSolveY: vec3<f32>) -> vec3<f32> 
   return candidate * inverseSqrt(lenSq);
 }
 
-// GerstnerWaveFunctions:303-356 — GetSingleGerstnerWaveNew (unattenuated raw amplitude, LWC tile space + 4m border blend)
+// Evaluates a single unattenuated trochoidal Gerstner wave component in tile-local XZ coordinates.
 fn getSingleGerstnerWave(
   absoluteWaveIndex: u32,
   timeSeconds: f32,
-  lwcWorldOffsetXZ: vec2<f32>,
+  tileWorldOffsetXZ: vec2<f32>,
 ) -> WaterRawWaveOutput {
   let waveCount = arrayLength(&waterGerstnerWaves);
   if (absoluteWaveIndex >= waveCount) {
@@ -660,16 +659,16 @@ fn getSingleGerstnerWave(
   let waveSpeed = sqrt(dispersion * WATER_WAVE_GRAVITY_M_PER_SEC2);
   let waveTime = waveSpeed * timeSeconds;
 
-  let wavePos = dot(lwcWorldOffsetXZ, waveVector) - waveTime;
+  let wavePos = dot(tileWorldOffsetXZ, waveVector) - waveTime;
   var waveSin = sin(wavePos);
   var waveCos = cos(wavePos);
 
-  // GerstnerWaveFunctions:324-336 — Fix up LWC tile borders by blending over 4.0 m on each side
-  let tileBorderDist = vec2<f32>(WATER_WAVE_LWC_HALF_TILE_SIZE_M) - abs(lwcWorldOffsetXZ);
-  if (any(tileBorderDist < vec2<f32>(WATER_WAVE_LWC_BLEND_ZONE_WIDTH_M))) {
+  // Smoothly blend wave phase across the 4.0 m world-tile border margin to prevent seam jumps.
+  let tileBorderDist = vec2<f32>(WATER_WAVE_WORLD_HALF_TILE_SIZE_M) - abs(tileWorldOffsetXZ);
+  if (any(tileBorderDist < vec2<f32>(WATER_WAVE_WORLD_TILE_BLEND_ZONE_WIDTH_M))) {
     let blendWorldPos = tileBorderDist;
     let blendAlpha2 = clamp(
-      tileBorderDist / WATER_WAVE_LWC_BLEND_ZONE_WIDTH_M,
+      tileBorderDist / WATER_WAVE_WORLD_TILE_BLEND_ZONE_WIDTH_M,
       vec2<f32>(0.0),
       vec2<f32>(1.0),
     );
@@ -682,7 +681,7 @@ fn getSingleGerstnerWave(
   let wka = amplitudeM * dispersion;
   let q = select(0.0, steepness / wka, wka > 1e-12);
   let normalXZ = waveSin * wka * directionXZ;
-  // GerstnerWaveFunctions:345 — SOLVE_NORMAL_Z = 1
+  // Accumulate vertical Jacobian normal term with steepness taper for mild waves.
   let steepnessFade = clamp((amplitudeM * WATER_WAVE_STEEPNESS_THRESHOLD) / wavelengthM, 0.0, 1.0);
   let effectiveSteepness = steepness * steepnessFade;
   let solveNormalY = waveCos * effectiveSteepness;
@@ -698,7 +697,7 @@ fn getSingleGerstnerWave(
   );
 }
 
-// GerstnerWaveFunctions:358-375 — GetAllGerstnerWavesNew (unattenuated sum + FinalizeNormalNew)
+// Sums all unattenuated Gerstner wave components for bodyIndex and finalizes the Y-up normal.
 fn getAllGerstnerWavesRaw(
   bodyIndex: u32,
   timeSeconds: f32,
@@ -711,13 +710,13 @@ fn getAllGerstnerWavesRaw(
     return WaterRawWaveOutput(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), vec2<f32>(0.0));
   }
 
-  let lwcOffsetXZ = lwcTileOffsetXZ(worldXZ);
+  let tileOffsetXZ = worldTileOffsetXZ(worldXZ);
   var accumDisplacement = vec3<f32>(0.0);
   var accumNormalXYSolveY = vec3<f32>(0.0);
   var accumCrestFields = vec2<f32>(0.0);
 
   for (var i: u32 = 0u; i < numWaves; i = i + 1u) {
-    let single = getSingleGerstnerWave(waveStart + i, timeSeconds, lwcOffsetXZ);
+    let single = getSingleGerstnerWave(waveStart + i, timeSeconds, tileOffsetXZ);
     accumDisplacement += single.displacement;
     accumNormalXYSolveY += single.normal;
     accumCrestFields += single.crestFields;
@@ -730,7 +729,7 @@ fn getAllGerstnerWavesRaw(
   );
 }
 
-// GerstnerWaveFunctions:423-431 — ComputeWaveDepthAttenuationFactorNew
+// Exponential shallow-water depth attenuation factor: 1 - exp(-depth / (0.5 * targetDepth)).
 fn computeWaveDepthAttenuationFactor(bodyIndex: u32, waterDepthM: f32) -> f32 {
   let body = readWaterBodyData(bodyIndex);
   let totalErasureFactor = clamp(f32(max(body.header.z, 0)), 0.0, 1.0);
@@ -742,8 +741,7 @@ fn computeWaveDepthAttenuationFactor(bodyIndex: u32, waterDepthM: f32) -> f32 {
   return clamp(1.0 - strengthCoefficient, 0.0, 1.0) * totalErasureFactor;
 }
 
-// Loop-external unified depth attenuation (GerstnerWaveFunctions:358-375, 423-431 + WaveVelocityMask Exp[5]):
-// sums unattenuated rawAmplitude displacement & solveNormalY first, then applies attenuation once outside the loop.
+// Unified depth-attenuated Gerstner wave evaluation: sums raw components, then attenuates once.
 var<private> waterLatestEvaluatedCrestFields: vec2<f32> = vec2<f32>(0.0);
 var<private> waterRecordedVertexCrestFields: vec2<f32> = vec2<f32>(0.0);
 var<private> waterRecordedVertexCrestValid: bool = false;
@@ -814,9 +812,7 @@ fn takeRecordedOrEvaluateWaterWaveCrestFields(
   return evaluateWaterWaveCrestFields(waveBodyIndex, worldXZ, depthM, fallbackTimeSeconds);
 }
 
-//  DrawWaveCrests Exp[4, 15, 16, 24, 36, 38, 40, 59, 63, 68, 69, 76, 79]:
-// Breaking/high wave-crest foam driver: saturate(-WaveNormalYUp.y) * 10.0 + max((WaveWPO.y - MinWpoM) / WpoDivisorM, 0.0),
-// where DrawWaveCrests defaults are Min WPO Foam = 0.48 m (48 cm), Foam WPo Divisor = 0.48 m (48 cm), Normal Amount = 10.0.
+// Breaking/high wave-crest foam driver combining steep overturned normals and vertical wave elevation above 0.48 m.
 fn evaluateWaterWaveCrestConvergence(
   bodyIndex: u32,
   worldXZ: vec2<f32>,
@@ -837,6 +833,6 @@ fn evaluateWaterWaveCrestConvergence(
   let normalCrest = clamp(-waveEval.normal.y, 0.0, 1.0) * 10.0;
   let wpoCrest = max((waveEval.displacement.y - 0.48) / 0.48, 0.0);
   let rawCrest = max(normalCrest + wpoCrest, 0.0);
-  //  FoamDeltaCopy Exp[4..6]: D = 0.1, ToneMap(x) = 1.0 - exp(-D * x)
+  // Exponential saturation curve: 1 - exp(-0.1 * rawCrest)
   return clamp(1.0 - exp(-0.1 * rawCrest), 0.0, 1.0);
 }

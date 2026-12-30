@@ -69,7 +69,7 @@ export function cloudMediumModule(
   if (textures.length)
     declarations.push(`@group(0) @binding(${33 + textures.length}) var volumeSampler: sampler;`);
   // Keep the same function signatures in every pass, including non-advanced materials.
-  // VolumetricCloud.usf MainCommon evaluates phase and scattering separately from density.
+  // MainCommon evaluates phase and scattering separately from density.
   return [
     volumeInterfaceWgsl,
     'struct VolumeParameters {',

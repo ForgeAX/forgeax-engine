@@ -1,20 +1,20 @@
+import {
+  createAtmosphereSkyKernelFeature,
+  createOpaqueFogShaderCache,
+} from '@forgeax/engine-shader/feature-atmosphere-sky';
+import { createKernelScreenAoShaders } from '@forgeax/engine-shader/feature-gtao';
+import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/feature-hzb';
 import type {
   KernelStandardFrameInput,
   KernelStandardPipelineFrame,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   addGBufferPass,
   buildStandardTopologyKey,
   createForwardDirectionalShadowRouteAShaders,
   createForwardScreenDataShaders,
   type KernelStandardGraphTopology,
-} from '@forgeax/engine-shader/kernel-srp';
-import {
-  createAtmosphereSkyKernelFeature,
-  createOpaqueFogShaderCache,
-} from '@forgeax/engine-shader/srp-atmosphere-sky';
-import { createKernelHdrpAoShaders } from '@forgeax/engine-shader/srp-gtao';
-import { createKernelDepthPyramidShaders } from '@forgeax/engine-shader/srp-hzb';
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import { CMD_DRAW_FULLSCREEN, DRAW_FLAG_SEEDED_DEPTH, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi } from '../contract.js';
@@ -192,7 +192,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
     const assets = createMockAssets();
     const deps = {
       depthPyramidShaders: createKernelDepthPyramidShaders(assets, true).unwrap(),
-      hdrpAoShaders: createKernelHdrpAoShaders(assets, 'rgba16float', true).unwrap(),
+      screenAoShaders: createKernelScreenAoShaders(assets, 'rgba16float', true).unwrap(),
       forwardRouteAShaders: createForwardDirectionalShadowRouteAShaders(assets, {
         point: true,
         spot: true,
@@ -260,7 +260,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
         format: 'r8unorm',
       });
     }
-    deps.hdrpAoShaders.dispose();
+    deps.screenAoShaders.dispose();
     deps.depthPyramidShaders.dispose?.();
   });
 
@@ -1121,7 +1121,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
 
   it('skips un-prepassed custom masked queues (e.g. foliage cutout queue 2364) in depth prepass and clears DRAW_FLAG_SEEDED_DEPTH in opaque color pass', async () => {
     const { addUnifiedDepthPrepass, addOpaqueScenePass } = await import(
-      '@forgeax/engine-shader/kernel-srp'
+      '@forgeax/engine-shader/kernel-frame'
     );
     const { DRAW_FLAG_SEEDED_DEPTH } = await import('../command-stream.js');
 

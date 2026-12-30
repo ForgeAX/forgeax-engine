@@ -1,13 +1,3 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
-import {
-  FORWARD_INLINE_SSR_HZB_MIPS,
-  invertKernelProjectionMat4,
-  type KernelDeferredSsrGraphOutput,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  SHARED_VIEW_HZB_EXTRA_KEY,
-} from '@forgeax/engine-shader/kernel-srp';
 import {
   addKernelDepthPyramidPasses,
   buildKernelDepthPyramidPlan,
@@ -26,7 +16,7 @@ import {
   SHARED_VIEW_HZB_CLOSEST_EXTRA_KEY,
   SHARED_VIEW_HZB_PLAN_EXTRA_KEY,
   standardAoHzbLevels,
-} from '@forgeax/engine-shader/srp-hzb';
+} from '@forgeax/engine-shader/feature-hzb';
 import {
   addKernelDeferredSsrPasses,
   addKernelSsrSceneColorHistoryCapturePass,
@@ -49,7 +39,17 @@ import {
   SSR_TRACE_FRAGMENT_COMPACT_WGSL,
   SSR_TRACE_FRAGMENT_WGSL,
   STANDARD_GBUFFER_COMPACT_PIPELINE_CONSTANTS,
-} from '@forgeax/engine-shader/srp-ssr';
+} from '@forgeax/engine-shader/feature-ssr';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
+import {
+  FORWARD_INLINE_SSR_HZB_MIPS,
+  invertKernelProjectionMat4,
+  type KernelDeferredSsrGraphOutput,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  SHARED_VIEW_HZB_EXTRA_KEY,
+} from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import type {
   KernelAssetApi,
@@ -80,10 +80,10 @@ import {
   addKernelForwardSsaoPasses,
   addKernelPreOpaqueScreenSsaoPass,
   createGtaoKernelFeature,
-  createKernelHdrpAoShaders,
+  createKernelScreenAoShaders,
   FORWARD_SCREEN_AO_EXTRA_KEY,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
   invertProjectionMat4,
+  SCREEN_SSAO_FULL_DEPTH_WGSL,
   writeScreenAoCameraMatrices,
 } from '../pipeline/features/gtao-feature.js';
 
@@ -728,16 +728,16 @@ describe('Stream B2 — Shared Per-View HZB (`depth-pyramid.ts` & `depth-pyramid
   });
 });
 
-describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)', () => {
+describe('Stream B2 — GTAO/SSAO Unification (`gtao-feature.ts`)', () => {
   it('retires post-opaque HDR-multiplying Forward SSAO and exposes pre-opaque single-channel AO', () => {
     const { assets } = createRecordingAssets();
     const hzbShaders = createKernelDepthPyramidShaders(assets, false).unwrap();
-    const aoShaders = createKernelHdrpAoShaders(assets, 'rgba16float', false).unwrap();
+    const aoShaders = createKernelScreenAoShaders(assets, 'rgba16float', false).unwrap();
 
     expect(aoShaders.forwardModulate).toBe(0);
     expect(aoShaders.screenSsaoFullDepth).toBeGreaterThan(0);
-    expect(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL).toContain('fn fs_ssao_full_depth(');
-    expect(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL).not.toContain('gbuffer_normal');
+    expect(SCREEN_SSAO_FULL_DEPTH_WGSL).toContain('fn fs_ssao_full_depth(');
+    expect(SCREEN_SSAO_FULL_DEPTH_WGSL).not.toContain('gbuffer_normal');
 
     // Legacy post-opaque call (without `destination`) is a clean retired no-op — never multiplies HDR color!
     const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
@@ -820,7 +820,7 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
     const historyPool = new TemporalHistoryPool(assets);
     try {
       const hzbShaders = createKernelDepthPyramidShaders(assets, false).unwrap();
-      const aoShaders = createKernelHdrpAoShaders(assets, 'rg11b10ufloat', false).unwrap();
+      const aoShaders = createKernelScreenAoShaders(assets, 'rg11b10ufloat', false).unwrap();
 
       // Raster Deferred SSAO & GTAO shaders are ALL registered even when `!supportsCompute`!
       expect(aoShaders.screenSsaoFullNormal).toBeGreaterThan(0);
@@ -1021,9 +1021,9 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
     expect(retired.isRetiredPostTransparent).toBe(true);
     expect(registered).toHaveLength(0);
 
-    // Bridges live config cleanly into unified HDRP Deferred & Forward AO
+    // Bridges live config cleanly into unified Deferred & Forward Screen AO
     retired.setParams({ radius: 1.8, intensity: 1.1 });
-    const deferredCfg = retired.toHdrpDeferredAoConfig?.();
+    const deferredCfg = retired.toDeferredScreenAoConfig?.();
     expect(deferredCfg).toMatchObject({
       enabled: true,
       method: 'gtao',
@@ -1110,13 +1110,13 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
     // Deferred bridge reads deferredGbufTemporal, reuses real published hzbPlan,
     // and caches/destroys ownedHzbShaders without leaking across rebuilds!
     const historyPool = new TemporalHistoryPool(rec.assets);
-    const hdrpAoShaders = createKernelHdrpAoShaders(rec.assets, 'rgba16float', false).unwrap();
+    const screenAoShaders = createKernelScreenAoShaders(rec.assets, 'rgba16float', false).unwrap();
     try {
       const gtaoDef = createGtaoKernelFeature(rec.assets, {
         supportsCompute: false,
         supportsMsaaDepth: false,
         historyPool,
-        hdrpAoShaders,
+        screenAoShaders,
       }).unwrap();
       const b1 = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const c1 = b1
@@ -1215,7 +1215,7 @@ describe('Stream B2 — GTAO/SSAO Unification (`hdrp-ao.ts` & `gtao-feature.ts`)
         expect(rec.destroyedShaders).toContain(id);
       }
     } finally {
-      hdrpAoShaders.dispose();
+      screenAoShaders.dispose();
       historyPool.dispose();
       gtao.dispose();
     }
@@ -1431,16 +1431,40 @@ describe('Stream B2 — Deferred/Inline SSR (`hzb-ssr.ts`) Compact GBuffer, Port
         'ssr-reflection-mip-1.scratch',
       ]);
 
-      // Execute prepare/encode on `ssr-trace` and `ssr-compose` to verify compact bindings (@binding(14) & @binding(7)) + @binding(6) mipCount!
+      // Execute prepare/encode on `ssr-scene-color-downsample`, `ssr-trace`, `ssr-temporal`, and `ssr-compose`
+      // to verify deferred hit-color combines hdr-color + reflection-fallback, compact bindings, and mipCount!
       const env = createFakeExecutionEnv();
       const frame = makeFrame(16, 12, { supportsScene4Bgl: false });
-      for (const name of ['ssr-trace', 'ssr-temporal', 'ssr-compose']) {
+      for (const name of [
+        'ssr-scene-color-downsample',
+        'ssr-trace',
+        'ssr-temporal',
+        'ssr-compose',
+      ]) {
         const io = rasterIO.find((p) => p.name === name);
         expect(io).toBeDefined();
         env.setActivePass(name);
         io?.prepare?.(frame, env.resources);
         io?.encode(env.rasterPass, frame, env.resources);
       }
+
+      expect(env.boundTextureSlots).toContainEqual({
+        pass: 'ssr-scene-color-downsample',
+        slot: 0,
+        refName: 'hdr-color',
+      });
+      expect(env.boundTextureSlots).toContainEqual({
+        pass: 'ssr-scene-color-downsample',
+        slot: 1,
+        refName: 'reflection-fallback',
+      });
+      expect(env.drawnShaders).toContainEqual({
+        pass: 'ssr-scene-color-downsample',
+        shader: ssrShaders.deferredHitColorDownsample,
+      });
+      expect(rasterIO.find((p) => p.name === 'ssr-scene-color-history')?.reads).toEqual([
+        'hdr-color',
+      ]);
 
       expect(env.boundTextureSlots).toContainEqual({
         pass: 'ssr-trace',
@@ -1582,6 +1606,109 @@ describe('Stream B2 — Deferred/Inline SSR (`hzb-ssr.ts`) Compact GBuffer, Port
       expect(names.indexOf('forward-only-and-clouds')).toBeLessThan(
         names.indexOf('ssr-scene-color-history'),
       );
+
+      // Verify skipTemporal / historyVersion / viewHistoryKey cleanly gate history flags in ssr-trace and ssr-temporal.
+      const cutBuilder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      const cutHdr = cutBuilder
+        .createTexture('hdr-color', { format: hdrFormat, width: 16, height: 16 })
+        .unwrap();
+      const cutDepth = cutBuilder
+        .createTexture('scene-depth', { format: 'depth32float', width: 16, height: 16 })
+        .unwrap();
+      const cutGbuf = cutBuilder
+        .createTexture('gbuffer-a', { format: 'rg32uint', width: 16, height: 16 })
+        .unwrap();
+      const cutFb = cutBuilder
+        .createTexture('reflection-fallback', { format: 'rgba16float', width: 16, height: 16 })
+        .unwrap();
+      const cutResp = cutBuilder
+        .createTexture('specular-response', { format: 'rgba16float', width: 16, height: 16 })
+        .unwrap();
+      const cutTemp = cutBuilder
+        .createTexture('scene-temporal', { format: 'rgba16float', width: 16, height: 16 })
+        .unwrap();
+      const cutExtHist = cutBuilder
+        .createTexture('ext-hist', { format: hdrFormat, width: 8, height: 8 })
+        .unwrap();
+      seedTestTargets(cutBuilder, [cutHdr, cutGbuf, cutFb, cutResp, cutTemp, cutExtHist], cutDepth);
+      const cutComputeIO: {
+        readonly name: string;
+        readonly prepare?: (frame: KernelStandardPipelineFrame, res: unknown) => void;
+      }[] = [];
+      const origAddCompute = cutBuilder.addComputePass.bind(cutBuilder);
+      cutBuilder.addComputePass = ((name, desc) => {
+        cutComputeIO.push({ name, prepare: desc.prepare });
+        return origAddCompute(name, desc);
+      }) as typeof cutBuilder.addComputePass;
+      const cutHzb = addKernelDepthPyramidPasses(cutBuilder, {
+        depth: cutDepth,
+        width: 16,
+        height: 16,
+        supportsCompute: true,
+        shaders: hzbShaders,
+      }).unwrap();
+      addKernelDeferredSsrPasses(cutBuilder, {
+        hdrColor: cutHdr,
+        mainDepth: cutDepth,
+        normalPacked: cutGbuf,
+        reflectionFallback: cutFb,
+        specularResponse: cutResp,
+        sceneTemporal: cutTemp,
+        hzb: cutHzb,
+        hdrFormat,
+        width: 16,
+        height: 16,
+        externalSceneColorHistory: cutExtHist,
+        historyPool,
+        shaders: ssrShaders,
+      }).unwrap();
+      const cutEnv = createFakeExecutionEnv();
+      const traceIo = cutComputeIO.find((p) => p.name === 'ssr-trace');
+      const tempIo = cutComputeIO.find((p) => p.name === 'ssr-temporal');
+      const runPair = (
+        camExtra: Partial<KernelStandardPipelineFrame['camera']>,
+      ): { readonly prevCamW: number; readonly ssrMode: number; readonly tempValid: number } => {
+        cutEnv.boundUniformSlots.length = 0;
+        const f = makeFrame(16, 16, { supportsScene4Bgl: true });
+        const f2: KernelStandardPipelineFrame = {
+          ...f,
+          camera: { ...f.camera, ...camExtra },
+        };
+        cutEnv.setActivePass('ssr-trace');
+        traceIo?.prepare?.(f2, cutEnv.resources);
+        cutEnv.setActivePass('ssr-temporal');
+        tempIo?.prepare?.(f2, cutEnv.resources);
+        const traceU = cutEnv.boundUniformSlots.find((u) => u.pass === 'ssr-trace' && u.slot === 0);
+        const tempU = cutEnv.boundUniformSlots.find(
+          (u) => u.pass === 'ssr-temporal' && u.slot === 5,
+        );
+        const tf = new Float32Array(
+          (traceU?.bytes as Uint8Array).buffer,
+          (traceU?.bytes as Uint8Array).byteOffset,
+          88,
+        );
+        const tu = new Uint32Array(
+          (tempU?.bytes as Uint8Array).buffer,
+          (tempU?.bytes as Uint8Array).byteOffset,
+          8,
+        );
+        return { prevCamW: tf[75] ?? -1, ssrMode: tf[79] ?? -1, tempValid: tu[0] ?? 99 };
+      };
+      // Cold frame 0: history disabled.
+      expect(runPair({})).toEqual({ prevCamW: 0, ssrMode: 1, tempValid: 0 });
+      // Frame 1 with same camera key/version: external history enabled!
+      expect(runPair({})).toEqual({ prevCamW: 1, ssrMode: 4, tempValid: 0 });
+      // skipTemporal cuts history cleanly back to current-frame mode 1.
+      expect(runPair({ skipTemporal: true })).toEqual({ prevCamW: 0, ssrMode: 1, tempValid: 0 });
+      // Next normal frame resumes valid history.
+      expect(runPair({})).toEqual({ prevCamW: 1, ssrMode: 4, tempValid: 0 });
+      // Changing historyVersion or viewHistoryKey resets history cleanly.
+      expect(runPair({ historyVersion: 1 })).toEqual({ prevCamW: 0, ssrMode: 1, tempValid: 0 });
+      expect(runPair({ historyVersion: 1, viewHistoryKey: 'cam-b' })).toEqual({
+        prevCamW: 0,
+        ssrMode: 1,
+        tempValid: 0,
+      });
 
       // `createSsrKernelFeature` on WebGL2 registers zero MSAA depth shaders at init and destroys all shaders in dispose()!
       const glRec = createRecordingAssets();

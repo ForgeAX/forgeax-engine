@@ -59,7 +59,7 @@ export function getEquivalentWorkspaces() {
 //   `apps/learn-render/*/*` -> readdir apps/learn-render/, descend each
 //      first-level child, then list its children, keep dirs that contain
 //      package.json. Required by D-6 (feat-20260515 plan-strategy section 2.10):
-//      `apps/learn-render/*/*` registers the 7 LearnOpenGL section-1.* workspaces
+//      `apps/learn-render/*/*` registers the 7 learn-render section-1.* workspaces
 //      without polluting `apps/*` (pnpm-workspace globs are not recursive,
 //      research F-15).
 function expandGlob(root, glob) {

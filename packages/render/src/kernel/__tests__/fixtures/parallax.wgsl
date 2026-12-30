@@ -3,35 +3,24 @@
 #import forgeax_view::common::{transformNormal, View, Mesh, view, meshes}
 #import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg}
 
-// parallax.wgsl — LearnOpenGL 5.5 Parallax Mapping (basic / steep / POM).
+// parallax.wgsl — Custom material test fixture for heightfield parallax mapping
+// (offset-limited basic, multi-layer steep march, and linear secant POM;
+// Kaneko et al. 2001; Tatarchuk 2006).
 //
-// One custom material shader carrying all three LO 5.5 algorithms; the active
-// path is selected at runtime by `material.algoMode` (0=basic, 1=steep,
-// 2=parallax-occlusion). The demo mutates algoMode + heightScale on the
-// MaterialAsset.paramValues by reference (keydown), so no shader recompile or
-// re-registration happens on switch.
+// Selects the active displacement mode at runtime via `material.algoMode`
+// (0 = offset-limited basic, 1 = steep layer march, 2 = secant POM) so test
+// harnesses can mutate algoMode + heightScale on MaterialAsset.paramValues
+// without recompiling or re-registering the shader.
 //
-// AI-user discoverability (charter F1): grep
-//   - `#define_import_path learn_render::5_5_parallax`  this module
-//   - `#import forgeax_pbr`  engine helpers reused (tangent-normal decode)
-//   - `parallaxBasic` / `parallaxSteep` / `parallaxOcclusion`  the 3 paths
-//
-// Per-shader-derived BGL (feat-20260621): the paramSchema declares THREE
-// texture fields (baseColorTexture / normalTexture / heightTexture). The engine
-// derives the @group(1) material BGL from that schema — the heightTexture slot
-// at @binding(5)/@binding(6) exists purely because the schema declares it; no
-// engine edit is needed to add the 3rd texture. Bindings are sampler-first per
-// derive(paramSchema).bglEntries (sampler at the odd binding, texture at the
-// even+1). User bindings stop at 6; the engine reserves @binding(7..) for IBL +
-// emissive/AO injection, so this shader must NOT declare bindings above 6.
+// Per-shader-derived BGL: the paramSchema declares THREE texture fields
+// (baseColorTexture / normalTexture / heightTexture). The engine derives the
+// @group(1) material BGL from that schema — bindings are sampler-first and user
+// bindings stop at 6 (the engine reserves @binding(7..) for IBL + emissive/AO).
 
 // UBO @binding(0): the record-stage schema overlay projects `baseColor` ->
-// f32[0..3] and the FIRST TWO f32 schema entries -> f32[4], f32[5]. So the
-// schema lists heightScale + algoMode as the only two f32 fields and they map
-// to .heightScale / .algoMode here. (metallic/roughness are intentionally
-// absent — LO 5.5 uses fixed Blinn-Phong constants, not PBR params.)
-// LO 5.5 constants. The light orbits in the C++ tutorial; the demo keeps it
-// static (a single point light) so the parallax depth cue is unambiguous.
+// f32[0..3] and the first two f32 schema entries -> f32[4], f32[5]
+// (`heightScale`, `algoMode`). Fixed Blinn-Phong lighting constants keep the
+// displacement depth cue unambiguous in regression tests.
 const LIGHT_POS   : vec3<f32> = vec3<f32>(0.5, 1.0, 0.3);
 const LIGHT_COLOR : vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
 const SHININESS   : f32       = 32.0;
@@ -42,12 +31,10 @@ const ALGO_BASIC : f32 = 0.0;
 const ALGO_STEEP : f32 = 1.0;
 const ALGO_POM   : f32 = 2.0;
 
-// Steep / POM layer counts (LO 5.5 verbatim).
-const MIN_LAYERS : f32 = 8.0;
-const MAX_LAYERS : f32 = 32.0;
-// Hard upper bound for the WGSL march loop (must be >= MAX_LAYERS). The loop
-// also tests the depth condition; this only guarantees termination.
-const MAX_MARCH_STEPS : i32 = 64;
+// Grazing-angle adaptive raymarch step bounds (Tatarchuk 2006).
+const MIN_MARCH_LAYERS : f32 = 8.0;
+const MAX_MARCH_LAYERS : f32 = 32.0;
+const MAX_MARCH_STEPS  : i32 = 64;
 
 struct VsIn {
   @location(0) pos     : vec3<f32>,
@@ -69,13 +56,7 @@ fn vs_main(in : VsIn, @builtin(instance_index) idx : u32) -> VsOut {
   let world = meshes[idx].worldFromLocal * vec4<f32>(in.pos, 1.0);
   let worldPos = world.xyz;
 
-  // Build the world-space TBN from the per-vertex normal + tangent
-  // (createPlaneGeometry emits tangent at @location(3), handedness in .w).
-  // Per LO 5.5 / constraint O-2: bitangent is B = cross(N, T) * T.w — NO
-  // Gram-Schmidt re-orthogonalization (the plane's tangent is already
-  // perpendicular to its normal, and LO computes the whole lighting in this
-  // tangent space). transpose(mat3(T,B,N)) maps world-space -> tangent space
-  // (D-5: TBN built in-shader, no geometry change).
+  // Build world-to-tangent matrix from per-vertex normal + tangent handedness.
   let n = normalize(transformNormal(meshes[idx].worldFromLocal, in.normal));
   let t = normalize((meshes[idx].worldFromLocal * vec4<f32>(in.tangent.xyz, 0.0)).xyz);
   let b = cross(n, t) * in.tangent.w;
@@ -107,61 +88,48 @@ fn sampleHeightFiltered(uv : vec2<f32>) -> f32 {
   return textureSample(heightTexture, heightTexture_sampler, uv).r;
 }
 
-// LO 5.5 "Parallax Mapping" with offset limiting: shift the UV by the view
-// vector scaled by the sampled height. Faithful to the LO original, this
-// variant does NOT divide by viewDir.z (offset limiting), trading a little
-// depth accuracy for far fewer swim artifacts at grazing angles.
+// Offset-limited single-tap parallax mapping (Welsh 2004).
 fn parallaxBasic(uv : vec2<f32>, viewDir : vec3<f32>) -> vec2<f32> {
-  // Uniform control flow here -> implicit-LOD textureSample is legal (and
-  // anchors the filtering reflection; see sampleHeightFiltered).
-  let height = sampleHeightFiltered(uv);
-  let p = viewDir.xy * (height * material.heightScale);
-  return uv - p;
+  // Uniform control flow here -> implicit-LOD textureSample anchors filtering reflection.
+  let depth = sampleHeightFiltered(uv);
+  return uv - viewDir.xy * (depth * material.heightScale);
 }
 
-// LO 5.5 "Steep Parallax Mapping": march fixed-depth layers along the view
-// vector until the sampled depth exceeds the current layer depth.
+// Raymarch heightfield depth layers along the tangent-space view ray.
+fn marchHeightfield(uv : vec2<f32>, viewDir : vec3<f32>, refineSecant : bool) -> vec2<f32> {
+  let layerCount = mix(MAX_MARCH_LAYERS, MIN_MARCH_LAYERS, clamp(abs(viewDir.z), 0.0, 1.0));
+  let stepDepth = 1.0 / layerCount;
+  let safeViewZ = select(-max(abs(viewDir.z), 1e-4), max(abs(viewDir.z), 1e-4), viewDir.z >= 0.0);
+  let uvStep = (viewDir.xy / safeViewZ) * (material.heightScale / layerCount);
+
+  var rayDepth = 0.0;
+  var cursorUv = uv;
+  var surfaceDepth = sampleHeight(cursorUv);
+  for (var stepIdx = 0; stepIdx < MAX_MARCH_STEPS; stepIdx = stepIdx + 1) {
+    if (rayDepth >= surfaceDepth) {
+      break;
+    }
+    cursorUv = cursorUv - uvStep;
+    surfaceDepth = sampleHeight(cursorUv);
+    rayDepth = rayDepth + stepDepth;
+  }
+  if (!refineSecant) {
+    return cursorUv;
+  }
+  let prevUv = cursorUv + uvStep;
+  let depthAfter = surfaceDepth - rayDepth;
+  let depthBefore = sampleHeight(prevUv) - (rayDepth - stepDepth);
+  let denom = depthAfter - depthBefore;
+  let alpha = select(0.0, clamp(depthAfter / denom, 0.0, 1.0), abs(denom) > 1e-6);
+  return mix(cursorUv, prevUv, alpha);
+}
+
 fn parallaxSteep(uv : vec2<f32>, viewDir : vec3<f32>) -> vec2<f32> {
-  let numLayers = mix(MAX_LAYERS, MIN_LAYERS, abs(dot(vec3<f32>(0.0, 0.0, 1.0), viewDir)));
-  let layerDepth = 1.0 / numLayers;
-  let p = viewDir.xy / viewDir.z * material.heightScale;
-  let deltaUv = p / numLayers;
-
-  var currentLayerDepth = 0.0;
-  var currentUv = uv;
-  var currentDepth = sampleHeight(currentUv);
-  for (var i = 0; i < MAX_MARCH_STEPS; i = i + 1) {
-    if (currentLayerDepth >= currentDepth) { break; }
-    currentUv = currentUv - deltaUv;
-    currentDepth = sampleHeight(currentUv);
-    currentLayerDepth = currentLayerDepth + layerDepth;
-  }
-  return currentUv;
+  return marchHeightfield(uv, viewDir, false);
 }
 
-// LO 5.5 "Parallax Occlusion Mapping": steep march, then linearly interpolate
-// between the layer before and after the collision for a smooth surface.
 fn parallaxOcclusion(uv : vec2<f32>, viewDir : vec3<f32>) -> vec2<f32> {
-  let numLayers = mix(MAX_LAYERS, MIN_LAYERS, abs(dot(vec3<f32>(0.0, 0.0, 1.0), viewDir)));
-  let layerDepth = 1.0 / numLayers;
-  let p = viewDir.xy / viewDir.z * material.heightScale;
-  let deltaUv = p / numLayers;
-
-  var currentLayerDepth = 0.0;
-  var currentUv = uv;
-  var currentDepth = sampleHeight(currentUv);
-  for (var i = 0; i < MAX_MARCH_STEPS; i = i + 1) {
-    if (currentLayerDepth >= currentDepth) { break; }
-    currentUv = currentUv - deltaUv;
-    currentDepth = sampleHeight(currentUv);
-    currentLayerDepth = currentLayerDepth + layerDepth;
-  }
-
-  let prevUv = currentUv + deltaUv;
-  let afterDepth = currentDepth - currentLayerDepth;
-  let beforeDepth = sampleHeight(prevUv) - currentLayerDepth + layerDepth;
-  let weight = afterDepth / (afterDepth - beforeDepth);
-  return prevUv * weight + currentUv * (1.0 - weight);
+  return marchHeightfield(uv, viewDir, true);
 }
 
 @fragment
@@ -182,8 +150,7 @@ fn fs_main(in : VsOut) -> @location(0) vec4<f32> {
     texCoords = parallaxOcclusion(in.uv, viewDir);
   }
 
-  // Discard UVs that walked off the [0,1] tile — LO 5.5 trims the silhouette
-  // so steep/POM displacement does not smear edge texels.
+  // Trim displaced coordinates outside the [0, 1] tile silhouette.
   if (texCoords.x > 1.0 || texCoords.y > 1.0 || texCoords.x < 0.0 || texCoords.y < 0.0) {
     discard;
   }

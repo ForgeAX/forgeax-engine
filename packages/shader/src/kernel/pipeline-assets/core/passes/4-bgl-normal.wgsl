@@ -1,6 +1,4 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;

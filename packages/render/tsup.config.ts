@@ -17,6 +17,7 @@ export default defineConfig({
     'src/kernel/index.ts',
     'src/tasks.ts',
     'src/cloud/plugin.ts',
+    'src/cluster-lod/plugin.ts',
     'src/glyph/index.ts',
   ],
   splitting: true,

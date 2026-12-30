@@ -136,11 +136,8 @@ struct VsOut {
 #ifndef STANDARD_OBJECT_POSITION_UNUSED
   @location(0) positionOS : vec3<f32>,
 #endif
-  // A lean alpha-mask caster interpolates only position, UV0 and the material
-  // row, as UE's depth-only pass carries the vertex factory interpolants only
-  // for non-solid materials (DepthOnlyVertexShader.usf:15-16,75-78) and the
-  // factory emits the tangent basis and extra TexCoords only when the material
-  // reads them (LocalVertexFactoryCommon.ush:19-20,32-33).
+  // A lean alpha-mask caster interpolates only position, UV0, and the material
+  // row, emitting tangent frames and extra UV sets only when the material reads them.
 #ifndef STANDARD_LEAN_INPUTS
   @location(2) normalWS : vec3<f32>,
 #endif
@@ -164,9 +161,8 @@ struct VsOut {
   @location(9) @interpolate(flat) objectBasis2 : vec3<f32>,
 #endif
   // The stock Surface reads vertex colour only for alpha coverage, which an
-  // opaque caster never tests, so its colour interpolant drops as UE sets
-  // INTERPOLATE_VERTEX_COLOR only when the material reads VertexColor
-  // (HLSLMaterialTranslator.cpp:2311, LocalVertexFactoryCommon.ush:23-25).
+  // opaque caster never tests, so its colour interpolant is omitted unless
+  // alpha masking is active.
 #if VERTEX_COLOR_AVAILABLE == true
 #ifdef STANDARD_STOCK_SURFACE_AVAILABLE
 #if ALPHA_MASK == true
@@ -412,14 +408,10 @@ fn vs_scene_index_packed(input : Frame32Input, @builtin(instance_index) idx : u3
 #if GPU_DRIVEN_SCENE_INDEX_AVAILABLE == true
 #if SKINNING_DISABLED == true
 #ifndef SURFACE_VERTEX_AVAILABLE
-// Position-only stream for casters whose fragment stage can never discard
-// (renderer: shadowCasterDepthOnly). UE binds PositionOnlyMain with zero
-// interpolants when the material writes every pixel and does not move
-// vertices (ShadowDepthVertexShader.usf:260-276, ShadowDepthRendering.cpp
-// :2191-2194); masked / displaced casters keep vs_scene_index and its UV0
-// (ShadowDepthVertexShader.usf:191-194). Deviation: UE's position-only stream
-// has no normal; this caster keeps it for the slope-scaled receiver bias in
-// projectShadowPosition, so the clip arithmetic matches shadowVertex exactly.
+// Position-only stream for opaque shadow casters whose fragment stage can never
+// discard (renderer: shadowCasterDepthOnly). Masked and vertex-displaced casters
+// retain the full scene-index stream and UV0. Keeping the normal stream preserves
+// exact slope-scaled bias parity with shadowVertex in projectShadowPosition.
 struct PositionOnlyVsInput {
   @location(0) position : vec3<f32>,
   @location(1) normal : vec3<f32>,

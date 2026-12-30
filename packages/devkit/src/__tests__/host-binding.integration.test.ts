@@ -439,6 +439,34 @@ it.each([
     await expect(updateFile(dependency)).rejects.toThrow(
       expect.objectContaining({ code: 'host-assembly-invalid' }),
     );
+    // R6-1 P1-02: editing project game source files under projectRoot must not trip immutable frontend guard.
+    const gameSource = resolve(root, 'assets/game.ts');
+    await mkdir(resolve(root, 'assets'), { recursive: true });
+    await writeFile(gameSource, 'export const game = 1;\n');
+    changedModules.clear();
+    changedModules.add({ file: gameSource, importers: new Set() } as import('vite').ModuleNode);
+    await expect(
+      update.call(
+        { environment: { name: 'client' } } as never,
+        {
+          file: gameSource,
+          server: { moduleGraph: { getModulesByFile: () => changedModules } },
+        } as never,
+      ),
+    ).resolves.not.toThrow();
+    // Editing the actual immutable frontendModule file itself must still fail closed.
+    const immutableFile = resolve(root, 'frontend.mjs');
+    changedModules.clear();
+    changedModules.add({ file: immutableFile, importers: new Set() } as import('vite').ModuleNode);
+    await expect(
+      update.call(
+        { environment: { name: 'client' } } as never,
+        {
+          file: immutableFile,
+          server: { moduleGraph: { getModulesByFile: () => changedModules } },
+        } as never,
+      ),
+    ).rejects.toThrow(expect.objectContaining({ code: 'host-assembly-invalid' }));
     const source = await readFile(resolve(config.root, 'main.ts'), 'utf8');
     const start = source.indexOf('activateRoot: ') + 'activateRoot: '.length;
     const end = source.indexOf(',\n  ...(hostTransport', start);

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { buildKernelUniformPbrWgsl } from '../kernel/core-pipeline-wgsl.js';
-import { resolveFallbackPbrVariantKind } from '../kernel-srp/standard-fallback-uniforms.js';
-import type { KernelUniformFallbackDraw } from '../kernel-srp/types.js';
+import { resolveFallbackPbrVariantKind } from '../kernel-frame/standard-fallback-uniforms.js';
+import type { KernelUniformFallbackDraw } from '../kernel-frame/types.js';
 
 it('keeps the same vertex layout but omits other palette loads and quaternion blending', () => {
   const code = buildKernelUniformPbrWgsl({ skinned: true, singleMatrix: true });

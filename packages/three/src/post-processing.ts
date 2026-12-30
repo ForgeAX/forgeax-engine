@@ -26,7 +26,7 @@ export interface PostRendererHostLike {
   toneMapping?: THREE.ToneMapping | undefined;
   toneMappingExposure?: number | undefined;
   waitForGPU?(): Promise<void>;
-  addRenderFeature?(feature: RK.SrpRenderFeature): unknown;
+  addRenderFeature?(feature: RK.RenderPathFeature): unknown;
   render?(scene: THREE.Object3D, camera: THREE.Camera): void;
   [activeThreePostProcessing]?: ThreePostProcessing | undefined;
   [renderThreePostProcessing]?(

@@ -10,7 +10,7 @@ import { standard3dBrowserPlugin } from '../plugins/standard-3d-browser.js';
 //   - TaaKernelFeature (Halton jitter + YCoCg variance-clipped temporal resolve)
 // Runs identically on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu (`kernel-wgpu`).
 
-import { createSsrKernelFeature } from '@forgeax/engine-shader/srp-ssr';
+import { createSsrKernelFeature } from '@forgeax/engine-shader/feature-ssr';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {

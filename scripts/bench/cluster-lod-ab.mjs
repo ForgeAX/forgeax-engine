@@ -124,7 +124,7 @@ function readGitBuildId() {
     // keep fallback
   }
   const artifactPaths = [
-    'packages/shader/dist/kernel-srp.mjs',
+    'packages/shader/dist/kernel-frame.mjs',
     'packages/render-kernel/dist/index.mjs',
     'packages/render/dist/kernel/index.mjs',
     'packages/pack/dist/index.mjs',
@@ -684,7 +684,7 @@ async function createSceneSession(
     .spawn(
       { component: Name, data: { value: 'Atmosphere' } },
       { component: Transform, data: { pos: [0, 0, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
-      { component: Atmosphere, data: { backgroundOnly: false } },
+      { component: Atmosphere, data: {} },
     )
     .unwrap();
   world

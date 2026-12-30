@@ -4,7 +4,7 @@ import {
   encodeDirectOutputClearColor,
   encodeDirectOutputColor,
   tonemapModeToCode,
-} from '../kernel-srp/output-effects.js';
+} from '../kernel-frame/output-effects.js';
 import { TONEMAP_SHADER_MODE } from '../tonemap.js';
 
 it('resolves omitted curves to Filmic (native ID 1) and keeps compatibility IDs after the native block (16..22)', () => {

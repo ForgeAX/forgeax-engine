@@ -1,7 +1,3 @@
-__FX_TPL_3__
-__FX_MOBILE_PCF3__
-__FX_RECEIVER_GRADIENT__
-// __FX_CSM_SPLIT__
 fn sample_cascade_pcf(
   cascade_idx: u32,
   world_pos: vec3<f32>,
@@ -13,7 +9,7 @@ fn sample_cascade_pcf(
 ) -> vec2<f32> {
   let render_flags = u_view.view_flags.x;
   let raw_profile = render_flags & 0xfu;
-  let filter_profile = __FX_CSM_FILTER__;
+  let filter_profile = SHADOW_CSM_FILTER_EXPR;
   let projected_receiver = is_directional && (render_flags & 2048u) != 0u && filter_profile == 6u;
   let effective_normal_bias = select(normal_bias, 0.0, projected_receiver);
   let m_sh = u_view.cascade_vp[cascade_idx];
@@ -77,12 +73,10 @@ fn sample_cascade_pcf(
   if (filter_profile == 8u) {
     return vec2<f32>(mobile_csm_pcf3(origin_px, dims_px, layer, base_depth, u_view.shadow_pcss_params.x, grad_px), 1.0);
   }
-__FX_TPL_4__
+SHADOW_DIR_SAMPLE_BODY
 }
-// __FX_CSM_SPLIT__
-__FX_CASCADE_RECEIVER__
 
-// UE 5.9 ShadowFilteringCommon.ush (CalcTransmissionThickness) / shadow-pcf.wgsl:30:
+// (CalcTransmissionThickness) / shadow-pcf.wgsl:30:
 // Decodes real world-space blocker thickness in cm from reverse-Z CSM depth
 // and evaluates Beer-Lambert subsurface transmission exp(-density * thickness).
 fn eval_dir_subsurface_transmission(

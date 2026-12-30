@@ -1,14 +1,7 @@
 
-__FX_TPL_0__
-__FX_TPL_1__
-__FX_TPL_2__
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 @group(3) @binding(1) var<storage, read> s_prev_objects: array<PrevObjectTemporalGpu>;
 @group(3) @binding(2) var<uniform> u_temporal_view: TemporalViewUniform;
-
-__FX_TPL_3__
-__FX_TPL_4__
-__FX_TPL_5__
 
 @fragment
 fn fs_temporal(in: VsOut) -> @location(0) vec4<f32> {

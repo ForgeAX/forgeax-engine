@@ -50,4 +50,3 @@ fn vs_main(
   out.color = vec4<f32>(color.rgb * vfx_pre_exp, color.a * alpha_fade);
   return out;
 }
-__FX_TPL_0__

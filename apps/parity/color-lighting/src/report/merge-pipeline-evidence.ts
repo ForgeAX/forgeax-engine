@@ -255,7 +255,7 @@ function mergeValidatedArtifacts(
 }
 
 export function mergePipelineEvidence(options: MergePipelineEvidenceOptions): PipelineMergeResult<MergePipelineEvidenceValue> {
-  if (options.artifacts.length === 0) return error('artifact-missing', 'one URP and one HDRP artifact', 'run both producer environments before merging', { field: 'artifacts' });
+  if (options.artifacts.length === 0) return error('artifact-missing', 'one forward and one deferred artifact', 'run both producer environments before merging', { field: 'artifacts' });
   const validated: PipelineEvidenceArtifact[] = [];
   for (const [index, artifact] of options.artifacts.entries()) {
     const result = validateArtifact(artifact, index, options.invocationId);

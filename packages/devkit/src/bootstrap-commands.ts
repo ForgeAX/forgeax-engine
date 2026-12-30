@@ -84,6 +84,8 @@ export interface DoctorReport {
   readonly uiAuthoringProfile: UiAuthoringProfile;
   /** Offline dry cook of authored material and particle-effect rows. */
   readonly assets: { readonly checked: number; readonly skipped: readonly string[] };
+  /** Offline Naga validation of inline `surfaceWgsl` and `GpuTextures.bakePbr` snippets. */
+  readonly inlineWgsl: { readonly checked: number; readonly skippedDynamic: number };
   /** Read-only status of CLI working directory, rule files, and project skill mounts. */
   readonly agentEnvironment: AgentEnvironmentStatus;
 }

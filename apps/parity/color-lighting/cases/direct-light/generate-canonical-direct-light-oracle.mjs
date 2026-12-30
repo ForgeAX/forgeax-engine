@@ -111,7 +111,7 @@ function deriveExpected(scene) {
   };
 }
 
-const scene = SPOT_SHADOW_SCENES.hdrp;
+const scene = SPOT_SHADOW_SCENES.deferred;
 const sceneInput = {
   scene: scene.scene,
   camera: scene.camera,

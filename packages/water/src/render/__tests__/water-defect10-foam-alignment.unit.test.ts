@@ -17,7 +17,7 @@ import {
 } from '../slw-material-lowering.js';
 import { WATER_MATERIAL_GROUP1_SLOTS } from '../wave-material.js';
 
-describe('SLW Procedural Textures and BeachFoam Uniform Alignment', () => {
+describe('SLW Procedural Textures and Surface Foam Uniform Alignment', () => {
   it('purges CPU 512x512 Worley/FBM texture synthesis and FALLBACK_GERSTNER_SPECS from water-surface-sync', () => {
     const syncSource = readFileSync(new URL('../water-surface-sync.ts', import.meta.url), 'utf8');
     expect(syncSource).not.toContain('buildDefaultPorousFoamRgba');
@@ -48,7 +48,7 @@ describe('SLW Procedural Textures and BeachFoam Uniform Alignment', () => {
     expect(programs.forwardWgsl).not.toContain('t_emissive');
   });
 
-  it('packs BeachFoam & WaterSurface numeric parameters into 16-byte aligned u_mat.extra vec4 slots', () => {
+  it('packs Surface Foam & WaterSurface numeric parameters into 16-byte aligned u_mat.extra vec4 slots', () => {
     const mat = createWaterMaterialAsset({
       kind: 'ocean',
       textures: WATER_CONTENT_TEXTURE_BINDINGS,
@@ -73,7 +73,7 @@ describe('SLW Procedural Textures and BeachFoam Uniform Alignment', () => {
     expect(packed[(absorptionScaleSlot?.slotIndex ?? 0) * 4]).toBeCloseTo(9.5, 5);
   });
 
-  it('enforces R15-Fix-1b unconditional directional volume lighting, sky diffuse GI restoration, upper-hemisphere crest normal, DrawWaveCrests driver, and Naga-valid 4-BGL variants', async () => {
+  it('enforces unconditional directional volume lighting, sky diffuse GI restoration, upper-hemisphere crest normal, wave-crest convergence foam driver, and Naga-valid 4-BGL variants', async () => {
     expect(WATER_BASE_PARAMETERS.foamEmissive).toEqual([0, 0, 0]);
     const mat = createWaterMaterialAsset({
       kind: 'ocean',
@@ -87,7 +87,7 @@ describe('SLW Procedural Textures and BeachFoam Uniform Alignment', () => {
     });
 
     expect(set.forwardWgsl).not.toContain('slwEvalDirectionalVolumeLighting(');
-    expect(set.forwardWgsl).toContain('_slw_vdir += slwEvaluateLightPhase(');
+    expect(set.forwardWgsl).toContain('(*sm).vdir += slwEvaluateLightPhase(');
     expect(set.forwardWgsl).toContain('slwResolveSkyDiffuseIrradiance(');
     expect(set.forwardWgsl).toContain(
       'let wpoCrest = max((waveEval.displacement.y - 0.48) / 0.48, 0.0);',

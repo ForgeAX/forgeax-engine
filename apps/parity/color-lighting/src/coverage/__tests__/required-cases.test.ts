@@ -55,15 +55,15 @@ describe('required coverage accounting', () => {
     expect(PARITY_REQUIRED_CASE_IDS).toEqual(expect.arrayContaining([
       'positive-minimal',
       'ibl-constant-environment',
-      'transparent-ldr-urp',
-      'transparent-hdr-hdrp',
+      'transparent-ldr-forward',
+      'transparent-hdr-deferred',
     ]));
     expect(PARITY_CASE_AUTHORITY.find((entry) => entry.caseId === 'ibl-capability-loss')).toMatchObject({
       required: false,
       owner: 'm5',
     });
     expect(PARITY_REQUIRED_BACKEND_IDS).toEqual(['browser-webgpu', 'dawn', 'chromium-webgl2']);
-    expect(PARITY_REQUIRED_PIPELINE_IDS).toEqual(['urp', 'hdrp']);
+    expect(PARITY_REQUIRED_PIPELINE_IDS).toEqual(['standard']);
     expect(new Set(PARITY_CASE_AUTHORITY.map((entry) => entry.caseId)).size).toBe(PARITY_CASE_AUTHORITY.length);
   });
 
@@ -77,7 +77,7 @@ describe('required coverage accounting', () => {
     expect(PARITY_CASE_AUTHORITY.find((entry) => entry.caseId === 'ibl-constant-environment')).toMatchObject({
       matrixRequiredBackends: ['browser-webgpu', 'dawn'],
     });
-    expect(PARITY_CASE_AUTHORITY.find((entry) => entry.caseId === 'direct-directional-urp')).toMatchObject({
+    expect(PARITY_CASE_AUTHORITY.find((entry) => entry.caseId === 'direct-directional-forward')).toMatchObject({
       matrixRequiredBackends: ['browser-webgpu', 'dawn', 'chromium-webgl2'],
     });
   });

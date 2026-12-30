@@ -1,7 +1,6 @@
 // SI-metric (m, m/s, m^-1) ForgeaX RH Y-up 4-BGL Single-Layer Water lowering:
-// SingleLayerWaterShading:45-244, SingleLayerWaterCommon:47-162, DistortionCommon:9-103,
-// SingleLayerWaterComposite:68-69 & BasePassPixelShader:1698 (CameraIsUnderWater = false),
-// ParticipatingMediaCommon:85-117, WaterMeshVertexFactory:354-576.
+// Single-Layer Water shading, bilateral depth-guarded refraction, Beer-Lambert absorption,
+// Schlick single-scattering, and 4-BGL forward/deferred GBuffer specialization.
 
 import type {
   CustomSurfaceModelProvider,
@@ -40,6 +39,10 @@ import {
   WATER_DEFORMATION_INPUT_WGSL,
   WATER_DEFORMATION_V1_ABI_WGSL,
   WATER_FLUID_RAW_WGSL,
+  WATER_SLW_CAUSTICS_RAW_WGSL,
+  WATER_SLW_MEDIUM_TRANSPORT_RAW_WGSL,
+  WATER_SLW_SCENE_SAMPLING_RAW_WGSL,
+  WATER_SLW_SHADING_MODEL_RAW_WGSL,
   WATER_SURFACE_WGSL,
   WATER_WAVES_WGSL,
 } from '../shaders/embedded.js';
@@ -108,560 +111,6 @@ const CLEAN_WAVES_WGSL = stripDirectives(WATER_WAVES_WGSL);
 const CLEAN_GBUFFER_WGSL = stripDirectives(STANDARD_GBUFFER_WGSL);
 const CLEAN_TEMPORAL_WGSL = stripDirectives(SCENE_TEMPORAL_WGSL);
 const CLEAN_SURFACE_V1_WGSL = stripDirectives(SINGLE_LAYER_WATER_SURFACE_V1_WGSL);
-//  SingleLayerWaterCommon:47-162 & SingleLayerWaterShading:126-160:
-// Decouple slwOpaqueRawDepthTexture pixel coordinates & sub-viewport rect from scene backdrop dimensions
-// so a 1x1 placeholder backdrop never collapses full-screen depth taps to the viewport center or leaks white texels.
-function buildSlwSceneSamplingWgsl(backdropTexIdent: 't_ssr_history' | 't_scene_backdrop'): string {
-  return /* wgsl */ `struct WaterSceneSample {
-  color: vec3<f32>,
-  rawDepth: f32,
-  uv: vec2<f32>,
-};
-
-fn waterNormalizeSubViewportRectPx(
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-  sizeF: vec2<f32>,
-) -> vec4<f32> {
-  let safeSize = max(sizeF, vec2<f32>(1.0));
-  let validRect = rectMaxPx.x > rectMinPx.x + 1e-4 && rectMaxPx.y > rectMinPx.y + 1e-4;
-  let minPx = select(vec2<f32>(0.0), clamp(floor(rectMinPx), vec2<f32>(0.0), safeSize - vec2<f32>(1.0)), validRect);
-  let maxPx = select(safeSize, clamp(floor(rectMaxPx), minPx + vec2<f32>(1.0), safeSize), validRect);
-  return vec4<f32>(minPx, maxPx);
-}
-
-fn waterRefractionSafeRectPx(
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-  sizeF: vec2<f32>,
-) -> vec4<f32> {
-  let rect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, sizeF);
-  let midPx = 0.5 * (rect.xy + rect.zw);
-  let safeMin = min(rect.xy + vec2<f32>(0.55), midPx);
-  let safeMax = max(safeMin, rect.zw - vec2<f32>(0.55));
-  return vec4<f32>(safeMin, safeMax);
-}
-
-fn waterClampSubViewportRectPos(
-  pixelPos: vec2<f32>,
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-  sizeF: vec2<f32>,
-) -> vec2<f32> {
-  let bounds = waterRefractionSafeRectPx(rectMinPx, rectMaxPx, sizeF);
-  return clamp(pixelPos, bounds.xy, bounds.zw);
-}
-
-fn waterConvertFromDeviceZ(deviceZ: f32, projection: vec4<f32>) -> f32 {
-  let clampedZ = clamp(deviceZ, 0.0, 1.0);
-  if (projection.z >= 0.5) {
-    let nearM = projection.x;
-    let farM = max(projection.y, nearM + 1e-4);
-    return farM - clampedZ * (farM - nearM);
-  }
-  let nearM = max(projection.x, 1e-4);
-  let farM = max(projection.y, nearM + 0.1);
-  let nearOverFar = select(0.0, nearM / farM, projection.y > nearM && projection.y < 1.0e20);
-  return nearM / max(clampedZ + (1.0 - clampedZ) * nearOverFar, 1e-7);
-}
-
-fn waterConvertToDeviceZ(sceneDepthM: f32, projection: vec4<f32>) -> f32 {
-  if (projection.z >= 0.5) {
-    let nearM = projection.x;
-    let farM = max(projection.y, nearM + 1e-4);
-    return clamp((farM - sceneDepthM) / max(farM - nearM, 1e-7), 0.0, 1.0);
-  }
-  let nearM = max(projection.x, 1e-4);
-  let farM = max(projection.y, nearM + 0.1);
-  let nearOverFar = select(0.0, nearM / farM, projection.y > nearM && projection.y < 1.0e20);
-  let invDepthRatio = nearM / max(sceneDepthM, 1e-7);
-  return clamp((invDepthRatio - nearOverFar) / max(1.0 - nearOverFar, 1e-7), 0.0, 1.0);
-}
-
-fn waterSceneSampleInRect(
-  pixelPosition: vec2<f32>,
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-) -> WaterSceneSample {
-  let rawColorDims = textureDimensions(${backdropTexIdent});
-  let hasValidBackdrop = rawColorDims.x > 1u || rawColorDims.y > 1u;
-  let colorSize = max(vec2<i32>(rawColorDims), vec2<i32>(1));
-  let depthSize = max(vec2<i32>(textureDimensions(slwOpaqueRawDepthTexture)), vec2<i32>(1));
-  let colorSizeF = vec2<f32>(colorSize);
-  let depthSizeF = vec2<f32>(depthSize);
-  let depthRect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, depthSizeF);
-  let clampedDepthPos = waterClampSubViewportRectPos(pixelPosition, depthRect.xy, depthRect.zw, depthSizeF);
-  let minDepthPx = vec2<i32>(floor(depthRect.xy));
-  let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
-  let depthPixel = clamp(vec2<i32>(floor(clampedDepthPos)), minDepthPx, maxDepthPx);
-  let activeSpan = max(depthRect.zw - depthRect.xy, vec2<f32>(1.0));
-  let uv = clamp((vec2<f32>(depthPixel) + vec2<f32>(0.5) - depthRect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
-  var backdropColor = vec3<f32>(0.0);
-  if (hasValidBackdrop) {
-    let colorScale = colorSizeF / depthSizeF;
-    let colorRect = waterNormalizeSubViewportRectPx(depthRect.xy * colorScale, depthRect.zw * colorScale, colorSizeF);
-    let minColorPx = vec2<i32>(floor(colorRect.xy));
-    let maxColorPx = max(minColorPx, vec2<i32>(floor(colorRect.zw)) - vec2<i32>(1));
-    let colorPixel = clamp(vec2<i32>(floor(clampedDepthPos * colorScale)), minColorPx, maxColorPx);
-    backdropColor = textureLoad(${backdropTexIdent}, colorPixel, 0).rgb;
-  }
-  return WaterSceneSample(
-    backdropColor,
-    textureLoad(slwOpaqueRawDepthTexture, depthPixel, 0),
-    uv,
-  );
-}
-
-fn waterSceneSample(pixelPosition: vec2<f32>) -> WaterSceneSample {
-  let sizeF = vec2<f32>(max(textureDimensions(slwOpaqueRawDepthTexture), vec2<u32>(1u)));
-  return waterSceneSampleInRect(pixelPosition, vec2<f32>(0.0), sizeF);
-}
-
-fn waterRefractedSceneSampleBilateralInRect(
-  original: WaterSceneSample,
-  pixelPosition: vec2<f32>,
-  waterSurfaceDepthM: f32,
-  slopeToleranceM: f32,
-  offset: vec2<f32>,
-  projection: vec4<f32>,
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-) -> WaterSceneSample {
-  if (all(abs(offset) <= vec2<f32>(1e-5))) {
-    return original;
-  }
-  let rawColorDims = textureDimensions(${backdropTexIdent});
-  let hasValidBackdrop = rawColorDims.x > 1u || rawColorDims.y > 1u;
-  let colorSize = max(vec2<i32>(rawColorDims), vec2<i32>(1));
-  let depthSize = max(vec2<i32>(textureDimensions(slwOpaqueRawDepthTexture)), vec2<i32>(1));
-  let colorSizeF = vec2<f32>(colorSize);
-  let depthSizeF = vec2<f32>(depthSize);
-  let invDepthSize = vec2<f32>(1.0) / depthSizeF;
-  let depthRect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, depthSizeF);
-  let minDepthPx = vec2<i32>(floor(depthRect.xy));
-  let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
-  let colorScale = colorSizeF / depthSizeF;
-  let colorRect = waterNormalizeSubViewportRectPx(depthRect.xy * colorScale, depthRect.zw * colorScale, colorSizeF);
-  let minColorPx = vec2<i32>(floor(colorRect.xy));
-  let maxColorPx = max(minColorPx, vec2<i32>(floor(colorRect.zw)) - vec2<i32>(1));
-  let displacedDepthPos = waterClampSubViewportRectPos(pixelPosition + offset, depthRect.xy, depthRect.zw, depthSizeF);
-  //  SingleLayerWaterCommon:123, 129: bias UV by (0.5 / 256.0) * InvTexSize before 2x2 Gather block selection.
-  let biasedUv = displacedDepthPos * invDepthSize + vec2<f32>(0.5 / 256.0) * invDepthSize;
-  let position = biasedUv * depthSizeF - vec2<f32>(0.5);
-  let first = vec2<i32>(floor(position));
-  let fraction = fract(position);
-  var colorSum = vec3<f32>(0.0);
-  var sceneDepthSum = 0.0;
-  var uvSum = vec2<f32>(0.0);
-  var weightsSum = 0.0;
-  for (var y = 0; y < 2; y++) {
-    for (var x = 0; x < 2; x++) {
-      let bilinearWeight = select(1.0 - fraction.x, fraction.x, x == 1) *
-        select(1.0 - fraction.y, fraction.y, y == 1);
-      let depthPixel = clamp(first + vec2<i32>(x, y), minDepthPx, maxDepthPx);
-      let tapDepthPos = vec2<f32>(depthPixel) + vec2<f32>(0.5);
-      let tapDeviceZ = textureLoad(slwOpaqueRawDepthTexture, depthPixel, 0);
-      let tapSceneDepth = waterConvertFromDeviceZ(tapDeviceZ, projection);
-      //  SingleLayerWaterCommon:138: reject foreground taps where (SceneDepth + SlopeTolerance) < WaterSurfaceSceneDepth.
-      let bilateralWeight = select(0.0, 1.0, (tapSceneDepth + slopeToleranceM) >= waterSurfaceDepthM);
-      let finalWeight = bilinearWeight * bilateralWeight;
-      if (finalWeight > 0.0) {
-        weightsSum += finalWeight;
-        sceneDepthSum += tapSceneDepth * finalWeight;
-        if (hasValidBackdrop) {
-          let colorTapPos = waterClampSubViewportRectPos(tapDepthPos * colorScale, colorRect.xy, colorRect.zw, colorSizeF);
-          let colorPixel = clamp(vec2<i32>(floor(colorTapPos)), minColorPx, maxColorPx);
-          colorSum += textureLoad(${backdropTexIdent}, colorPixel, 0).rgb * finalWeight;
-        }
-        uvSum += tapDepthPos * finalWeight;
-      }
-    }
-  }
-  if (weightsSum <= 1e-5) {
-    return original;
-  }
-  let invWeightsSum = 1.0 / weightsSum;
-  let outSceneDepth = sceneDepthSum * invWeightsSum;
-  let outDeviceZ = waterConvertToDeviceZ(outSceneDepth, projection);
-  let activeSpan = max(depthRect.zw - depthRect.xy, vec2<f32>(1.0));
-  let viewportUv = clamp((uvSum * invWeightsSum - depthRect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
-  return WaterSceneSample(colorSum * invWeightsSum, outDeviceZ, viewportUv);
-}`;
-}
-
-const SLW_HELPERS_WGSL = /* wgsl */ `const SLW_FOUR_PI: f32 = 12.566370614359172;
-const SLW_CAMERA_IS_UNDERWATER: bool = false;
-fn slwSchlickPhase(g: f32, cosTheta: f32) -> f32 {
-  let k = 1.55 * g - 0.55 * g * g * g; let d = max(1.0 + k * cosTheta, 1e-4); return (1.0 - k * k) / (SLW_FOUR_PI * d * d);
-}
-fn slwWaterRefract(viewDir: vec3<f32>, normalWS: vec3<f32>, eta: f32) -> vec4<f32> {
-  let cosI = dot(viewDir, normalWS); let cosT2 = 1.0 - eta * eta * (1.0 - cosI * cosI);
-  if (cosT2 < 0.0) { return vec4<f32>(reflect(-viewDir, normalWS), 0.0); }
-  return vec4<f32>((eta * cosI - select(-1.0, 1.0, cosI >= 0.0) * sqrt(cosT2)) * normalWS - eta * viewDir, 1.0);
-}
-fn slwEvaluateLightPhase(hasRay: bool, rayDir: vec3<f32>, toLightDir: vec3<f32>, g: f32) -> f32 {
-  return select(0.0, slwSchlickPhase(g, dot(-toLightDir, rayDir)), hasRay);
-}
-fn slwViewportRect(bdSize: vec2<f32>) -> vec4<f32> {
-  let vpOff = max(u_view.frame_time_viewport.zw, vec2<f32>(0.0));
-  let vpW = f32(u_view.view_flags.y & 0xffffu); let vpH = f32((u_view.view_flags.y >> 16u) & 0xffffu);
-  let rmin = clamp(vpOff, vec2<f32>(0.0), max(bdSize - vec2<f32>(1.0), vec2<f32>(0.0)));
-  return vec4<f32>(rmin, clamp(rmin + select(bdSize, vec2<f32>(vpW, vpH), vpW > 1.0 && vpH > 1.0), rmin + vec2<f32>(1.0), bdSize));
-}
-fn slwBufferOffsetPx(nWS: vec3<f32>, gnWS: vec3<f32>, strength: f32, biasM: f32, bDepthM: f32, sDepthM: f32, aspan: vec2<f32>, bdSize: vec2<f32>) -> vec2<f32> {
-  let vn = normalize((u_view.view_mat * vec4<f32>(nWS, 0.0)).xyz); let vgn = normalize((u_view.view_mat * vec4<f32>(gnWS, 0.0)).xyz);
-  let ps = vec2<f32>(length(vec3<f32>(u_view.view_proj[0].x, u_view.view_proj[1].x, u_view.view_proj[2].x)), length(vec3<f32>(u_view.view_proj[0].y, u_view.view_proj[1].y, u_view.view_proj[2].y)));
-  let gate = clamp((bDepthM - sDepthM - biasM) / max(0.01, clamp(abs(biasM * 0.5), 0.0, 0.50)), 0.0, 1.0) * 4.0 * clamp((bDepthM - sDepthM) / 0.30, 0.0, 1.0);
-  return (vgn.xy - vn.xy) * (strength - 1.0) * vec2<f32>(0.1656, -0.1656) * ps * gate * aspan;
-}
-fn slwVolumeLuminance(surf: SingleLayerWaterSurfaceData, refr: WaterSceneSample, wpos: vec3<f32>, vDepthM: f32, rect: vec4<f32>, bdSize: vec2<f32>, ambIrr: vec3<f32>, vDir: vec3<f32>, eBrdf: vec3<f32>) -> vec3<f32> {
-  let scatt = max(surf.scattering, vec3<f32>(0.0)); let ext = scatt + max(surf.absorption, vec3<f32>(0.0));
-  let cscale = mix(vec3<f32>(1.0), max(surf.colorScaleBehindWater, vec3<f32>(0.0)), clamp(vDepthM * 2.0, 0.0, 1.0));
-  let buv = clamp(clamp(rect.xy + refr.uv * max(rect.zw - rect.xy, vec2<f32>(1.0)), vec2<f32>(0.0), bdSize) / bdSize, vec2<f32>(0.0), vec2<f32>(1.0));
-  let bwh = u_view.inv_view_proj * vec4<f32>(buv.x * 2.0 - 1.0, 1.0 - buv.y * 2.0, max(1e-12, refr.rawDepth), 1.0);
-  let bw = select(wpos, bwh.xyz / bwh.w, abs(bwh.w) > 1e-8);
-  let bLum = (refr.color / max(u_view.camera_pos_exposure.w, 1e-4)) * exp(-max(0.0, wpos.y - bw.y) * ext);
-  let trans = exp(-ext * vDepthM); let sScatt = clamp(scatt * (vec3<f32>(1.0) - trans) / max(ext, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return ((ambIrr * 0.25 + vDir) * sScatt + trans * (bLum * cscale)) * (vec3<f32>(1.0) - eBrdf);
-}
-fn slwEvalEnvIrradianceRot(d: vec3<f32>) -> vec3<f32> {
-  if (u_view.env_sky_sh[6].w > 0.5) {
-    let shLin = vec4<f32>(d, 1.0); let shQuad = d.xyzz * d.yzzx; let shDiff = d.x * d.x - d.y * d.y;
-    let shA = vec3<f32>(dot(u_view.env_sky_sh[0], shLin), dot(u_view.env_sky_sh[1], shLin), dot(u_view.env_sky_sh[2], shLin));
-    let shB = vec3<f32>(dot(u_view.env_sky_sh[3], shQuad), dot(u_view.env_sky_sh[4], shQuad), dot(u_view.env_sky_sh[5], shQuad));
-    return max(shA + shB + u_view.env_sky_sh[6].xyz * shDiff, vec3<f32>(0.0));
-  }
-  return max(textureSampleLevel(t_env_cube, s_env_cube, d, u_view.env_meta.y).rgb, vec3<f32>(0.0));
-}
-fn slwSampleRefractedBelowWater(
-  original: WaterSceneSample,
-  pixelPosition: vec2<f32>,
-  waterSurfaceDepthM: f32,
-  slopeToleranceM: f32,
-  waterDepthGradPx: vec2<f32>,
-  offset: vec2<f32>,
-  projection: vec4<f32>,
-  rectMinPx: vec2<f32>,
-  rectMaxPx: vec2<f32>,
-  wposY: f32,
-  origPosY: f32,
-  waterYGradPx: vec2<f32>,
-  cameraUnderwater: bool,
-) -> WaterSceneSample {
-  if (cameraUnderwater || all(abs(offset) <= vec2<f32>(1e-5))) {
-    return waterRefractedSceneSampleBilateralInRect(original, pixelPosition, waterSurfaceDepthM, slopeToleranceM, offset, projection, rectMinPx, rectMaxPx);
-  }
-  let depthSize = max(vec2<i32>(textureDimensions(slwOpaqueRawDepthTexture)), vec2<i32>(1));
-  let depthSizeF = vec2<f32>(depthSize);
-  let invDepthSize = vec2<f32>(1.0) / depthSizeF;
-  let depthRect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, depthSizeF);
-  let activeSpan = max(depthRect.zw - depthRect.xy, vec2<f32>(1.0));
-  let minDepthPx = vec2<i32>(floor(depthRect.xy));
-  let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
-  let displacedDepthPos = waterClampSubViewportRectPos(pixelPosition + offset, depthRect.xy, depthRect.zw, depthSizeF);
-  let biasedUv = displacedDepthPos * invDepthSize + vec2<f32>(0.5 / 256.0) * invDepthSize;
-  let position = biasedUv * depthSizeF - vec2<f32>(0.5);
-  let first = vec2<i32>(floor(position));
-  let fraction = fract(position);
-  let baseWaterCeilY = max(wposY, origPosY);
-  let heightTolM = clamp(length(waterYGradPx) + 0.06, 0.06, 0.25);
-  var colorSum = vec3<f32>(0.0);
-  var sceneDepthSum = 0.0;
-  var uvSum = vec2<f32>(0.0);
-  var weightsSum = 0.0;
-  for (var y = 0; y < 2; y++) {
-    for (var x = 0; x < 2; x++) {
-      let bilinearWeight = select(1.0 - fraction.x, fraction.x, x == 1) * select(1.0 - fraction.y, fraction.y, y == 1);
-      let depthPixel = clamp(first + vec2<i32>(x, y), minDepthPx, maxDepthPx);
-      let tapDepthPos = vec2<f32>(depthPixel) + vec2<f32>(0.5);
-      let tapDeltaPx = tapDepthPos - pixelPosition;
-      let expectedWaterDepthM = max(0.0, waterSurfaceDepthM + clamp(dot(waterDepthGradPx, tapDeltaPx), -2.0, 2.0));
-      let tapDeviceZ = textureLoad(slwOpaqueRawDepthTexture, depthPixel, 0);
-      let tapSceneDepth = waterConvertFromDeviceZ(tapDeviceZ, projection);
-      let tapUv = clamp((tapDepthPos - depthRect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
-      let depthAccept = select(0.0, 1.0, (tapSceneDepth + slopeToleranceM) >= expectedWaterDepthM);
-      var heightAccept = 1.0;
-      if (tapDeviceZ > 1e-6) {
-        let tapWorldH = u_view.inv_view_proj * vec4<f32>(tapUv.x * 2.0 - 1.0, 1.0 - tapUv.y * 2.0, tapDeviceZ, 1.0);
-        let tapWaterCeilY = baseWaterCeilY + clamp(dot(waterYGradPx, tapDeltaPx), -0.5, 1.5);
-        let tapWorldY = select(tapWaterCeilY, tapWorldH.y / tapWorldH.w, abs(tapWorldH.w) > 1e-8);
-        heightAccept = 1.0 - smoothstep(0.0, heightTolM, tapWorldY - tapWaterCeilY);
-      }
-      let finalWeight = bilinearWeight * depthAccept * heightAccept;
-      if (finalWeight > 0.0) {
-        weightsSum += finalWeight;
-        sceneDepthSum += tapSceneDepth * finalWeight;
-        colorSum += waterSceneSampleInRect(tapDepthPos, depthRect.xy, depthRect.zw).color * finalWeight;
-        uvSum += tapDepthPos * finalWeight;
-      }
-    }
-  }
-  if (weightsSum <= 1e-5) {
-    return original;
-  }
-  let invWeightsSum = 1.0 / weightsSum;
-  let outSceneDepth = sceneDepthSum * invWeightsSum;
-  let outDeviceZ = waterConvertToDeviceZ(outSceneDepth, projection);
-  let viewportUv = clamp((uvSum * invWeightsSum - depthRect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
-  return WaterSceneSample(colorSum * invWeightsSum, outDeviceZ, viewportUv);
-}
-fn slwClampAboveWaterViewDepthM(rawViewDepthM: f32, refr: WaterSceneSample, wposY: f32, origPosY: f32, waterYGradPx: vec2<f32>, cameraUnderwater: bool) -> f32 {
-  if (cameraUnderwater || refr.rawDepth <= 1e-6) {
-    return rawViewDepthM;
-  }
-  let heightTolM = clamp(length(waterYGradPx) + 0.06, 0.06, 0.25);
-  let waterCeilY = max(wposY, origPosY) + heightTolM;
-  let refrUv = clamp(refr.uv, vec2<f32>(0.0), vec2<f32>(1.0));
-  let refrWorldH = u_view.inv_view_proj * vec4<f32>(refrUv.x * 2.0 - 1.0, 1.0 - refrUv.y * 2.0, refr.rawDepth, 1.0);
-  let refrWorldY = select(waterCeilY, refrWorldH.y / refrWorldH.w, abs(refrWorldH.w) > 1e-8);
-  return select(rawViewDepthM, min(rawViewDepthM, max(wposY - origPosY, 0.0) * 2.0), refrWorldY > waterCeilY);
-}
-fn slwPlanarReflectionFrustumFade(viewProj: mat4x4<f32>, plane: vec4<f32>, capture: vec4<f32>, position: vec3<f32>, normal: vec3<f32>, toEye: vec3<f32>) -> f32 {
-  if (capture.x == 0.0) {
-    return 1.0;
-  }
-  var hasLookup = false;
-  var lookup = vec2<f32>(0.5);
-  let normalTiltSq = dot(normal - plane.xyz, normal - plane.xyz);
-  if (capture.y > 0.0 && normalTiltSq > 1.6e-5) {
-    let probe = viewProj * vec4<f32>(position + reflect(-toEye, normal) * capture.y, 1.0);
-    if (probe.w > 0.0) {
-      lookup = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-      hasLookup = true;
-    }
-  }
-  if (!hasLookup) {
-    let clip = viewProj * vec4<f32>(position, 1.0);
-    if (clip.w <= 0.0) {
-      return 0.0;
-    }
-    lookup = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-  }
-  let overshoot = max(max(-lookup.x, lookup.x - 1.0), max(-lookup.y, lookup.y - 1.0));
-  return 1.0 - smoothstep(0.01, 0.09, overshoot);
-}
-fn slwRotateEnvAxis(a: vec3<f32>, eqi: vec3<f32>, ew: f32) -> vec3<f32> {
-  let t = 2.0 * cross(eqi, a);
-  return a + ew * t + cross(eqi, t);
-}
-fn slwDistantSkyScatteredLuminance() -> vec3<f32> {
-  let hasIbl = u_view.env_meta.x > 0.0;
-  let hasSh = u_view.env_sky_sh[6].w > 0.5;
-  if (!hasIbl && !hasSh) {
-    return vec3<f32>(0.0);
-  }
-  let envScale = select(1.0, u_view.env_meta.x, hasIbl) * max(u_mat.normal_extra.z, 0.0);
-  if (envScale <= 0.0) {
-    return vec3<f32>(0.0);
-  }
-  let er = u_view.env_rotation; let eqi = vec3<f32>(-er.x, -er.y, -er.z);
-  let ax = slwRotateEnvAxis(vec3<f32>(1.0, 0.0, 0.0), eqi, er.w);
-  let ay = slwRotateEnvAxis(vec3<f32>(0.0, 1.0, 0.0), eqi, er.w);
-  let az = slwRotateEnvAxis(vec3<f32>(0.0, 0.0, 1.0), eqi, er.w);
-  let sumSix = slwEvalEnvIrradianceRot(ax) + slwEvalEnvIrradianceRot(-ax) +
-    slwEvalEnvIrradianceRot(ay) + slwEvalEnvIrradianceRot(-ay) +
-    slwEvalEnvIrradianceRot(az) + slwEvalEnvIrradianceRot(-az);
-  return (sumSix * (1.0 / 6.0)) * envScale;
-}
-fn slwResolveSkyDiffuseIrradiance(nWS: vec3<f32>, hasEnv: bool, baseHemiRaw: vec3<f32>, probeIrr: vec3<f32>, probeBlend: f32, lumenTrGi: vec4<f32>) -> vec3<f32> {
-  if (!hasEnv) {
-    return baseHemiRaw;
-  }
-  let iblScale = u_view.env_meta.x * u_mat.normal_extra.z;
-  let er = u_view.env_rotation; let eqi = vec3<f32>(-er.x, -er.y, -er.z);
-  let fallbackIrr = mix(slwEvalEnvIrradianceRot(slwRotateEnvAxis(nWS, eqi, er.w)) * iblScale, probeIrr, probeBlend);
-  return mix(fallbackIrr, lumenTrGi.rgb, lumenTrGi.a);
-}
-var<private> slwCausticsWaterLevelY: f32 = 0.0;
-var<private> slwCausticsFlowVelXZ: vec2<f32> = vec2<f32>(0.0);
-var<private> slwCausticsEffIntensity: f32 = 0.0;
-fn slwResetCausticsSurfaceContext(origPosY: f32, fallbackIntensity: f32, isFarMesh: bool) {
-  slwCausticsWaterLevelY = origPosY;
-  slwCausticsFlowVelXZ = vec2<f32>(0.0);
-  slwCausticsEffIntensity = select(max(fallbackIntensity, 0.0), 0.0, isFarMesh);
-}
-fn slwRecordCausticsSurfaceContext(waterLevelY: f32, flowVelXZ: vec2<f32>, effIntensity: f32) {
-  slwCausticsWaterLevelY = waterLevelY;
-  slwCausticsFlowVelXZ = flowVelXZ;
-  slwCausticsEffIntensity = max(effIntensity, 0.0);
-}
-fn slwLuminance(rgb: vec3<f32>) -> f32 {
-  return dot(max(rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-fn slwCausticHash2(cell: vec2<i32>) -> vec2<f32> {
-  var v = bitcast<vec2<u32>>(cell) * vec2<u32>(1664525u, 1013904223u) + vec2<u32>(1013904223u, 1664525u);
-  v.x += v.y * 1664525u;
-  v.y += v.x * 1664525u;
-  v ^= v >> vec2<u32>(16u);
-  v.x += v.y * 1664525u;
-  v.y += v.x * 1664525u;
-  v ^= v >> vec2<u32>(16u);
-  return vec2<f32>(v >> vec2<u32>(8u)) * (1.0 / 16777216.0);
-}
-const SLW_CAUSTIC_TWO_PI: f32 = 6.283185307;
-fn slwCausticVoronoiWeb(baseP: vec2<f32>, offsetP: vec2<f32>, phase: f32) -> f32 {
-  let baseFloor = floor(baseP);
-  let offFloor = floor(offsetP);
-  var ip = vec2<i32>(baseFloor) + vec2<i32>(offFloor);
-  let fpRaw = (baseP - baseFloor) + (offsetP - offFloor);
-  let carry = vec2<i32>(floor(fpRaw));
-  ip += carry;
-  let fp = fpRaw - vec2<f32>(carry);
-  var minDistSq = 4.0;
-  for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
-    for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
-      let off = vec2<i32>(ox, oy);
-      let rnd = slwCausticHash2(ip + off);
-      let pt = vec2<f32>(off) + vec2<f32>(0.5) + 0.42 * sin(vec2<f32>(phase) + SLW_CAUSTIC_TWO_PI * rnd) - fp;
-      minDistSq = min(minDistSq, dot(pt, pt));
-    }
-  }
-  return sqrt(minDistSq);
-}
-fn slwEvalSeabedCaustics(
-  behindWorld: vec3<f32>,
-  colDepthM: f32,
-  effDepthM: f32,
-  sunDir: vec3<f32>,
-  ior: f32,
-  timeS: f32,
-  flowAdvection: vec2<f32>,
-  envelopeWeight: f32,
-  maxOpticalTrans: f32,
-) -> vec3<f32> {
-  var result = vec3<f32>(0.0);
-  let sunElev = smoothstep(0.05, 0.35, sunDir.y);
-  let shoreOnset = smoothstep(0.04, 0.25, effDepthM);
-  let depthDiffusion = exp(-effDepthM * 0.65) * (1.0 - smoothstep(2.5, 4.5, effDepthM));
-  let envelope = sunElev * shoreOnset * depthDiffusion * envelopeWeight;
-  if (envelope * maxOpticalTrans > 2e-3) {
-    let refrIn = refract(-sunDir, vec3<f32>(0.0, 1.0, 0.0), 1.0 / max(ior, 1.01));
-    let projXZ = behindWorld.xz - refrIn.xz * (colDepthM / max(-refrIn.y, 0.25)) - flowAdvection;
-    let warpSpatial = fract(vec2<f32>(
-      projXZ.y * (1.15 / SLW_CAUSTIC_TWO_PI),
-      projXZ.x * (1.07 / SLW_CAUSTIC_TWO_PI),
-    )) * SLW_CAUSTIC_TWO_PI;
-    let warpPhase = vec2<f32>(
-      fract(timeS * (0.9 / SLW_CAUSTIC_TWO_PI)) * SLW_CAUSTIC_TWO_PI,
-      fract(timeS * (0.82 / SLW_CAUSTIC_TWO_PI)) * SLW_CAUSTIC_TWO_PI,
-    );
-    let warp = vec2<f32>(
-      sin(warpSpatial.x + warpPhase.x),
-      cos(warpSpatial.y - warpPhase.y),
-    ) * 0.22;
-    let rot = mat2x2<f32>(vec2<f32>(0.80, -0.60), vec2<f32>(0.60, 0.80));
-    let baseP1 = projXZ * 1.45 + warp * 1.4;
-    let offsetP1 = vec2<f32>(timeS * 0.24, -timeS * 0.19);
-    let baseP2 = (rot * projXZ) * 2.15 - warp * 1.1;
-    let offsetP2 = vec2<f32>(-timeS * 0.28, timeS * 0.22);
-    let phase1 = fract(timeS * (1.55 / SLW_CAUSTIC_TWO_PI)) * SLW_CAUSTIC_TWO_PI;
-    let phase2 = fract(fract(timeS * (1.85 / SLW_CAUSTIC_TWO_PI)) + (2.1 / SLW_CAUSTIC_TWO_PI)) * SLW_CAUSTIC_TWO_PI;
-    var w1 = 0.0;
-    var w2 = 0.0;
-    for (var webIdx = 0u; webIdx < 2u; webIdx = webIdx + 1u) {
-      let wVal = slwCausticVoronoiWeb(
-        select(baseP1, baseP2, webIdx == 1u),
-        select(offsetP1, offsetP2, webIdx == 1u),
-        select(phase1, phase2, webIdx == 1u),
-      );
-      if (webIdx == 0u) {
-        w1 = wVal;
-      } else {
-        w2 = wVal;
-      }
-    }
-    // Superpose both Voronoi F1 ridge webs (rather than min(w1, w2), which cancels single-layer filaments)
-    // so focused caustic ribbons and bright nodal junctions remain crisp and zero-mean energy conserving.
-    let f1 = pow(clamp(w1 * 1.28, 0.0, 1.38), 3.2);
-    let f2 = pow(clamp(w2 * 1.28, 0.0, 1.38), 3.2);
-    let web = (f1 + f2) * 0.55 + f1 * f2 * 0.75;
-    let web_soft = web / (1.0 + 0.55 * web);
-    let disp = clamp(effDepthM * 0.04, 0.0, 0.07) * (w1 - w2);
-    let chroma = clamp(vec3<f32>(1.0 + disp, 1.0, 1.0 - disp), vec3<f32>(0.93), vec3<f32>(1.07));
-    let focused = 2.25 * (chroma * web_soft - vec3<f32>(0.135));
-    result = focused * envelope;
-  }
-  return result;
-}
-// Single-exit structure avoids helper-lane control-flow miscompilation on discard-capable
-// 4-BGL water fragment shaders while reusing the primary directional sun radiance evaluated once.
-fn slwApplySeabedCaustics(
-  surf: SingleLayerWaterSurfaceData,
-  refr: WaterSceneSample,
-  wpos: vec3<f32>,
-  vDepthM: f32,
-  rect: vec4<f32>,
-  bdSize: vec2<f32>,
-  ambIrr: vec3<f32>,
-  eBrdf: vec3<f32>,
-  viewDirWS: vec3<f32>,
-  sunDirWS: vec3<f32>,
-  sunRadiance: vec3<f32>,
-  ior: f32,
-  timeS: f32,
-  cameraUnderwater: bool,
-  isFarMesh: bool,
-) -> vec3<f32> {
-  var result = vec3<f32>(0.0);
-  let effIntensity = slwCausticsEffIntensity;
-  let dirLum = slwLuminance(sunRadiance);
-  let eSun = dirLum * max(sunDirWS.y, 0.0);
-  let baseActive = !isFarMesh && !cameraUnderwater && effIntensity > 1e-3 && refr.rawDepth > 1e-6 && sunDirWS.y > 0.05 && eSun > 1e-6;
-  let buv = clamp(clamp(rect.xy + refr.uv * max(rect.zw - rect.xy, vec2<f32>(1.0)), vec2<f32>(0.0), bdSize) / bdSize, vec2<f32>(0.0), vec2<f32>(1.0));
-  let bwh = u_view.inv_view_proj * vec4<f32>(buv.x * 2.0 - 1.0, 1.0 - buv.y * 2.0, max(1e-12, refr.rawDepth), 1.0);
-  let hasValidW = abs(bwh.w) > 1e-8;
-  let bw = select(wpos, bwh.xyz / select(1.0, bwh.w, hasValidW), hasValidW);
-  let waterLevelY = slwCausticsWaterLevelY;
-  let colDepthM = max(waterLevelY - bw.y, 0.0);
-  let effDepthM = min(colDepthM, max(vDepthM, colDepthM * 0.5));
-  let vpHeightPx = max(rect.w - rect.y, 1.0);
-  let projScaleY = length(vec3<f32>(u_view.view_proj[0].y, u_view.view_proj[1].y, u_view.view_proj[2].y));
-  let behindDepthM = max(waterConvertFromDeviceZ(refr.rawDepth, u_view.ssr_proj_meta), 0.0);
-  let pixelSpanM = select(
-    behindDepthM * (2.0 / max(projScaleY * vpHeightPx, 1.0)),
-    2.0 / max(projScaleY * vpHeightPx, 1e-4),
-    u_view.ssr_proj_meta.z >= 0.5,
-  );
-  let footM = pixelSpanM / max(abs(viewDirWS.y), 0.06);
-  let fNyquist = 1.0 - smoothstep(0.10, 0.42, footM);
-  let scatt = max(surf.scattering, vec3<f32>(0.0));
-  let ext = scatt + max(surf.absorption, vec3<f32>(0.0));
-  let lightTrans = exp(-max(0.0, wpos.y - bw.y) * ext);
-  let trans = exp(-ext * vDepthM);
-  let exitTrans = clamp(vec3<f32>(1.0) - eBrdf, vec3<f32>(0.0), vec3<f32>(1.0));
-  let beerExit = trans * lightTrans * exitTrans;
-  let maxOpticalTrans = max(beerExit.r, max(beerExit.g, beerExit.b));
-  let preEnvelope = effIntensity * fNyquist * smoothstep(0.04, 0.25, effDepthM) * exp(-effDepthM * 0.65) * (1.0 - smoothstep(2.5, 4.5, effDepthM));
-  let valid = baseActive && hasValidW && bw.y < waterLevelY - 0.02 && !(effDepthM <= 0.04 || effDepthM >= 4.5) && fNyquist > 1e-4 && preEnvelope * maxOpticalTrans > 2e-3;
-  if (valid) {
-    let ambLum = slwLuminance(ambIrr);
-    let etaSun = eSun / (eSun + ambLum + 1e-3);
-    let cSun = clamp(sunRadiance / max(dirLum, 1e-4), vec3<f32>(0.5), vec3<f32>(1.5));
-    let weight = effIntensity * fNyquist * etaSun;
-    let flowVel = slwCausticsFlowVelXZ;
-    let flowSpeedSq = dot(flowVel, flowVel);
-    let hasFlow = flowSpeedSq > 1e-4;
-    let flowFade = select(0.0, smoothstep(1e-4, 2.5e-3, flowSpeedSq), hasFlow);
-    let ph0 = fract(timeS * 0.125);
-    let ph1 = fract(ph0 + 0.5);
-    let wBlend = select(0.0, abs(2.0 * ph0 - 1.0), hasFlow);
-    let adv0 = select(vec2<f32>(0.0), flowVel * (flowFade * (ph0 - 0.5) * 0.48), hasFlow);
-    let adv1 = flowVel * (flowFade * (ph1 - 0.5) * 0.48) + vec2<f32>(0.73, 0.41) * flowFade;
-    let tapCount = select(1u, 2u, hasFlow);
-    var modRgb = vec3<f32>(0.0);
-    for (var tapIdx = 0u; tapIdx < tapCount; tapIdx = tapIdx + 1u) {
-      let adv = select(adv0, adv1, tapIdx == 1u);
-      let wTap = select(1.0 - wBlend, wBlend, tapIdx == 1u);
-      modRgb += slwEvalSeabedCaustics(bw, colDepthM, effDepthM, sunDirWS, ior, timeS, adv, weight, maxOpticalTrans) * wTap;
-    }
-    let causticsDelta = cSun * modRgb;
-    let cscale = mix(vec3<f32>(1.0), max(surf.colorScaleBehindWater, vec3<f32>(0.0)), clamp(vDepthM * 2.0, 0.0, 1.0));
-    let bLum = (refr.color / max(u_view.camera_pos_exposure.w, 1e-4)) * lightTrans;
-    let clampedDelta = clamp(causticsDelta, vec3<f32>(-0.35), vec3<f32>(1.5));
-    result = select(vec3<f32>(0.0), trans * (bLum * cscale) * clampedDelta * exitTrans, any(abs(causticsDelta) > vec3<f32>(1e-6)));
-  }
-  return result;
-}`;
 
 const packView = new DataView(new ArrayBuffer(4));
 
@@ -735,12 +184,6 @@ export function packSingleLayerWaterMaterialParameters(
     }
   }
   return out;
-}
-
-function resolveSlwCausticsFallbackExpr(slots: readonly SlwParamSlot[]): string {
-  const slot = slots.find((entry) => entry.name === 'causticsMaxIntensity');
-  if (slot === undefined || slot.kind !== 'f32') return '0.0';
-  return `max(u_mat.extra[${slot.slotIndex}].x, 0.0)`;
 }
 
 function rewriteParamReads(wgsl: string, slots: readonly SlwParamSlot[]): string {
@@ -893,96 +336,28 @@ function buildSlwGroup1Plan(
   };
 }
 
-function buildSlwVertexHooks(mode: SlwVertexFactoryMode, hasDeform: boolean, temporal: boolean) {
-  const qt =
-    mode === 'quadtree'
-      ? 'true'
-      : mode === 'static-mesh'
-        ? 'false'
-        : '(isQuadTreeDrawActive() && waterMeshInstanceTransformIndex(_slw_inst) == 0u)';
-  const deformWgsl = hasDeform
-    ? '\n  clearRecordedVertexCrestFields(); if (!_slw_tile.far) { let _slw_def = deform_water_vertex(waterDeformationInput(_slw_tile.bodyIndex, _slw_tile.waveBodyIndex, _slw_opos, _slw_opos, _slw_onrm, u_view.camera_pos_exposure.xyz, _slw_tile.waveRelativeXZ, 0u, waterVertexFlowMPerSec(_slw_nflow))); _slw_wpos = _slw_def.currentPositionM; _slw_ppos = _slw_def.previousPositionM; _slw_wnrm = _slw_def.currentNormalYUp; }'
-    : '\n  clearRecordedVertexCrestFields();';
-  const temporalWgsl = temporal
-    ? '\n  out.slw_curr_clip = u_view.view_proj * vec4<f32>(_slw_wpos, 1.0); out.slw_prev_clip = u_view.ssr_prev_view_proj * vec4<f32>(_slw_ppos, 1.0);'
-    : '';
-  const tVars = temporal
-    ? [
-        { name: 'slw_curr_clip', type: 'vec4<f32>' },
-        { name: 'slw_prev_clip', type: 'vec4<f32>' },
-      ]
-    : [];
-  return {
-    extraVaryings: [
-      { name: 'slw_orig_pos', type: 'vec3<f32>' },
-      { name: 'slw_orig_n', type: 'vec3<f32>' },
-      { name: 'slw_flow_xz', type: 'vec2<f32>' },
-      { name: 'slw_crest_conv', type: 'vec2<f32>' },
-      { name: 'slw_ids', type: 'vec3<u32>', interpolate: 'flat' as const },
-      ...tVars,
-    ],
-    vsExtraVaryingsWgsl: `  let _slw_inst = u32(max(obj.params1.x, 0.0) + 0.5); let _slw_qt = ${qt}; let _slw_tile = waterMeshTileVertex(pos, _slw_inst);\n  let _slw_mn = select(vec3<f32>(0.0, 1.0, 0.0), out.world_n, dot(out.world_n, out.world_n) > 1e-6);\n  let _slw_opos = select(wp.xyz, _slw_tile.position, _slw_qt); let _slw_onrm = select(_slw_mn, vec3<f32>(0.0, 1.0, 0.0), _slw_qt);\n  let _slw_nflow = select(vec2<f32>(0.0), waterVertexFlowXZ(vec4<f32>(tangent.xyz, out.v_alpha), obj.world), !_slw_qt && has_vcolor);\n  let _slw_bd = readWaterBodyData(_slw_tile.bodyIndex); var _slw_wpos = _slw_opos; var _slw_ppos = _slw_opos; var _slw_wnrm = _slw_onrm;${deformWgsl}\n  _ = _slw_ppos; out.slw_orig_pos = _slw_opos; out.slw_orig_n = _slw_onrm;\n  out.slw_flow_xz = _slw_nflow * select(10.24, _slw_bd.depthsAndHeight.w, _slw_bd.depthsAndHeight.w > 0.0); out.slw_crest_conv = select(vec2<f32>(0.0), takeRecordedOrEvaluateWaterWaveCrestFields(_slw_tile.waveBodyIndex, _slw_tile.bodyIndex, _slw_opos.xz, _slw_bd.timeAndMask.x), !_slw_tile.far); out.slw_ids = vec3<u32>(_slw_inst, _slw_tile.bodyIndex, select(0u, 1u, _slw_tile.far) | select(0u, 2u, _slw_tile.waveBodyIndex != _slw_tile.bodyIndex));${temporalWgsl}`,
-    vsClipOverrideWgsl:
-      '  out.local_pos = pos; out.world_pos = _slw_wpos; out.world_n = _slw_wnrm; out.pos = u_view.view_proj * vec4<f32>(_slw_wpos, 1.0);',
-  };
-}
-
-function buildSlwFragmentHooks(variant: SlwVariant, causticsFallbackExpr: string) {
-  const isDeferred = variant !== 'forward';
-  const isCompact = variant === 'deferred-compact' || variant === 'deferred-compact-temporal';
-  const withTemporal =
-    variant === 'deferred-full-temporal' || variant === 'deferred-compact-temporal';
-  const fsSurfaceWgsl = `  let _slw_sdepth = max(waterConvertFromDeviceZ(in.pos.z, u_view.ssr_proj_meta), 0.0); let _slw_sd_grad = vec2<f32>(dpdx(_slw_sdepth), dpdy(_slw_sdepth)); let _slw_wy_grad = vec2<f32>(dpdx(in.world_pos.y), dpdy(in.world_pos.y));
-  var _slw_bdepth0 = 0.0; { let _slw_bd_size0 = vec2<f32>(max(textureDimensions(slwOpaqueRawDepthTexture), vec2<u32>(1u))); let _slw_rect0 = slwViewportRect(_slw_bd_size0); let _slw_sc0 = waterSceneSampleInRect(in.pos.xy, _slw_rect0.xy, _slw_rect0.zw); _slw_bdepth0 = waterConvertFromDeviceZ(_slw_sc0.rawDepth, u_view.ssr_proj_meta); }
-  let _slw_inst = in.slw_ids.x; let _slw_body = select(waterMaterialDrawData.bodyIndex, in.slw_ids.y, in.slw_ids.y != 0u); let _slw_is_far = (in.slw_ids.z & 1u) != 0u; let _slw_wbc = (in.slw_ids.z & 2u) != 0u; let _slw_bcnt = arrayLength(&waterBodyData);
-  let _slw_time = select(u_view.frame_time_viewport.x, waterBodyData[min(_slw_body, max(_slw_bcnt, 1u) - 1u)].timeAndMask.x, _slw_body < _slw_bcnt);
-  let _slw_gn = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.world_n, dot(in.world_n, in.world_n) > 1e-12)); let _slw_on = normalize(select(vec3<f32>(0.0, 1.0, 0.0), in.slw_orig_n, dot(in.slw_orig_n, in.slw_orig_n) > 1e-12));
-  slwResetCausticsSurfaceContext(in.slw_orig_pos.y, ${causticsFallbackExpr}, _slw_is_far); let _slw_surf = evaluate_surface(SingleLayerWaterSurfaceInput(in.local_pos, in.world_pos, _slw_gn, in.world_t, u_view.camera_pos_exposure.xyz - in.world_pos, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, mat_uv, in.slw_crest_conv, vec4<f32>(v_col, v_a), is_front, _slw_time, _slw_inst, _slw_body, select(1u, 2u, _slw_is_far) | select(0u, 4u, _slw_wbc), _slw_sdepth, _slw_on, in.slw_orig_pos, _slw_bdepth0, in.slw_flow_xz, waterMeshWavePhaseAt(_slw_inst, in.slw_orig_pos.xz, in.slw_orig_pos.xz)));
-  let _slw_in_bounds = select(waterMeshCoverageContains(_slw_inst, in.slw_orig_pos.xz) && waterDynamicBoundsContains(_slw_body, in.world_pos), waterFarMeshOutsideBounds(_slw_body, in.world_pos), _slw_is_far);
-  let _slw_is_planar_capture = (u_view.view_flags.x & 32u) != 0u; let _slw_clip_n_len = length(u_view.clip_plane.xyz); let _slw_planar_dist = (dot(in.slw_orig_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w) / max(_slw_clip_n_len, 1e-5); let _slw_planar_self = _slw_is_planar_capture && _slw_clip_n_len > 1e-4 && _slw_planar_dist <= max(0.35, abs(in.world_pos.y - in.slw_orig_pos.y) + 0.15);
-  if (!_slw_in_bounds || _slw_surf.coverage <= 0.0 || _slw_planar_self) { discard; }
-  let _slw_underwater_back = !is_front; let _slw_cam_under = SLW_CAMERA_IS_UNDERWATER || _slw_underwater_back;
-  let _slw_nl2 = dot(_slw_surf.normalWS, _slw_surf.normalWS); let _slw_ugn = normalize(vec3<f32>(_slw_gn.x, max(_slw_gn.y, 0.05), _slw_gn.z)); let _slw_ogn = select(_slw_ugn, -_slw_gn, _slw_underwater_back); n = select(_slw_ogn, _slw_surf.normalWS * inverseSqrt(max(_slw_nl2, 1e-12)), _slw_nl2 > 1e-12);
-  let _slw_opa = clamp(_slw_surf.opacity, 0.0, 1.0); let _slw_wvis = 1.0 - _slw_opa; let _slw_ior = max(_slw_surf.physicalIor, 1.0); let _slw_ir = (_slw_ior - 1.0) / (_slw_ior + 1.0); let _slw_df0 = clamp(_slw_ir * _slw_ir, 0.0, 0.99); var _slw_pr_cov = 0.0;
-  base = max(_slw_surf.baseColor, vec3<f32>(0.0)) * _slw_opa; roughness = clamp(max(_slw_surf.roughness, 0.02), 0.02, 1.0); ao = 1.0; emissive = max(_slw_surf.emissive, vec3<f32>(0.0)); alpha = 1.0;`;
-  const skyIrrWgsl =
-    '    var _slw_lumen_tr_gi = _lumen_tr_gi; if (_lumen_op_gi && (u_view.subsurface_profile_meta.w & 1u) != 0u) { _slw_lumen_tr_gi = kernel_sample_lumen_translucency_gi(in.world_pos, n, u_view.camera_pos_exposure.xyz); } let _slw_base_hemi = select(_base_hemi_raw, mix(_base_hemi_raw, _slw_lumen_tr_gi.rgb, _slw_lumen_tr_gi.a), !has_env); let _slw_sky_irr = select(select(base_hemi_irr, env_irr_out, has_env), slwResolveSkyDiffuseIrradiance(n, has_env, _slw_base_hemi, probe_irr, probe_blend, _slw_lumen_tr_gi), _lumen_op_gi); if (_lumen_op_gi) { indirect_diffuse = base_diff * eval_dielectric_diffuse_kd_dfg(f0_dielectric, dielectric_f90, metallic, surface_dfg) * _slw_sky_irr * ao; }';
-  const baseHooks = {
-    fsSurfaceWgsl,
-    fsSpecularOverrideWgsl:
-      '  f0_dielectric = vec3<f32>(_slw_df0); dielectric_f90 = clamp(50.0 * _slw_df0, 0.0, 1.0); spec_f90 = dielectric_f90; f0 = f0_dielectric;',
-    fsDirectLightingPreLoopWgsl:
-      '  let _slw_rray = slwWaterRefract(v, n, 1.0 / max(_slw_ior, 1.0001)); var _slw_vdir = vec3<f32>(0.0); var _slw_caustic_sun_dir = vec3<f32>(0.0, 1.0, 0.0); var _slw_caustic_sun_rad = vec3<f32>(0.0);',
-    fsDirectLightingDeltaWgsl: SLW_DIR_VOLUME_AND_CAUSTIC_SUN_CAPTURE_WGSL,
-    fsIndirectLightingWgsl: skyIrrWgsl,
-    fsFinishLightingWgsl:
-      '  if (_slw_wvis > 0.0) { let _slw_bd_size = vec2<f32>(max(textureDimensions(slwOpaqueRawDepthTexture), vec2<u32>(1u))); let _slw_rect = slwViewportRect(_slw_bd_size); let _slw_aspan = max(_slw_rect.zw - _slw_rect.xy, vec2<f32>(1.0)); let _slw_stol = max(abs(_slw_sd_grad.x), abs(_slw_sd_grad.y)); let _slw_base_sc = waterSceneSampleInRect(in.pos.xy, _slw_rect.xy, _slw_rect.zw); let _slw_buv0 = clamp(clamp(_slw_rect.xy + _slw_base_sc.uv * _slw_aspan, vec2<f32>(0.0), _slw_bd_size) / _slw_bd_size, vec2<f32>(0.0), vec2<f32>(1.0)); let _slw_bwh0 = u_view.inv_view_proj * vec4<f32>(_slw_buv0.x * 2.0 - 1.0, 1.0 - _slw_buv0.y * 2.0, max(1e-12, _slw_base_sc.rawDepth), 1.0); let _slw_bw0 = select(in.world_pos, _slw_bwh0.xyz / _slw_bwh0.w, abs(_slw_bwh0.w) > 1e-8); let _slw_vert_col_m = max(0.0, in.world_pos.y - _slw_bw0.y); let _slw_gate_depth_m = select(max(0.0, _slw_bdepth0 - _slw_sdepth), min(max(0.0, _slw_bdepth0 - _slw_sdepth), _slw_vert_col_m), _slw_base_sc.rawDepth > 1e-6 && !_slw_cam_under); let _slw_bdepth_pno = _slw_sdepth + _slw_gate_depth_m; let _slw_off_px = slwBufferOffsetPx(n, _slw_ogn, _slw_surf.refractionPixelNormalStrength, _slw_surf.refractionDepthBias, _slw_bdepth_pno, _slw_sdepth, _slw_aspan, _slw_bd_size); let _slw_refr = slwSampleRefractedBelowWater(_slw_base_sc, in.pos.xy, _slw_sdepth, _slw_stol, _slw_sd_grad, _slw_off_px, u_view.ssr_proj_meta, _slw_rect.xy, _slw_rect.zw, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under); let _slw_refr_px = _slw_rect.xy + _slw_refr.uv * _slw_aspan; let _slw_sdepth_refr = max(0.0, _slw_sdepth + clamp(dot(_slw_sd_grad, _slw_refr_px - in.pos.xy), -2.0, 2.0)); let _slw_raw_vdepth = select(max(0.0, waterConvertFromDeviceZ(_slw_refr.rawDepth, u_view.ssr_proj_meta) - _slw_sdepth_refr), _slw_sdepth, SLW_CAMERA_IS_UNDERWATER); let _slw_vdepth = slwClampAboveWaterViewDepthM(_slw_raw_vdepth, _slw_refr, in.world_pos.y, in.slw_orig_pos.y, _slw_wy_grad, _slw_cam_under); let _slw_dfg = surface_dfg; let _slw_ebrdf = clamp(f0_dielectric * _slw_dfg.x + vec3<f32>(_slw_dfg.y * dielectric_f90), vec3<f32>(0.0), vec3<f32>(1.0)); let _slw_vol = slwVolumeLuminance(_slw_surf, _slw_refr, in.world_pos, _slw_vdepth, _slw_rect, _slw_bd_size, _slw_sky_irr, _slw_vdir, _slw_ebrdf); let _slw_caustics = slwApplySeabedCaustics(_slw_surf, _slw_refr, in.world_pos, _slw_vdepth, _slw_rect, _slw_bd_size, _slw_sky_irr, _slw_ebrdf, v, _slw_caustic_sun_dir, _slw_caustic_sun_rad, _slw_ior, _slw_time, _slw_cam_under, _slw_is_far); outgoing_lit = max(outgoing_lit + _slw_wvis * (_slw_vol + _slw_caustics), vec3<f32>(0.0)); }',
-  };
-  if (!isDeferred) return baseHooks;
-  const outStruct = `SlwDef${isCompact ? 'Compact' : 'Full'}${withTemporal ? 'Temporal' : ''}Out`;
-  const encWgsl = isCompact
-    ? '  let _slw_wb = encodeCompactWaterGBuffer(n, _slw_rcov, _slw_df0, roughness, _slw_wf); let _slw_ga = _slw_wb.x; let _slw_gb = _slw_wb.y;'
-    : '  let _slw_ga = encodeFullWaterGBufferNormal(n, roughness, _slw_rcov, _slw_wf); let _slw_gb = encodeFullWaterGBufferSpecular(_slw_df0, _slw_rcov);';
-  const tArg = withTemporal
-    ? ', packSceneTemporalV1(in.slw_curr_clip, in.slw_prev_clip, u_view.ssr_proj_meta, clamp(max(_slw_opa, 0.25), 0.0, 1.0))'
-    : '';
-  return {
-    ...baseHooks,
-    fsIndirectLightingWgsl: `${skyIrrWgsl}
-    let _slw_pr = select(vec4<f32>(0.0), planar_refl, is_front);
-    _slw_pr_cov = clamp(_slw_pr.a, 0.0, 1.0);
-    if (_slw_pr.a > 0.0) {
-      let _slw_pr_rad = _slw_pr.rgb / max(_slw_pr.a, 1e-3);
-      let _slw_pr_single = f0_dielectric * surface_dfg.x + vec3<f32>(surface_dfg.y * dielectric_f90);
-      let _slw_pr_sao = saturate(pow(max(ndotv + ao, 0.0), roughness * roughness) - 1.0 + ao);
-      indirect_specular = (_slw_pr_rad * _slw_pr_single * _slw_pr_sao) * (clamp(_slw_surf.coverage, 0.0, 1.0) * _slw_pr_cov);
-    } else {
-      indirect_specular = vec3<f32>(0.0);
-    }`,
-    fsOutputPreambleWgsl: `struct ${outStruct} { @location(0) color: vec4<f32>, @location(1) gbA: ${isCompact ? 'u32' : 'vec2<u32>'}, @location(2) gbB: u32,${withTemporal ? ' @location(3) temporal: vec4<f32>,' : ''} };`,
-    fsReturnTypeWgsl: outStruct,
-    fsReturnWgsl: `  let _slw_ron = _slw_df0 > 1e-5; let _slw_wf = select(0u, COMPACT_WATER_FLAG_REFLECTIONS, _slw_ron) | select(0u, COMPACT_WATER_FLAG_SSR, _slw_ron && roughness < 0.75); let _slw_rcov = clamp(_slw_surf.coverage, 0.0, 1.0) * clamp(1.0 - _slw_pr_cov, 0.0, 1.0);\n${encWgsl}\n  return ${outStruct}(vec4<f32>(lit_out, direct_out.a), _slw_ga, _slw_gb${tArg});`,
-  };
+function buildSlwShadingModelDefines(isDef: boolean, isTemp: boolean): ReadonlySet<string> {
+  return new Set<string>([
+    'KERNEL_SHADING_MODEL',
+    'KERNEL_NON_METAL',
+    'KERNEL_OPAQUE_SURFACE',
+    'KERNEL_NO_SPECULAR_AA',
+    'KERNEL_NO_FORWARD_QUANTIZATION',
+    'KERNEL_ALLOW_BACKLIT_DIRECT',
+    'KERNEL_SM_V0',
+    'KERNEL_SM_V1',
+    'KERNEL_SM_V2',
+    'KERNEL_SM_U0',
+    'KERNEL_SM_VERTEX',
+    'KERNEL_SM_DIRECT_PRE_LOOP',
+    'KERNEL_SM_DIR_LIGHT',
+    'KERNEL_SM_PLANAR_REFLECTION',
+    'KERNEL_SM_INDIRECT',
+    'KERNEL_SM_FINISH',
+    ...(!isDef ? ['KERNEL_SM_ENV_REFLECTION_DIR'] : []),
+    ...(isTemp ? ['KERNEL_SM_V3', 'KERNEL_SM_V4'] : []),
+    ...(isDef ? ['KERNEL_SM_CUSTOM_OUTPUT', 'KERNEL_HDR_ONLY_OUTPUT', 'KERNEL_NO_VIEW_FOG'] : []),
+  ]);
 }
 
 export function compileSingleLayerWaterProgramSet(
@@ -998,6 +373,16 @@ export function compileSingleLayerWaterProgramSet(
   const hasOcean = sw.waterOceanPatch === true;
   const schema = resolveSlwEffectiveSchema(asset);
   const hasWaterSurfaceParams = schema.some((param) => param.name === 'enableWaveVelocityMask');
+  const useForwardExtras =
+    options.forwardExtras ??
+    (ctx?.source as { readonly supportsForwardExtras?: boolean } | undefined)
+      ?.supportsForwardExtras ??
+    true;
+  const vertexMode = options.vertexMode ?? 'auto';
+  const paramSlots = buildSlwParamSlots(schema);
+  const hasCausticsMaxIntensity = paramSlots.some(
+    (slot) => slot.name === 'causticsMaxIntensity' && slot.kind === 'f32',
+  );
   const defines: Readonly<Record<string, boolean>> = {
     WATER_BAKED_SIMULATION: sw.waterBakedSimulation === true,
     WATER_FLUID_SIMULATION: hasFluid,
@@ -1006,9 +391,12 @@ export function compileSingleLayerWaterProgramSet(
     MATERIAL_WATER_DEFORMATION_AVAILABLE: hasDeform,
     WATER_SURFACE_MATERIAL_PARAMETERS: hasWaterSurfaceParams,
     SLW_KERNEL_4BGL_LOWERING: true,
+    SLW_USE_FORWARD_EXTRAS: useForwardExtras,
+    SLW_VERTEX_DEFORM: hasDeform,
+    SLW_VERTEX_MODE_QUADTREE: vertexMode === 'quadtree',
+    SLW_VERTEX_MODE_STATIC_MESH: vertexMode === 'static-mesh',
+    SLW_HAS_CAUSTICS_MAX_INTENSITY: hasCausticsMaxIntensity,
   };
-  const paramSlots = buildSlwParamSlots(schema);
-  const causticsFallbackExpr = resolveSlwCausticsFallbackExpr(paramSlots);
   const includeFluid = hasFluid || hasOcean;
   const group1 = buildSlwGroup1Plan(schema, hasFluid, hasFluidVel, includeFluid, hasOcean);
   const modWgsl = (name: string | undefined, fallback: string, defaultId: string): string => {
@@ -1029,19 +417,11 @@ export function compileSingleLayerWaterProgramSet(
     ? (options.deformationWgsl ??
       modWgsl(defMod, WATER_DEFORMATION_DEFAULT_WGSL, WATER_DEFAULT_DEFORMATION_MODULE))
     : '';
-  const prep = (src: string) =>
-    rewriteParamReads(preprocessWaterWgslModule(src, defines), paramSlots);
-  const useForwardExtras =
-    options.forwardExtras ??
-    (ctx?.source as { readonly supportsForwardExtras?: boolean } | undefined)
-      ?.supportsForwardExtras ??
-    true;
-  // RenderGraph common-passes.ts:278 & 1499 binds water-slw-backdrop-copy to extraBindings slot 4
+  const prep = (src: string, activeDefines: Readonly<Record<string, boolean>> = defines) =>
+    rewriteParamReads(preprocessWaterWgslModule(src, activeDefines), paramSlots);
+  // RenderGraph common-passes.ts binds water-slw-backdrop-copy to extraBindings slot 4
   // (@group(2) @binding(18) t_ssr_history) in both Forward and Deferred SLW passes.
-  const slwSceneSamplingWgsl = buildSlwSceneSamplingWgsl(
-    useForwardExtras ? 't_ssr_history' : 't_scene_backdrop',
-  );
-  const baseHelperWgsl = [
+  const baseModuleWgsl = [
     CLEAN_SURFACE_V1_WGSL,
     WATER_DEFORMATION_V1_ABI_WGSL,
     CLEAN_WAVES_WGSL,
@@ -1049,132 +429,57 @@ export function compileSingleLayerWaterProgramSet(
     ...(includeFluid ? [preprocessWaterWgslModule(WATER_FLUID_RAW_WGSL, defines)] : []),
     ...(hasOcean ? [preprocessWaterWgslModule(WATER_ADVANCED_SAMPLING_RAW_WGSL, defines)] : []),
     ...(hasDeform ? [prep(rawDef)] : []),
-    slwSceneSamplingWgsl,
-    SLW_HELPERS_WGSL,
+    preprocessWaterWgslModule(WATER_SLW_SCENE_SAMPLING_RAW_WGSL, defines),
+    preprocessWaterWgslModule(WATER_SLW_MEDIUM_TRANSPORT_RAW_WGSL, defines),
+    preprocessWaterWgslModule(WATER_SLW_CAUSTICS_RAW_WGSL, defines),
     prep(rawSurf),
   ].join('\n\n');
-  const vertexMode = options.vertexMode ?? 'auto';
   const buildVariant = (variant: SlwVariant): string => {
     const isDef = variant !== 'forward';
+    const isCompact = variant === 'deferred-compact' || variant === 'deferred-compact-temporal';
     const isTemp = variant === 'deferred-full-temporal' || variant === 'deferred-compact-temporal';
-    const gbufParts = isDef ? [CLEAN_GBUFFER_WGSL] : [];
-    const tempParts = isTemp ? [CLEAN_TEMPORAL_WGSL] : [];
-    return specializeSlwShadingModelWgsl(
-      buildKernel4BglCustomSurfaceWgsl({
-        skinned: false,
-        extraVec4Count: Math.max(1, paramSlots.length),
-        customGroup1BindingsWgsl: group1.customGroup1BindingsWgsl,
-        customObjectParamsXY: true,
-        standardPbrOnly: true,
-        opaqueSurface: true,
-        lumenTranslucencyMode: useForwardExtras ? 'gi-only' : 'none',
-        inlineSsr: false,
-        reflectionProbes: !isDef,
-        hdrOnlyOutput: isDef,
-        unfoggedOpaque: isDef,
-        skipAlphaClip: true,
-        noTransparentAerial: true,
-        allowBacklitDirectLighting: true,
-        forceInlineFogAndAerial: false,
-        forwardExtras: useForwardExtras,
-        pointShadow: options.pointShadow,
-        ltcManualBilinear: options.ltcManualBilinear,
-        helperWgsl: [baseHelperWgsl, ...gbufParts, ...tempParts].join('\n\n'),
-        ...buildSlwVertexHooks(vertexMode, hasDeform, isTemp),
-        ...buildSlwFragmentHooks(variant, causticsFallbackExpr),
-      }),
-    );
+    const variantDefines: Readonly<Record<string, boolean>> = {
+      ...defines,
+      SLW_DEFERRED: isDef,
+      SLW_DEFERRED_COMPACT: isCompact,
+      SLW_TEMPORAL: isTemp,
+    };
+    const moduleWgsl = [
+      baseModuleWgsl,
+      ...(isDef ? [CLEAN_GBUFFER_WGSL] : []),
+      ...(isTemp ? [CLEAN_TEMPORAL_WGSL] : []),
+      prep(WATER_SLW_SHADING_MODEL_RAW_WGSL, variantDefines),
+    ].join('\n\n');
+    return buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      extraVec4Count: Math.max(1, paramSlots.length),
+      customGroup1BindingsWgsl: group1.customGroup1BindingsWgsl,
+      customObjectParamsXY: true,
+      standardPbrOnly: true,
+      nonMetal: true,
+      specularAa: false,
+      opaqueSurface: true,
+      dynamicGiTranslucencyMode: useForwardExtras ? 'gi-only' : 'none',
+      inlineSsr: false,
+      reflectionProbes: !isDef,
+      hdrOnlyOutput: isDef,
+      unfoggedOpaque: isDef,
+      skipAlphaClip: true,
+      noTransparentAerial: true,
+      allowBacklitDirectLighting: true,
+      forceInlineFogAndAerial: false,
+      forwardExtras: useForwardExtras,
+      pointShadow: options.pointShadow,
+      ltcManualBilinear: options.ltcManualBilinear,
+      shadingModel: {
+        defines: buildSlwShadingModelDefines(isDef, isTemp),
+        moduleWgsl,
+      },
+    });
   };
   const forwardWgsl = buildVariant('forward');
   const signature = hashSlwSignature(`${vertexMode}|${JSON.stringify(defines)}|${forwardWgsl}`);
   return createLazyCompiledSlwProgramSet(signature, forwardWgsl, buildVariant, paramSlots, group1);
-}
-
-// Single-Layer Water relies on native `standardPbrOnly`, `opaqueSurface`, `lumenTranslucencyMode`,
-// `inlineSsr`, `reflectionProbes`, `hdrOnlyOutput`, and `unfoggedOpaque` lowering flags for core
-// lobe/pass pruning, then applies targeted post-lowering specialization for SLW-only invariants:
-// dielectric `const metallic = 0.0`, directional-only volume/caustic accumulation, far-mesh planar
-// reflection projection & frustum fade, and pruning unreachable GBuffer quantization, metallic
-// probe lookups, pre-surface roughness AA, and transparent volumetric fog blocks.
-function stripBalancedWgslBlocks(wgsl: string, header: string, replacement = ''): string {
-  let out = wgsl;
-  let idx = out.indexOf(header);
-  while (idx >= 0) {
-    const openIdx = out.indexOf('{', idx + header.length - 1);
-    if (openIdx < 0) break;
-    let depth = 1;
-    let end = openIdx + 1;
-    while (end < out.length && depth > 0) {
-      const ch = out[end];
-      if (ch === '{') depth += 1;
-      else if (ch === '}') depth -= 1;
-      end += 1;
-    }
-    if (depth !== 0) break;
-    out = out.slice(0, idx) + replacement + out.slice(end);
-    idx = out.indexOf(header, idx + replacement.length);
-  }
-  return out;
-}
-
-const SLW_DIR_VOLUME_AND_CAUSTIC_SUN_CAPTURE_WGSL =
-  '      _slw_vdir += slwEvaluateLightPhase(_slw_rray.w > 0.5, _slw_rray.xyz, l, _slw_surf.phaseG) * radiance; if (kind == 0u) { let _slw_l2 = dot(l, l); if (_slw_l2 > 1e-12) { let _slw_ld = l * inverseSqrt(_slw_l2); if (_slw_ld.y > 0.05 && slwLuminance(radiance) > slwLuminance(_slw_caustic_sun_rad)) { _slw_caustic_sun_dir = _slw_ld; _slw_caustic_sun_rad = radiance; } } }';
-
-function stripSecondOccurrence(wgsl: string, needle: string): string {
-  const first = wgsl.indexOf(needle);
-  if (first < 0) return wgsl;
-  const second = wgsl.indexOf(needle, first + needle.length);
-  if (second < 0) return wgsl;
-  return wgsl.slice(0, second) + wgsl.slice(second + needle.length);
-}
-
-function specializeSlwShadingModelWgsl(wgsl: string): string {
-  const fsIdx = wgsl.indexOf('@fragment');
-  if (fsIdx < 0) return wgsl;
-  const prefix = wgsl.slice(0, fsIdx);
-  let out = wgsl
-    .slice(fsIdx)
-    .replace(
-      '  var metallic = saturate(u_mat.pbr_params.y * mr_tex.b);',
-      '  const metallic = 0.0;',
-    );
-  out = stripSecondOccurrence(out, SLW_DIR_VOLUME_AND_CAUSTIC_SUN_CAPTURE_WGSL);
-  out = out.replace(
-    [
-      '  let planar_refl = samplePlanarReflection(',
-      '    u_planar_reflection, t_planar_reflection, s_env_cube, in.world_pos, n, v, roughness,',
-      '  );',
-    ].join('\n'),
-    [
-      '  var _slw_pr_pos = in.world_pos;',
-      '  var _slw_pr_fade = 1.0;',
-      '  if (u_planar_reflection.capture.x != 0.0) {',
-      '    if (_slw_is_far) {',
-      '      let _slw_pdist = dot(u_planar_reflection.plane, vec4<f32>(in.world_pos, 1.0));',
-      '      let _slw_pdenom = dot(u_planar_reflection.plane.xyz, v);',
-      '      let _slw_pmax = max(cam_dist, 64.0);',
-      '      let _slw_praw = select(in.world_pos, in.world_pos - v * clamp(_slw_pdist / _slw_pdenom, -_slw_pmax, _slw_pmax), abs(_slw_pdenom) > 1e-4);',
-      '      _slw_pr_pos = _slw_praw - u_planar_reflection.plane.xyz * dot(u_planar_reflection.plane, vec4<f32>(_slw_praw, 1.0));',
-      '    }',
-      '    _slw_pr_fade = slwPlanarReflectionFrustumFade(u_planar_reflection.viewProjection, u_planar_reflection.plane, u_planar_reflection.capture, _slw_pr_pos, n, v);',
-      '  }',
-      '  let planar_refl = select(vec4<f32>(0.0), samplePlanarReflection(',
-      '    u_planar_reflection, t_planar_reflection, s_env_cube, _slw_pr_pos, n, v, roughness,',
-      '  ) * _slw_pr_fade, is_front);',
-    ].join('\n'),
-  );
-  out = out.replace(
-    '  let normal_spread = select(unitNormalSpread(geom_n), 0.0, use_flat);\n  var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.045), normal_spread), 0.045, 1.0);',
-    '  var roughness = 0.045;',
-  );
-  out = stripBalancedWgslBlocks(
-    out,
-    '  if (!/*__FX_SIMPLE_VIEW__*/false && (u_view.view_flags.x & 1024u) != 0u) {',
-  );
-  out = stripBalancedWgslBlocks(out, '      if (_rp_base.a > 0.0 && metallic > 0.0');
-  out = stripBalancedWgslBlocks(out, '    if (_rp_base.a > 0.0 && metallic > 0.0');
-  out = stripBalancedWgslBlocks(out, '  if (!skip_fog && is_transparent) {');
-  return prefix + out;
 }
 
 function createLazyCompiledSlwProgramSet(

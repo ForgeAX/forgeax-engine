@@ -448,9 +448,16 @@ export const devKitWorkspacePlugin = {
       ];
       return targets.some((target) => target?.targetId === targetId) ? runtime : undefined;
     };
-    const diagnostics = createWorkspaceDiagnosticsTools(
-      (context) => forCaller(context.caller)?.project?.project.root,
-    );
+    const diagnostics = createWorkspaceDiagnosticsTools((context) => {
+      const callerRuntime = forCaller(context.caller);
+      const root = callerRuntime?.project?.project.root;
+      if (root === undefined) return undefined;
+      return {
+        root,
+        play: callerRuntime?.play,
+        canStartPlay: callerRuntime?.startPlay !== undefined,
+      };
+    });
     const activeDiagnosticsCapture = new Map<string, ActiveDiagnosticKind>();
     const activeAnalyzeRoots = new Set<string>();
     const executeAnalyzeRun = async (

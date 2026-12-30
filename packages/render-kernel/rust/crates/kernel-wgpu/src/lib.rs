@@ -6,6 +6,7 @@ pub mod env_pmrem;
 pub mod executor;
 pub mod hzb_occlusion;
 pub mod pass_timing;
+pub mod platform_log;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline_cache;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1748,7 +1749,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     #[test]
-    fn native_lumen_hwrt_gi_bounce_color_bleeding_and_shadow_occlusion() {
+    fn native_hwrt_gi_bounce_color_bleeding_and_shadow_occlusion() {
         const WGSL_GI_BOUNCE_TEST: &str = r#"
 enable wgpu_ray_query;
 

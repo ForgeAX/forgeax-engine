@@ -23,10 +23,13 @@ import {
   computeVsmWorkListsWords,
   VSM_COUNTERS_WORDS,
   VSM_FRAME_UNIFORM_BYTES,
+  VSM_PAGE_FLAG_CACHE_HIT,
   VSM_PAGE_FLAG_REQ_PRIMARY,
+  VSM_PAGE_TABLE_DIM,
+  VSM_PAGE_WORDS,
   VSM_SLOT_FLAG_OCCUPIED,
   VSM_TABLE_ENTRIES,
-} from '@forgeax/engine-shader/srp-vsm';
+} from '@forgeax/engine-shader/feature-vsm';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { encodePng } from '../../../../image/src/png-encoder';
@@ -229,6 +232,103 @@ function savePngIfRequested(name: string, width: number, height: number, pixels:
   if (!VERIFY_DIR) return;
   mkdirSync(VERIFY_DIR, { recursive: true });
   writeFileSync(join(VERIFY_DIR, name), encodePng(width, height, pixels));
+}
+
+interface VsmGpuPoolSnapshot {
+  readonly pageTable: Uint32Array;
+  readonly pageFlags: Uint32Array;
+  readonly depthPool: Uint32Array;
+}
+
+function accumulateVsmPageDiffs(
+  cachedPool: Uint32Array,
+  freshPool: Uint32Array,
+  cBase: number,
+  fBase: number,
+  lvl: 0 | 1 | 2,
+  stats: {
+    nonZeroTexels: number;
+    diffTexels: number;
+    edgeFlipTexels: number;
+    maxUlpDiff: number;
+    readonly levelNonZero: [number, number, number];
+    readonly levelDiffTexels: [number, number, number];
+    readonly levelEdgeFlipTexels: [number, number, number];
+    readonly levelMaxUlpDiff: [number, number, number];
+    readonly ulpHist: { u1: number; u2_4: number; u5_16: number; u17_plus: number };
+  },
+): void {
+  for (let t = 0; t < VSM_PAGE_WORDS; t++) {
+    const cb = cachedPool[cBase + t] ?? 0;
+    const fb = freshPool[fBase + t] ?? 0;
+    if (cb !== 0 || fb !== 0) {
+      stats.nonZeroTexels++;
+      stats.levelNonZero[lvl]++;
+    }
+    if (cb === fb) continue;
+    stats.diffTexels++;
+    stats.levelDiffTexels[lvl]++;
+    if (cb === 0 || fb === 0) {
+      stats.edgeFlipTexels++;
+      stats.levelEdgeFlipTexels[lvl]++;
+      continue;
+    }
+    const ulp = Math.abs(cb - fb);
+    if (ulp === 1) stats.ulpHist.u1++;
+    else if (ulp <= 4) stats.ulpHist.u2_4++;
+    else if (ulp <= 16) stats.ulpHist.u5_16++;
+    else stats.ulpHist.u17_plus++;
+    stats.maxUlpDiff = Math.max(stats.maxUlpDiff, ulp);
+    stats.levelMaxUlpDiff[lvl] = Math.max(stats.levelMaxUlpDiff[lvl], ulp);
+  }
+}
+
+function compareCachedVsFreshVsmPages(cached: VsmGpuPoolSnapshot, fresh: VsmGpuPoolSnapshot) {
+  const stats = {
+    comparedHitPages: 0,
+    nonZeroTexels: 0,
+    diffTexels: 0,
+    edgeFlipTexels: 0,
+    maxUlpDiff: 0,
+    levelNonZero: [0, 0, 0] as [number, number, number],
+    levelDiffTexels: [0, 0, 0] as [number, number, number],
+    levelEdgeFlipTexels: [0, 0, 0] as [number, number, number],
+    levelMaxUlpDiff: [0, 0, 0] as [number, number, number],
+    ulpHist: { u1: 0, u2_4: 0, u5_16: 0, u17_plus: 0 },
+  };
+  for (let pIdx = 0; pIdx < cached.pageTable.length; pIdx++) {
+    if (((cached.pageFlags[pIdx] ?? 0) & VSM_PAGE_FLAG_CACHE_HIT) === 0) continue;
+    const ce = cached.pageTable[pIdx] ?? 0;
+    const fe = fresh.pageTable[pIdx] ?? 0;
+    if (ce === 0 || fe === 0) continue;
+    stats.comparedHitPages++;
+    const py = pIdx >>> 7;
+    const lvl: 0 | 1 | 2 = py < 128 ? 0 : py < 256 ? 1 : 2;
+    accumulateVsmPageDiffs(
+      cached.depthPool,
+      fresh.depthPool,
+      (ce - 1) * VSM_PAGE_WORDS,
+      (fe - 1) * VSM_PAGE_WORDS,
+      lvl,
+      stats,
+    );
+  }
+  return stats;
+}
+
+function compareProjectedShadowVisibility(cachedRgba: Uint8Array, freshRgba: Uint8Array) {
+  let projVisDiffPixels = 0;
+  let maxProjVisQ16Diff = 0;
+  for (let i = 0; i < cachedRgba.length; i += 4) {
+    const cVis = ((cachedRgba[i + 1] ?? 0) << 8) | (cachedRgba[i + 2] ?? 0);
+    const fVis = ((freshRgba[i + 1] ?? 0) << 8) | (freshRgba[i + 2] ?? 0);
+    const d = Math.abs(cVis - fVis);
+    if (d > 0) {
+      projVisDiffPixels++;
+      if (d > maxProjVisQ16Diff) maxProjVisQ16Diff = d;
+    }
+  }
+  return { projVisDiffPixels, maxProjVisQ16Diff };
 }
 
 describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () => {
@@ -1697,40 +1797,46 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
         expect(recovered.tel?.unmappedPixels).toBe(0);
         expect(recovered.tel?.bidirectionalConsistencyErrors).toBe(0);
 
-        // One over-budget instance should not force every admitted mesh back to full geometry.
+        // One over-budget instance should not force every admitted mesh back to full geometry,
+        // and crossing mixed: false -> true must stay cached with partial invalidation only.
         const mixed = await step(
           { enabled: true, firstLevelExtent: 48, maxPhysicalPages: 1024, maxRasterWindows: 32 },
           0.144,
           19,
         );
+        expect(mixed.diag?.cacheMode).toBe('cached');
+        expect(mixed.diag?.fullLayerInvalidated).toBe(false);
         expect(mixed.diag?.clusterInstanceCandidateCount).toBe(19);
         expect(mixed.diag?.regularCasterCandidateCount).toBe(
           (recovered.diag?.regularCasterCandidateCount ?? 0) + 1,
         );
+        expect(mixed.tel?.hitPages).toBeGreaterThan(0);
         expect(mixed.tel?.clusterOutputCount).toBeGreaterThan(0);
         expect(mixed.tel?.unmappedPixels).toBe(0);
         expect(mixed.tel?.bidirectionalConsistencyErrors).toBe(0);
 
-        // Changing the admitted subset still leaves unrelated resident pages valid.
+        // Changing the admitted subset (including mixed: true -> false) still leaves unrelated resident pages valid.
         const options = {
           enabled: true,
           firstLevelExtent: 48,
           maxPhysicalPages: 1024,
           maxRasterWindows: 32,
         };
-        for (const [time, limit] of [
-          [0.16, 18],
-          [0.176, 19],
+        for (const [time, limit, expectedCluster] of [
+          [0.16, 18, 18],
+          [0.176, 19, 19],
+          [0.184, 64, 20],
         ] as const) {
           const changed = await step(options, time, limit);
           expect(changed.diag?.cacheMode).toBe('cached');
-          expect(changed.diag?.clusterInstanceCandidateCount).toBe(limit);
+          expect(changed.diag?.fullLayerInvalidated).toBe(false);
+          expect(changed.diag?.clusterInstanceCandidateCount).toBe(expectedCluster);
           expect(changed.tel?.hitPages).toBeGreaterThan(0);
           expect(changed.tel?.invalidatedRedrawPages).toBeGreaterThan(0);
           expect(changed.tel?.unmappedPixels).toBe(0);
           expect(changed.tel?.bidirectionalConsistencyErrors).toBe(0);
         }
-        const still = await step(options, 0.192, 19);
+        const still = await step(options, 0.192, 64);
         expect(still.tel?.dirtySlotsCleared).toBe(0);
         expect(still.tel?.activeWindowCount).toBe(0);
       } finally {
@@ -1739,4 +1845,366 @@ describe.skipIf(SKIP_DAWN)('Stage 2 Near-Layer Virtual Shadow Maps [Dawn]', () =
       }
     },
   );
+
+  it('preserves scroll-invariant physical VSM depth pages and receiver shadow projection across clipmap shifts (cached reuse vs fresh redraw)', {
+    timeout: 60_000,
+  }, async () => {
+    const width = 160;
+    const height = 120;
+    const kernel = await createOwnedHeadlessKernel();
+    const host = KernelRenderHost.create(kernel, {
+      renderPlugins: [standard3dBrowserPlugin()],
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 2048,
+    }).unwrap();
+
+    try {
+      const assets = new AssetRegistry();
+      const world = new World({ assets });
+
+      const floorMesh = assets.create(createBoxGeometry(20, 0.4, 20).unwrap()).unwrap();
+      const beamMesh = assets.create(createBoxGeometry(3.8, 0.45, 0.55).unwrap()).unwrap();
+      const pillarMesh = assets.create(createBoxGeometry(0.65, 3.2, 0.65).unwrap()).unwrap();
+      const sphereSource = createSphereGeometry(0.85, 24, 18).unwrap();
+      const sphereMesh = assets
+        .create({
+          ...sphereSource,
+          clusterLod: buildClusterLod(sphereSource, {
+            targetClusterTriangles: 32,
+            maxClusterTriangles: 64,
+          }).unwrap().bytes,
+        })
+        .unwrap();
+
+      const stoneMat = assets
+        .create(
+          Materials.standard({
+            baseColor: [0.76, 0.75, 0.72, 1],
+            roughness: 0.88,
+            metallic: 0.0,
+          }),
+        )
+        .unwrap();
+      const casterMat = assets
+        .create(
+          Materials.standard({
+            baseColor: [0.46, 0.34, 0.24, 1],
+            roughness: 0.8,
+            metallic: 0.0,
+          }),
+        )
+        .unwrap();
+
+      const rawSun = [-0.31, -0.87, -0.38] as const;
+      const sunLen = Math.hypot(rawSun[0], rawSun[1], rawSun[2]);
+      const sunDir = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen] as const;
+      const sunEntity = world
+        .spawn({
+          component: DirectionalLight,
+          data: {
+            direction: Float32Array.from(sunDir),
+            color: Float32Array.of(1.0, 0.98, 0.94),
+            intensity: 4.0,
+            castShadow: true,
+            cascadeCount: 3,
+            mapSize: 2048,
+            shadowDistance: 48,
+            shadowFilter: DirectionalShadowFilterValue.pcf3,
+            shadowBiasMode: 0,
+          },
+        })
+        .unwrap();
+
+      const cam = world
+        .spawn(
+          {
+            component: Transform,
+            data: {
+              pos: Float32Array.of(0, 5.2, 5.5),
+              quat: lookAtQuat([0, 5.2, 5.5], [0, 0, -2.5]),
+            },
+          },
+          {
+            component: Camera,
+            data: perspective({
+              fov: Math.PI / 3,
+              near: 0.1,
+              far: 120,
+              aspect: width / height,
+            }),
+          },
+        )
+        .unwrap();
+
+      // Static receiver floor + multi-page static casters (regular + Cluster LOD).
+      world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(0, -0.2, -2.5) } },
+          { component: MeshFilter, data: { assetHandle: floorMesh } },
+          { component: MeshRenderer, data: { materials: [stoneMat] } },
+          { component: ShadowParticipation, data: { cast: false, receive: true } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+
+      for (const [x, y, z] of [
+        [-1.4, 1.6, -2.8],
+        [2.1, 1.6, -4.1],
+        [-3.2, 1.6, -5.0],
+        [0.6, 1.6, -1.2],
+        [0.5, 1.8, -10.2],
+      ] as const) {
+        world
+          .spawn(
+            { component: Transform, data: { pos: Float32Array.of(x, y, z) } },
+            { component: MeshFilter, data: { assetHandle: pillarMesh } },
+            { component: MeshRenderer, data: { materials: [casterMat] } },
+            { component: ShadowParticipation, data: { cast: true, receive: true } },
+            { component: Visibility, data: { state: VisibilityStateValue.visible } },
+          )
+          .unwrap();
+      }
+      world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(-0.4, 2.35, -3.1) } },
+          { component: MeshFilter, data: { assetHandle: beamMesh } },
+          { component: MeshRenderer, data: { materials: [casterMat] } },
+          { component: ShadowParticipation, data: { cast: true, receive: true } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          { component: Transform, data: { pos: Float32Array.of(1.5, 1.85, -2.2) } },
+          { component: MeshFilter, data: { assetHandle: sphereMesh } },
+          { component: MeshRenderer, data: { materials: [casterMat] } },
+          { component: ShadowParticipation, data: { cast: true, receive: true } },
+          { component: Visibility, data: { state: VisibilityStateValue.visible } },
+        )
+        .unwrap();
+
+      const vsmOpts = {
+        enabled: true,
+        clipmapLevels: 3 as const,
+        firstLevelExtent: 48,
+        maxPhysicalPages: 2048,
+        maxRasterWindows: 128,
+        captureProjectedShadow: true,
+      };
+
+      let nextTicket = 1;
+      const renderAt = async (
+        eye: readonly [number, number, number],
+        target: readonly [number, number, number],
+        elapsed: number,
+      ) => {
+        world
+          .set(cam, Transform, {
+            pos: Float32Array.from(eye),
+            quat: lookAtQuat(eye, target),
+          })
+          .unwrap();
+        propagateTransforms(world);
+        const ticket = nextTicket++;
+        host
+          .renderWorld(world, {
+            width,
+            height,
+            renderPath: 'deferred',
+            clusterLod: { enabled: true },
+            virtualShadowMap: vsmOpts,
+            readbackTicketId: ticket,
+            elapsedSeconds: elapsed,
+            deltaSeconds: 0.016,
+          })
+          .unwrap();
+        const rb = (await host.readbackTicket(ticket)).unwrap();
+        const diag = host.getVirtualShadowMapDiagnostics();
+        const tel = await host.readVirtualShadowMapTelemetry();
+        const attr = await host.readVirtualShadowMapAttribution();
+        return {
+          pixels: new Uint8Array(rb.pixels),
+          projectedRgba: attr?.projectedShadow?.rgba
+            ? new Uint8Array(attr.projectedShadow.rgba)
+            : undefined,
+          diag,
+          tel,
+        };
+      };
+
+      const snapshotVsmBuffers = async (
+        diag: NonNullable<ReturnType<typeof host.getVirtualShadowMapDiagnostics>>,
+      ) => {
+        const bufs = diag.buffers;
+        const readBuf = host.renderer.kernel.assets?.readBuffer;
+        if (!bufs || !readBuf) throw new Error('Missing VSM buffers or readBuffer');
+        const tableEntries = 2 * VSM_PAGE_TABLE_DIM * VSM_PAGE_TABLE_DIM + 16 * VSM_PAGE_TABLE_DIM;
+        const tableBytes = await readBuf(bufs.pageTableBuffer, tableEntries * 4);
+        const flagsBytes = await readBuf(bufs.pageFlagsBuffer, tableEntries * 4);
+        const poolBytes = await readBuf(bufs.depthPoolBuffer, diag.poolBytes);
+        if (!tableBytes || !flagsBytes || !poolBytes) {
+          throw new Error('Failed to read VSM GPU buffers');
+        }
+        return {
+          pageTable: new Uint32Array(
+            tableBytes.buffer,
+            tableBytes.byteOffset,
+            tableEntries,
+          ).slice(),
+          pageFlags: new Uint32Array(
+            flagsBytes.buffer,
+            flagsBytes.byteOffset,
+            tableEntries,
+          ).slice(),
+          depthPool: new Uint32Array(
+            poolBytes.buffer,
+            poolBytes.byteOffset,
+            poolBytes.byteLength >>> 2,
+          ).slice(),
+        };
+      };
+
+      const scrollPath: readonly (readonly [
+        readonly [number, number, number],
+        readonly [number, number, number],
+      ])[] = [
+        [
+          [1.85, 5.2, 4.1],
+          [0.5, 0, -3.5],
+        ],
+        [
+          [3.45, 5.2, 6.4],
+          [1.1, 0, -3.0],
+        ],
+        [
+          [-2.25, 5.2, 3.65],
+          [-0.4, 0, -3.4],
+        ],
+      ];
+
+      const measureScrollParity = async (shadowBiasMode: 0 | 1, tBase: number) => {
+        world
+          .set(sunEntity, DirectionalLight, {
+            direction: Float32Array.from(sunDir),
+            color: Float32Array.of(1.0, 0.98, 0.94),
+            intensity: 4.0,
+            castShadow: true,
+            cascadeCount: 3,
+            mapSize: 2048,
+            shadowDistance: 48,
+            shadowFilter: DirectionalShadowFilterValue.pcf3,
+            shadowBiasMode,
+          })
+          .unwrap();
+        host.invalidateVirtualShadowMap('all');
+
+        // 1. Cold-start at P0, then scroll across multiple clipmap page shifts P0 -> P1 -> P2 -> P3.
+        const cold = await renderAt([0, 5.2, 5.5], [0, 0, -3.2], tBase);
+        expect(cold.diag?.active).toBe(true);
+        const gen0 = cold.diag?.projectionGeneration;
+
+        let cached = cold;
+        let totalNearShift = 0;
+        let totalMiddleShift = 0;
+        for (let i = 0; i < scrollPath.length; i++) {
+          const step = scrollPath[i];
+          if (!step) continue;
+          cached = await renderAt(step[0], step[1], tBase + (i + 1) * 0.016);
+          expect(cached.diag?.projectionGeneration).toBe(gen0);
+          expect(cached.diag?.cacheMode).toBe('cached');
+          expect(cached.diag?.fullLayerInvalidated).toBe(false);
+          totalNearShift +=
+            Math.abs(cached.diag?.deltaPageX ?? 0) + Math.abs(cached.diag?.deltaPageY ?? 0);
+          totalMiddleShift +=
+            Math.abs(cached.diag?.middleDeltaPageX ?? 0) +
+            Math.abs(cached.diag?.middleDeltaPageY ?? 0);
+        }
+        expect(totalNearShift).toBeGreaterThanOrEqual(8);
+        expect(totalMiddleShift).toBeGreaterThanOrEqual(4);
+        expect(cached.tel?.hitPages).toBeGreaterThan(0);
+        expect(cached.tel?.unmappedPixels).toBe(0);
+        expect(cached.tel?.bidirectionalConsistencyErrors).toBe(0);
+        if (!cached.diag || !cached.projectedRgba) throw new Error('Missing cached VSM snapshot');
+        const cachedSnap = await snapshotVsmBuffers(cached.diag);
+
+        // 2. Fresh full-redraw control at the EXACT SAME final scrolled camera pose P3.
+        host.invalidateVirtualShadowMap('all');
+        const finalPose = scrollPath[scrollPath.length - 1];
+        if (!finalPose) throw new Error('Missing final pose');
+        const fresh = await renderAt(finalPose[0], finalPose[1], tBase + 0.08);
+        expect(fresh.diag?.fullLayerInvalidated).toBe(true);
+        expect(fresh.tel?.hitPages).toBe(0);
+        expect(fresh.tel?.allocatedPages).toBe(fresh.tel?.requestedPages);
+        expect(fresh.tel?.unmappedPixels).toBe(0);
+        if (!fresh.diag || !fresh.projectedRgba) throw new Error('Missing fresh VSM snapshot');
+        const freshSnap = await snapshotVsmBuffers(fresh.diag);
+
+        // 3. Compare EVERY cached-hit virtual page's raw 128x128 u32 depth words against fresh redraw.
+        const pageDiff = compareCachedVsFreshVsmPages(cachedSnap, freshSnap);
+        // 4. Compare receiver shadow projection output (16-bit visibility + final lit RGB).
+        const projDiff = compareProjectedShadowVisibility(
+          cached.projectedRgba,
+          fresh.projectedRgba,
+        );
+        const finalDiff = computeRoiDiff(cached.pixels, fresh.pixels, width, 0, width, 0, height);
+        return {
+          ...pageDiff,
+          ...projDiff,
+          finalMeanAbsDiff: finalDiff.meanAbsDiff,
+        };
+      };
+
+      // Pass A: Production receiver-plane geometric caster bias (regular + Cluster LOD across all 3 levels).
+      const autoStats = await measureScrollParity(0, 0.016);
+      const autoDiag = JSON.stringify(autoStats);
+      const maxAutoTieBreakTexels = Math.max(4, Math.floor(autoStats.nonZeroTexels * 1e-5));
+      expect(autoStats.comparedHitPages, autoDiag).toBeGreaterThan(0);
+      expect(autoStats.levelNonZero[0], autoDiag).toBeGreaterThan(100);
+      expect(autoStats.levelNonZero[1], autoDiag).toBeGreaterThan(100);
+      expect(autoStats.levelNonZero[2], autoDiag).toBeGreaterThan(100);
+      // Level 2 has zero clipmap shift across this scroll path so its cached pages stay 0-ULP bit-exact.
+      // Scrolled levels 0 and 1 shift inside 8x8 raster windows; viewport-origin plane-equation
+      // interpolation (e.g. Lavapipe/llvmpipe and desktop GPUs) can round float32 depth by <= 8 ULP,
+      // and frustum clipping on triangles straddling an 8x8 raster window seam in software rasterizers
+      // (without hardware guardbands) can flip isolated pixel-center tie-breaks (<= 0.001% of texels).
+      expect(autoStats.levelDiffTexels[2], autoDiag).toBe(0);
+      expect(autoStats.edgeFlipTexels, autoDiag).toBeLessThanOrEqual(maxAutoTieBreakTexels);
+      expect(autoStats.levelEdgeFlipTexels[1], autoDiag).toBe(0);
+      expect(autoStats.levelEdgeFlipTexels[2], autoDiag).toBe(0);
+      // Isolated dpdx/dpdy crease tie-breaks stay <= 0.001% of non-zero texels across all levels.
+      expect(autoStats.ulpHist.u17_plus, autoDiag).toBeLessThanOrEqual(maxAutoTieBreakTexels);
+      expect(autoStats.projVisDiffPixels, autoDiag).toBe(0);
+      expect(autoStats.maxProjVisQ16Diff, autoDiag).toBe(0);
+      expect(autoStats.finalMeanAbsDiff, autoDiag).toBe(0);
+
+      // Pass B: Constant bias (raw hardware/software in.pos.z, zero dpdx/dpdy crease tie-break).
+      const constStats = await measureScrollParity(1, 0.2);
+      const constDiag = JSON.stringify(constStats);
+      const maxConstTieBreakTexels = Math.max(4, Math.floor(constStats.nonZeroTexels * 1e-5));
+      expect(constStats.comparedHitPages, constDiag).toBeGreaterThan(0);
+      expect(constStats.levelDiffTexels[2], constDiag).toBe(0);
+      expect(constStats.edgeFlipTexels, constDiag).toBeLessThanOrEqual(maxConstTieBreakTexels);
+      expect(constStats.levelEdgeFlipTexels[1], constDiag).toBe(0);
+      expect(constStats.levelEdgeFlipTexels[2], constDiag).toBe(0);
+      // Viewport-origin plane interpolation across shifted 1024x1024 raster windows bounds raw
+      // depth rounding within <= 4 ULP across >99.999% of texels and strictly <= 16 ULP (~5e-7)
+      // even at software-clipped L0 window seams (zero >16 ULP diffs across Metal/Lavapipe/4080).
+      expect(constStats.maxUlpDiff, constDiag).toBeLessThanOrEqual(16);
+      expect(constStats.levelMaxUlpDiff[0], constDiag).toBeLessThanOrEqual(16);
+      expect(constStats.levelMaxUlpDiff[1], constDiag).toBeLessThanOrEqual(8);
+      expect(constStats.ulpHist.u5_16, constDiag).toBeLessThanOrEqual(maxConstTieBreakTexels);
+      expect(constStats.ulpHist.u17_plus, constDiag).toBe(0);
+      // With zero geometric caster bias, an isolated software-clipped L0 seam texel can perturb
+      // at most one 3x3 PCF tap (ceil(65535 / 9) = 7282) on its immediate neighborhood.
+      expect(constStats.projVisDiffPixels, constDiag).toBeLessThanOrEqual(
+        Math.max(16, Math.floor(width * height * 1e-3)),
+      );
+      expect(constStats.maxProjVisQ16Diff, constDiag).toBeLessThanOrEqual(Math.ceil(65535 / 9) + 1);
+      expect(constStats.finalMeanAbsDiff, constDiag).toBeLessThanOrEqual(1e-3);
+    } finally {
+      host.dispose();
+      kernel.dispose();
+    }
+  });
 });

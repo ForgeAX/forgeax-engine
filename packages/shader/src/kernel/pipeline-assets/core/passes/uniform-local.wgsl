@@ -33,7 +33,7 @@
     }
     let kind = u32(max(lt.meta_inner_decay.x, 0.0) + 0.5);
     if (kind == 3u) {
-__FX_TPL_0__
+KERNEL_UNIFORM_LTC_STMT
       continue;
     }
     let to_l = lt.position_range.xyz - in.world_pos;
@@ -59,5 +59,5 @@ __FX_TPL_0__
       }
     }
     let radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten;
-    direct = direct + __FX_TPL_1__ * radiance;
+    direct = direct + KERNEL_UNIFORM_BRDF_EXPR * radiance;
   }

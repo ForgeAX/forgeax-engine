@@ -598,7 +598,7 @@ import {
   // bug-20260619 -- register-time texture-declaration consistency fail-fast.
   // A user shader that samples a user-region material texture but omits it from
   // paramSchema would let the extract stage silently drop the handle and bind
-  // the default white texture (LO 4.3 blending demo grass + windows opaque
+  // the default white texture (alpha-blending grass + windows opaque
   // white). See docs/handover/2026-06-19-blending-transparency-regression-bisect.md.
   describe('bug-20260619 -- under-declared sampled texture throws at register', () => {
     const wgslSamplingBaseColor =
@@ -841,9 +841,9 @@ import {
     });
 
     it('(b) default-standard-pbr.wgsl declares its complete capability variant-axis contract', () => {
-      // feat-20260609-hdrp-cluster-fragment-ggx M1: added CLUSTER_FORWARD_AVAILABLE as a
-      // second variant axis so the standard-pbr fragment can switch between URP-style
-      // (single dirlight + ambient) and HDRP-style (cluster forward 256 punctual lights).
+      // CLUSTER_FORWARD_AVAILABLE acts as a
+      // second variant axis so the standard-pbr fragment can switch between forward
+      // (single dirlight + ambient) and clustered-forward (256 punctual lights).
       const src = stripComments(readWgsl('default-standard-pbr.wgsl'));
       const variantAxes = src.match(/#pragma\s+variant_axis\s+\w+/g) ?? [];
       expect(variantAxes).toEqual([

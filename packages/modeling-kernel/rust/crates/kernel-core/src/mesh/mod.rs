@@ -51,10 +51,7 @@ fn grow_vec<T: Clone>(v: &mut Vec<T>, min_len: usize, fill: T) {
 }
 
 use crate::error::KernelError;
-use crate::geometry::layout::{AttributeFormat, AttributeKind};
-use crate::geometry::staging::{
-    build_from_channels, BuiltMesh, ChannelBuffer, OutputMode, PrimitiveTopology, SubmeshInput,
-};
+use crate::geometry::staging::{BuiltMesh, OutputMode};
 
 pub const NONE: i32 = -1;
 pub const ALIVE: u32 = 0x8000_0000;
@@ -765,146 +762,22 @@ impl EditMesh {
         self.tag_words = words;
     }
 
-    /// Direct zero-FXEM export from Rust `EditMesh` into `geometry::BuiltMesh` (triangle fan per n-gon,
-    /// grouped by material slot, respecting `EDGE_SHARP` / corner UV0 / color splits).
+    /// Direct zero-FXEM export from Rust `EditMesh` into `geometry::BuiltMesh` via the
+    /// single authoritative exporter (`query::export_mesh::export_mesh_to_built`).
     pub fn build_render_mesh(&mut self, mode: OutputMode) -> Result<&BuiltMesh, KernelError> {
-        let alive_faces = self.faces();
-        if alive_faces.is_empty() {
-            return Err(KernelError::invalid_value(
-                "mesh",
-                "cannot build render mesh from empty EditMesh",
-            ));
-        }
-
-        let has_uv0 = self.channels[CornerChannelKind::Uv0 as usize]
-            .as_ref()
-            .is_some_and(|c| c.set.iter().any(|&s| s != 0));
-        let has_color = self.channels[CornerChannelKind::Color as usize]
-            .as_ref()
-            .is_some_and(|c| c.set.iter().any(|&s| s != 0));
-
-        // Emit per-face vertices (flat/split-safe) grouped by material slot for deterministic
-        // sharp-edge & UV-seam fidelity, then run the standard geometry pipeline (normals/tangents/AABB/packing).
-        let slot_count = self.material_names.len().max(1);
-        let mut by_slot: Vec<Vec<i32>> = vec![Vec::new(); slot_count];
-        for f in alive_faces {
-            let slot = (self.f_material[f as usize].max(0) as usize).min(slot_count - 1);
-            by_slot[slot].push(f);
-        }
-
-        let mut pos_bytes: Vec<u8> = Vec::new();
-        let mut norm_bytes: Vec<u8> = Vec::new();
-        let mut uv_bytes: Vec<u8> = Vec::new();
-        let mut color_bytes: Vec<u8> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
-        let mut submeshes: Vec<SubmeshInput> = Vec::new();
-        let mut slot_names: Vec<String> = Vec::new();
-        let mut vertex_count: u32 = 0;
-
-        for (slot_idx, slot_faces) in by_slot.iter().enumerate() {
-            if slot_faces.is_empty() {
-                continue;
-            }
-            let compact_slot = slot_names.len() as u32;
-            let index_offset = indices.len() as u32;
-            let mut slot_vert_count: u32 = 0;
-            for &f in slot_faces {
-                let halves = self.face_halves(f);
-                if halves.len() < 3 {
-                    continue;
-                }
-                let n = geom::face_normal(self, f);
-                let base = vertex_count;
-                for &h in &halves {
-                    let p = self.position(self.h_vert[h as usize]);
-                    for &c in &p {
-                        pos_bytes.extend_from_slice(&(c as f32).to_le_bytes());
-                    }
-                    for &c in &n {
-                        norm_bytes.extend_from_slice(&(c as f32).to_le_bytes());
-                    }
-                    if has_uv0 {
-                        let uv = self
-                            .corner(CornerChannelKind::Uv0, h)
-                            .unwrap_or(&[0.0, 0.0]);
-                        uv_bytes.extend_from_slice(&uv[0].to_le_bytes());
-                        uv_bytes.extend_from_slice(&uv[1].to_le_bytes());
-                    }
-                    if has_color {
-                        let col = self
-                            .corner(CornerChannelKind::Color, h)
-                            .unwrap_or(&[1.0, 1.0, 1.0, 1.0]);
-                        for &c in col {
-                            color_bytes.extend_from_slice(&c.to_le_bytes());
-                        }
-                    }
-                    vertex_count += 1;
-                    slot_vert_count += 1;
-                }
-                for i in 1..(halves.len() - 1) {
-                    indices.push(base);
-                    indices.push(base + (i as u32));
-                    indices.push(base + (i as u32) + 1);
-                }
-            }
-            let index_count = (indices.len() as u32) - index_offset;
-            if index_count > 0 {
-                submeshes.push(SubmeshInput {
-                    index_offset: Some(index_offset),
-                    index_count: Some(index_count),
-                    vertex_count: Some(slot_vert_count),
-                    topology: PrimitiveTopology::TriangleList,
-                    material_slot: Some(compact_slot),
-                });
-                slot_names.push(
-                    self.material_names
-                        .get(slot_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "Default".to_string()),
-                );
-            }
-        }
-
-        let mut channels = vec![
-            ChannelBuffer {
-                kind: AttributeKind::Position,
-                format: AttributeFormat::Float32x3,
-                bytes: pos_bytes,
-            },
-            ChannelBuffer {
-                kind: AttributeKind::Normal,
-                format: AttributeFormat::Float32x3,
-                bytes: norm_bytes,
-            },
-        ];
-        if has_uv0 {
-            channels.push(ChannelBuffer {
-                kind: AttributeKind::Uv,
-                format: AttributeFormat::Float32x2,
-                bytes: uv_bytes,
-            });
-        }
-        if has_color {
-            channels.push(ChannelBuffer {
-                kind: AttributeKind::Color,
-                format: AttributeFormat::Float32x4,
-                bytes: color_bytes,
-            });
-        }
-
-        let mut built = build_from_channels(
-            vertex_count,
-            &channels,
-            &indices,
-            &submeshes,
-            slot_names.len().max(1) as u32,
-            mode,
-        )?;
-        built.material_slots = if slot_names.is_empty() {
-            vec!["Default".to_string()]
-        } else {
-            slot_names
+        use crate::query::export_mesh::{
+            export_mesh_to_built, ExportMeshOptions, MissingUvPolicy, NormalMode, NormalShading,
         };
+        let opts = ExportMeshOptions {
+            normals: NormalMode {
+                shading: NormalShading::Flat,
+                split: None,
+                sharp_angle_deg: None,
+            },
+            ..Default::default()
+        };
+        let built = export_mesh_to_built(self, &opts, mode, MissingUvPolicy::AutoUnwrap)
+            .map_err(|e| e.into_kernel_error())?;
         self.last_built = Some(built);
         Ok(self.last_built.as_ref().unwrap())
     }

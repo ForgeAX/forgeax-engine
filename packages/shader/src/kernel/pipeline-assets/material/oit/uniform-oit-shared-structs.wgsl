@@ -49,4 +49,3 @@ struct FallbackSceneUniform {
   clip_planes_ext: array<vec4<f32>, 5>,
   translated_world_origin: vec4<f32>,
 };
-__FX_TPL_0__

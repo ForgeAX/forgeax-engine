@@ -1,6 +1,6 @@
 import { PLANAR_REFLECTION_WGSL } from '@forgeax/engine-shader';
-import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
-import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/srp-planar-reflection';
+import { PLANAR_MIP_DOWNSAMPLE_WGSL } from '@forgeax/engine-shader/feature-planar-reflection';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-frame';
 import { isBuiltinStandardRuntimeSurface } from '@forgeax/engine-types/internal/material-static-switches';
 import { describe, expect, it } from 'vitest';
 import { MaterialTransmissionContractError } from '../host-bridge/contracts/materials.js';

@@ -1,4 +1,4 @@
-// Exact SMAA v2.8 / UE 5.9 precomputed lookup textures:
+// Exact SMAA v2.8 / precomputed lookup textures:
 //   - AreaTex (160 x 560 RG8, rg8unorm):
 //       Left  half x in [0..79]:   5x5 orthogonal crossing patterns x 16x16 sqrt-compressed distances x 7 subpixel offset rows
 //       Right half x in [80..159]: 4x4 diagonal crossing patterns x 20x20 linear distances x 7 diagonal subpixel offset rows
@@ -229,7 +229,7 @@ function buildSmaaAreaTex(): Uint8Array {
 }
 
 /**
- * Builds the exact packed SMAA v2.8 / UE 5.9 SearchTex (64x16 R8, r8unorm).
+ * Builds the exact packed SMAA v2.8 / SearchTex (64x16 R8, r8unorm).
  * Encodes 0/1/2 step adjustments as 0/127/254 so `SMAASearchLength * (255 / 127)`
  * recovers exact `{0.0, 1.0, 2.0}` values.
  */

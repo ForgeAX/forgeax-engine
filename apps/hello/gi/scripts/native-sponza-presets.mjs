@@ -2,7 +2,7 @@
 
 export const SHADOW_MODES = ['off', 'csm', 'vsm'];
 
-export function recommendedTsrScaleForHeight(physicalHeight, physicalWidth = 0) {
+export function recommendedUpscalerScaleForHeight(physicalHeight, physicalWidth = 0) {
   const h = Number(physicalHeight) || 0;
   const w = Number(physicalWidth) || 0;
   if (h >= 1800 || w >= 3200) return 0.5;
@@ -52,7 +52,7 @@ export const SPONZA_SCENE_PRESETS = {
   classic: {
     id: 'classic',
     label: 'Classic',
-    description: 'Unmodified Sponza · Lumen HWRT GI & Reflections',
+    description: 'Unmodified Sponza · Dynamic GI & Reflections',
     water: false,
     glass: false,
     clearcoat: false,

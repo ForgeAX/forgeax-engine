@@ -6,8 +6,7 @@
 // bundle; the backend dynamic-imports both this module and the data module
 // on first sight of a non-standard gamepad (D-2 lazy-load).
 //
-// SDL GUID reference: KB source
-// .forgeax-harness/knowledge-base/sources/2026-07-07-sdl-guid-browser-gamepad-id-mapping.md
+// SDL GUID format: 16-byte little-endian descriptor (bus, CRC, VID, PID, version).
 //
 // D-13 strategy 2: build a match GUID from VID/PID with bus=USB(0x03),
 // CRC=0, version=0, driver signature/data=0. This matches the vast

@@ -143,7 +143,7 @@ it('shadows only direct air scattering with geometry and cloud visibility on the
     expect(lit[0]).toBeGreaterThan(0.0001);
     expect(blocked.slice(0, 3)).toEqual([0, 0, 0]);
     expect(blocked.slice(4, 7)).toEqual(lit.slice(4, 7));
-    // VolumetricCloudCommon.ush stores front distance (km), mean extinction
+    // stores front distance (km), mean extinction
     // (1/m) and the optical depth limit. The consumer computes exp(-tau).
     const projection = VIEW_ABI.fields.find((field) => field.name === 'cloudShadowProjection');
     if (!projection) throw new Error('Missing cloud shadow projection in the View ABI');

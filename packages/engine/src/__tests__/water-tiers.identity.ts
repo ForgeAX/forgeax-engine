@@ -7,7 +7,7 @@ export const waterTiersPackage = definePackageId('019a0000-0000-7000-8000-000000
 export const waterTiersGuid = (key: string) =>
   AssetGuid.format(AssetGuid.derive(waterTiersPackage, key));
 
-/** A UE 5.8 WaterAdvanced ocean-patch simulation recipe fixture. */
+/** A WaterAdvanced ocean-patch simulation recipe fixture. */
 export function waterTiersRecipe(): WaterSimulationRecipeSource {
   const phaseGuid = waterTiersGuid('texture/ocean-phase');
   return {

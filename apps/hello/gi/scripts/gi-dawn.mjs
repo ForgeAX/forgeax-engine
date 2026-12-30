@@ -304,7 +304,7 @@ export function summarizeTimings(frames) {
       byPass.set(pass.passName, list);
     }
   const passes = [...byPass].map(([name, ms]) => ({ name, ms: median(ms), frames: ms.length }));
-  const isGi = (name) => /lumen|ray|gi/i.test(name);
+  const isGi = (name) => /dynamic-gi|ray|gi/i.test(name);
   const intervals = complete.map(({ frame }) => {
     const summary = (passes) => {
       const result = summarizeGpuPassTimingIntervals(passes, frame.timestampPeriodNanoseconds);

@@ -549,14 +549,21 @@ describe('static publication selection', () => {
       const loaded = runtimeAssets(registry).borrow<MaterialAsset>(handle).unwrap();
       expect(loaded?.kind).toBe('material');
       expect(loaded.staticSwitches).toEqual({ textures: false });
-      const legacyChild = registry.create({
+      const matchingChild = registry.create({
         kind: 'material',
-        parent: parseGuid(record.guid) as never,
+        parent: parseGuid(record.guid),
         values: {},
       });
-      expect(legacyChild).toMatchObject({
+      expect(matchingChild.ok).toBe(true);
+      const mismatchedChild = registry.create({
+        kind: 'material',
+        parent: parseGuid(record.guid),
+        staticSwitches: { textures: true },
+        values: {},
+      });
+      expect(mismatchedChild).toMatchObject({
         ok: false,
-        error: { code: 'material-parent-unsupported' },
+        error: { code: 'material-specialization-not-cooked' },
       });
     });
   });

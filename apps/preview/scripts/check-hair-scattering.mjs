@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-// CPU reference for the three conventional UE paths with legacy absorption.
+// CPU reference for the three conventional Marschner hair scattering paths (R, TT, TRT) with legacy absorption.
 function reference([v, l, roughness, backlit, pigment]) {
   const cos = Math.cos,
     sin = Math.sin,

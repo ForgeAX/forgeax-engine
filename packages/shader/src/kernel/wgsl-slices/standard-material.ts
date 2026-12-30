@@ -1,7 +1,6 @@
 import W_material_standard_actual from '../pipeline-assets/material/standard/actual.wgsl?raw';
 import W_material_standard_build_compact_vs_out_struct from '../pipeline-assets/material/standard/build-compact-vs-out-struct.wgsl?raw';
 import W_material_standard_build_forward_indirect_and_finish from '../pipeline-assets/material/standard/build-forward-indirect-and-finish.wgsl?raw';
-import W_material_standard_build_vs_out_and_uv_unpack from '../pipeline-assets/material/standard/build-vs-out-and-uv-unpack.wgsl?raw';
 import W_material_standard_clearcoat from '../pipeline-assets/material/standard/clearcoat.wgsl?raw';
 import W_material_standard_env_lookup_clearcoat from '../pipeline-assets/material/standard/env-lookup-clearcoat.wgsl?raw';
 import W_material_standard_env_lookup_planar_refl from '../pipeline-assets/material/standard/env-lookup-planar-refl.wgsl?raw';
@@ -9,8 +8,6 @@ import W_material_standard_eval_compressed_skin_matrix from '../pipeline-assets/
 import W_material_standard_expected from '../pipeline-assets/material/standard/expected.wgsl?raw';
 import W_material_standard_extra_uv_input_block from '../pipeline-assets/material/standard/extra-uv-input-block.wgsl?raw';
 import W_material_standard_extra_uv_inputs from '../pipeline-assets/material/standard/extra-uv-inputs.wgsl?raw';
-import W_material_standard_extra_uv_struct_build_vs_out_and_uv_unpack from '../pipeline-assets/material/standard/extra-uv-struct-build-vs-out-and-uv-unpack.wgsl?raw';
-import W_material_standard_extra_uv_struct_standard_material from '../pipeline-assets/material/standard/extra-uv-struct-standard-material.wgsl?raw';
 import W_material_standard_extra_uvs_build_compact_vs_out_struct from '../pipeline-assets/material/standard/extra-uvs-build-compact-vs-out-struct.wgsl?raw';
 import W_material_standard_extra_uvs_velocity from '../pipeline-assets/material/standard/extra-uvs-velocity.wgsl?raw';
 import W_material_standard_finish_hook from '../pipeline-assets/material/standard/finish-hook.wgsl?raw';
@@ -53,7 +50,6 @@ export const STANDARD_MATERIAL_WGSL_ASSETS = {
   'material/standard/build-compact-vs-out-struct': W_material_standard_build_compact_vs_out_struct,
   'material/standard/build-forward-indirect-and-finish':
     W_material_standard_build_forward_indirect_and_finish,
-  'material/standard/build-vs-out-and-uv-unpack': W_material_standard_build_vs_out_and_uv_unpack,
   'material/standard/clearcoat': W_material_standard_clearcoat,
   'material/standard/env-lookup-clearcoat': W_material_standard_env_lookup_clearcoat,
   'material/standard/env-lookup-planar-refl': forwardViewTemplate(
@@ -63,10 +59,6 @@ export const STANDARD_MATERIAL_WGSL_ASSETS = {
   'material/standard/expected': W_material_standard_expected,
   'material/standard/extra-uv-input-block': W_material_standard_extra_uv_input_block,
   'material/standard/extra-uv-inputs': W_material_standard_extra_uv_inputs,
-  'material/standard/extra-uv-struct-build-vs-out-and-uv-unpack':
-    W_material_standard_extra_uv_struct_build_vs_out_and_uv_unpack,
-  'material/standard/extra-uv-struct-standard-material':
-    W_material_standard_extra_uv_struct_standard_material,
   'material/standard/extra-uvs-build-compact-vs-out-struct':
     W_material_standard_extra_uvs_build_compact_vs_out_struct,
   'material/standard/extra-uvs-velocity': W_material_standard_extra_uvs_velocity,

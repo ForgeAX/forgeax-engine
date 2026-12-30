@@ -113,8 +113,8 @@ fn unitRandom(x: u32) -> f32 { return f32(x >> 8u) * (1.0 / 16777216.0); }
 // Dedicated rays sample the GGX NDF reflected about the view (split-sum pre-filtered
 // radiance, unit throughput). Above the trace limit the ray follows a cosine lobe
 // around the rough-specular dominant direction, whose mean is E(R)/pi: the same
-// quantity UE LumenScreenProbeGather evaluates as rough specular. Inside the fade
-// one ray picks the dedicated lobe with UE LumenCombineReflectionsAlpha probability,
+// quantity DynamicGiScreenProbeGather evaluates as rough specular. Inside the fade
+// one ray picks the dedicated lobe with DynamicGiCombineReflectionsAlpha probability,
 // so the expectation is exactly the combined lerp. Response (DFG x AO) and the SSR
 // replacement belong to the composite.
 fn reflectionTraceAlpha(roughness: f32) -> f32 {

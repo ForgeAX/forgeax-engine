@@ -1,14 +1,14 @@
 import type {
   KernelResourceKey,
   KernelStandardRenderObjectInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { kernelMat4Multiply } from '../core-index.js';
 import type { RenderObjectId } from '../handles.js';
 import type { SceneVelocityDrawItem } from '../pipeline/features/scene-velocity-feature.js';
 import type { SceneDeltaWriter, SceneObjectInstancePayloadInput } from '../scene-delta.js';
 import {
   appendBridgeSubmeshUpserts,
-  fillUe59InstanceRandoms,
+  fillInstanceRandoms,
   isMirroredWorldMatrix,
   type KernelObjectTint,
   KernelRowIdAllocator,
@@ -107,7 +107,7 @@ interface TrackedLodRecord {
   worldDirty: boolean;
 }
 
-/** UE 5.9.0 `RayTracingMinLOD` helper: picks the requested LOD level (or finest ready fallback). */
+/** `RayTracingMinLOD` helper: picks the requested LOD level (or finest ready fallback). */
 export function resolveReadyRtLod(
   levels: readonly KernelLodLevelMeta[],
   requestedLevel: number,
@@ -460,7 +460,7 @@ export class KernelLodTracker {
           draw.level === 0 ? rec.meshKey : (chain.levels[draw.level - 1]?.meshKey ?? rec.meshKey);
         this.activateSlot(rec, slotIdx, state, lodMeshKey, draw.fade, rowWorld, upsertsOut);
       }
-      // Decoupled RT/Surface Cache proxy row (UE 5.9.0 StaticMeshSceneProxy / SkeletalRenderGPUSkin):
+      // Decoupled RT/Surface Cache proxy row (StaticMeshSceneProxy / SkeletalRenderGPUSkin):
       // - Static meshes lock to a single view-independent RT LOD (`rayTracingMinLod`) -> zero BLAS/SC churn.
       // - Skinned meshes clamp RT LOD to `max(rasterLevel, rayTracingMinLod)` -> coarser dynamic RT skinning.
       const rtTargetLevel = rec.hasSkin
@@ -535,6 +535,7 @@ export class KernelLodTracker {
           ...(rec.skin.skinSlot > 0 ? { skinSlot: rec.skin.skinSlot } : {}),
           ...(rec.skin.skinKey !== undefined ? { skinKey: rec.skin.skinKey } : {}),
           ...(rec.skin.skinInLocalSpace ? { skinInLocalSpace: true } : {}),
+          ...(!rec.skin.useEntityWorld ? { shadowBoundsMatrix: rowWorld.slice() } : {}),
         }
       : {};
     for (let m = 0; m < rec.materials.length; m += 1) {
@@ -579,6 +580,7 @@ export class KernelLodTracker {
           ...(rec.skin.skinSlot > 0 ? { skinSlot: rec.skin.skinSlot } : {}),
           ...(rec.skin.skinKey !== undefined ? { skinKey: rec.skin.skinKey } : {}),
           ...(rec.skin.skinInLocalSpace ? { skinInLocalSpace: true } : {}),
+          ...(!rec.skin.useEntityWorld ? { shadowBoundsMatrix: rowWorld.slice() } : {}),
         }
       : {};
     for (let m = 0; m < rec.materials.length; m += 1) {
@@ -781,7 +783,7 @@ export class KernelBridgeRowState {
   private readonly cpuTintScratch = new Float32Array(4);
   private readonly gpuVertexOverrides = new Map<number, KernelResourceKey>();
   private readonly mirroredEntities = new Set<number>();
-  // Single scene-level source of truth for per-entity velocity transform history (UE 5.9 FSceneVelocityData).
+  // Single scene-level source of truth for per-entity velocity transform history (FSceneVelocityData).
   readonly velocityData = new SceneVelocityData();
   getEffectiveMeshKey(eNum: number, meshKey: number): KernelResourceKey {
     return this.gpuVertexOverrides.get(eNum) ?? meshKey;
@@ -912,7 +914,7 @@ export class KernelBridgeRowState {
         }
         if (nInst > 0) {
           const randoms = new Float32Array(nInst);
-          fillUe59InstanceRandoms(randoms, nInst, input.instanceRandomSeed, eNum);
+          fillInstanceRandoms(randoms, nInst, input.instanceRandomSeed, eNum);
           this.cpuInstancePayloads.set(eNum, {
             count: nInst,
             randoms,
@@ -1239,7 +1241,7 @@ export class KernelBridgeRowState {
         : 0;
     if (numCustom !== meta.numCustomDataFloats || payload?.randomSeed !== meta.randomSeed) {
       const randoms = new Float32Array(nInst);
-      fillUe59InstanceRandoms(randoms, nInst, payload?.randomSeed, eNum);
+      fillInstanceRandoms(randoms, nInst, payload?.randomSeed, eNum);
       this.cpuInstancePayloads.set(eNum, {
         count: nInst,
         randoms,
@@ -1300,7 +1302,7 @@ export class KernelBridgeRowState {
     if (!this.stageCpuWorldsAndCheckHandedness(meta, transforms, nInst)) {
       return false;
     }
-    // UE 5.9 FISMInstanceUpdateChangeSet semantics: update TransformDelta, ColorDelta, and
+    // FISMInstanceUpdateChangeSet semantics: update TransformDelta, ColorDelta, and
     // CustomDataDelta independently without marking transforms dirty on color/custom-only edits.
     this.commitCpuTransformDelta(eNum, meta, nInst);
     const nextColors =

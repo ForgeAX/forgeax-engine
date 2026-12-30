@@ -9,8 +9,7 @@ struct BloomVerticalParams {
 @group(0) @binding(1) var t_coarser: texture_2d<f32>;
 @group(0) @binding(2) var s_src: sampler;
 @group(0) @binding(3) var<uniform> u_params: BloomVerticalParams;
-__FX_TPL_0__
-__FX_TPL_1__
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let step = vec2<f32>(0.0, 1.0 / f32(textureDimensions(t_src).y));

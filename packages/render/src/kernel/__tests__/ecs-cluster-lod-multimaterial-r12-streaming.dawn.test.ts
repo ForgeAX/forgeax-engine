@@ -26,6 +26,7 @@ import { standard3dBrowserPlugin } from '@forgeax/engine-render-kernel/plugins/s
 import { Name, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import { clusterLodStreamingPlugin } from '../../cluster-lod/plugin';
 import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { DirectionalLight, Materials, MeshFilter, MeshRenderer } from '../../index';
@@ -220,7 +221,7 @@ describe.skipIf(SKIP_DAWN)(
     it('preserves multi-material sections across root-only startup, missing-1-page, out-of-order B/A/C arrival, eviction, reload, non-zero batch indices, slot swaps, single-instance overflow, GBuffer/VB, and side-lit shadow (0 missing roof pixels)', async () => {
       const kernel = await createOwnedHeadlessKernel();
       const host = KernelRenderHost.create(kernel, {
-        renderPlugins: [standard3dBrowserPlugin()],
+        renderPlugins: [standard3dBrowserPlugin(), clusterLodStreamingPlugin],
         headless: true,
         outputFormat: 'rgba8unorm',
         shadowMapSize: 512,

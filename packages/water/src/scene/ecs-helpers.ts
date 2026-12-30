@@ -10,6 +10,7 @@ import {
   type EntityHandle,
   type World,
 } from '@forgeax/engine-ecs';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4 } from '@forgeax/engine-math';
 import type { VisibilitySnapshot } from '@forgeax/engine-render';
 import { ChildOf, GlobalTransform, Transform } from '@forgeax/engine-scene';
@@ -106,6 +107,10 @@ export function tryReadEntityWorldMatrix(
 /** Resolves an entity's 16-element world matrix with 32-level `ChildOf` fallback, or identity. */
 export function readEntityWorldMatrix(world: World, entity: EntityHandle): readonly number[] {
   return tryReadEntityWorldMatrix(world, entity) ?? IDENTITY_MATRIX_M;
+}
+
+export function resolveWorldComponent(world: World, name: string): Component | undefined {
+  return world[worldRead].findAttachedComponent(name);
 }
 
 export function readAttachedComponentRecord(

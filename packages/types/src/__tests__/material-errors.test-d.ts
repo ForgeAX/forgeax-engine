@@ -9,7 +9,10 @@ import type {
 const expectedCodes = [
   'material-output-contract-invalid',
   'material-not-found',
-  'material-parent-unsupported',
+  'material-parent-not-found',
+  'material-circular-inheritance',
+  'material-inheritance-depth-exceeded',
+  'material-child-contract-invalid',
   'material-no-effective-pass',
   'material-value-unknown',
   'material-value-type-mismatch',
@@ -41,11 +44,15 @@ const expectedCodes = [
 
 declare const error: MaterialError;
 
-function renderShaderModuleDiagnostic(
+function renderShaderModuleAndInheritanceDiagnostic(
   error: Extract<
     MaterialError,
     {
       code:
+        | 'material-parent-not-found'
+        | 'material-circular-inheritance'
+        | 'material-inheritance-depth-exceeded'
+        | 'material-child-contract-invalid'
         | 'shader-module-id-missing'
         | 'shader-module-id-duplicate'
         | 'shader-module-not-found'
@@ -54,6 +61,14 @@ function renderShaderModuleDiagnostic(
   >,
 ): string {
   switch (error.code) {
+    case 'material-parent-not-found':
+      return `${error.detail.leaf}:${error.detail.missingParent}:${error.detail.chain.length}`;
+    case 'material-circular-inheritance':
+      return `${error.detail.leaf}:${error.detail.chain.length}`;
+    case 'material-inheritance-depth-exceeded':
+      return `${error.detail.leaf}:${error.detail.maxDepth}:${error.detail.chain.length}`;
+    case 'material-child-contract-invalid':
+      return `${error.detail.material}:${error.detail.parent}:${error.detail.forbidden.join(',')}`;
     case 'shader-module-id-missing':
       return error.detail.source;
     case 'shader-module-id-duplicate':
@@ -71,8 +86,6 @@ function renderDiagnostic(error: MaterialError): string {
       return error.detail.reason;
     case 'material-not-found':
       return error.detail.material;
-    case 'material-parent-unsupported':
-      return `${error.detail.material}:${error.detail.parent}:${error.detail.action}`;
     case 'material-no-effective-pass':
       return error.detail.material;
     case 'material-value-unknown':
@@ -119,9 +132,9 @@ function renderDiagnostic(error: MaterialError): string {
       return `${error.detail.material}:${error.detail.pass}:${error.detail.action}`;
     case 'material-light-function-forbidden-interface':
       return `${error.detail.material}:${error.detail.pass}:${error.detail.interface}`;
-    // The remaining members must narrow to the shader-module error family.
+    // The remaining members must narrow to the inheritance and shader-module error families.
     default:
-      return renderShaderModuleDiagnostic(error);
+      return renderShaderModuleAndInheritanceDiagnostic(error);
   }
 }
 

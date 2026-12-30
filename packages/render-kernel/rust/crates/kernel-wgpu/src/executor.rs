@@ -185,9 +185,8 @@ pub struct PendingVelloGpuUi {
 
 pub struct WgpuKernelExecutor {
     adapter: Option<wgpu::Adapter>,
-    // UE 5.9 RHI globals reflect negotiated backend capabilities. Keep them
-    // per executor here: the enabled features are immutable for one device. On WebGPU
-    // Device::features() otherwise crosses into JS for every known feature per query.
+    // Cache negotiated backend capabilities per executor: the enabled features are immutable
+    // for one device. On WebGPU, Device::features() otherwise crosses into JS for every query.
     device_features: wgpu::Features,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -469,6 +468,16 @@ impl SharedShaderCompiler {
         })
     }
 
+    /// Whether a shader program is eligible for the Vulkan `PASSTHROUGH_SHADERS` cache
+    /// (`spirv_cache.rs`), which remaps canonical `@group(2)` and assumes standard dense
+    /// Groups 0/1/3 without custom material or explicit `bind_group_layouts` overrides.
+    pub(crate) fn can_use_scene_4bgl_spirv_passthrough(desc: &NativeShaderProgramDesc) -> bool {
+        desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
+            && desc.compute_entry_point.is_none()
+            && desc.custom_material_layout.is_none()
+            && desc.bind_group_layouts.as_ref().is_none_or(Vec::is_empty)
+    }
+
     fn compile_shader_modules_inner(
         &self,
         raw_label: &str,
@@ -483,10 +492,7 @@ impl SharedShaderCompiler {
             .clone();
         // `.rhitape` v7 captures portable WGSL (`Action::CreateShaderModule`), whereas
         // `create_shader_module_passthrough` hands raw SPIR-V words to Vulkan without WGSL.
-        if !cfg!(feature = "rhi-debug")
-            && desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
-            && desc.compute_entry_point.is_none()
-        {
+        if !cfg!(feature = "rhi-debug") && Self::can_use_scene_4bgl_spirv_passthrough(desc) {
             let vs_ep = desc.vertex_entry_point.as_deref().unwrap_or("vs_main");
             let fs_ep = desc.fragment_entry_point.as_deref().or_else(|| {
                 if desc.code.contains("@fragment") {
@@ -989,10 +995,16 @@ impl WgpuKernelExecutor {
         }))
         .map_err(|e| NativeKernelError::DeviceCreation(e.to_string()))?;
         device.set_device_lost_callback(|reason, message| {
-            eprintln!("[kernel-wgpu] device lost ({reason:?}): {message}");
+            crate::platform_log::log_error(
+                "ForgeaxWgpu",
+                &format!("[kernel-wgpu] device lost ({reason:?}): {message}"),
+            );
         });
         device.on_uncaptured_error(std::sync::Arc::new(|err| {
-            eprintln!("[kernel-wgpu] uncaptured wgpu error: {err}");
+            crate::platform_log::log_error(
+                "ForgeaxWgpu",
+                &format!("[kernel-wgpu] uncaptured wgpu error: {err}"),
+            );
         }));
 
         #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
@@ -1939,10 +1951,16 @@ impl WgpuKernelExecutor {
             }))
             .map_err(|e| NativeKernelError::DeviceCreation(e.to_string()))?;
         device.set_device_lost_callback(|reason, message| {
-            eprintln!("[kernel-wgpu] recovered device lost ({reason:?}): {message}");
+            crate::platform_log::log_error(
+                "ForgeaxWgpu",
+                &format!("[kernel-wgpu] recovered device lost ({reason:?}): {message}"),
+            );
         });
         device.on_uncaptured_error(std::sync::Arc::new(|err| {
-            eprintln!("[kernel-wgpu] uncaptured wgpu error (recovered): {err}");
+            crate::platform_log::log_error(
+                "ForgeaxWgpu",
+                &format!("[kernel-wgpu] uncaptured wgpu error (recovered): {err}"),
+            );
         }));
 
         // The new device was acquired. Drop old query sets and mapped results
@@ -2556,9 +2574,7 @@ impl WgpuKernelExecutor {
     let Some(dir) = dir.as_ref() else {
         return;
     };
-    if desc.layout_family_id != LAYOUT_FAMILY_SCENE_4BGL as u32
-        || desc.compute_entry_point.is_some()
-    {
+    if !SharedShaderCompiler::can_use_scene_4bgl_spirv_passthrough(desc) {
         return;
     }
     let vs_ep = desc.vertex_entry_point.as_deref().unwrap_or("vs_main");

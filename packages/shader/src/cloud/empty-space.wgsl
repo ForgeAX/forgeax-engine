@@ -1,4 +1,4 @@
-// VolumetricCloud.usf:1854-2042. Each ray owns a 64-slice workgroup. Only the
+//. Each ray owns a 64-slice workgroup. Only the
 // authored volume's empty-space output can conservatively reject an entire froxel.
 @group(0) @binding(5) var out_empty: texture_storage_2d<r16float, write>;
 var<workgroup> front: array<f32, 64>;

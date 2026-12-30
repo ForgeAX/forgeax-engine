@@ -19,7 +19,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
   o.ndc = p[idx];
   return o;
 }
-__FX_TPL_0__
 @fragment
 fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
   let near_w = u_sky.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);

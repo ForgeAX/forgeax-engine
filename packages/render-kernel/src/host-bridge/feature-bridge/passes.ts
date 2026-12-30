@@ -2,7 +2,7 @@
 // fullscreen programs, compute passes (direct/indirect), buffer copies, multi-pass
 // intermediate render targets, custom raster draw passes, and texture readback passes.
 
-import { projectionFar } from '@forgeax/engine-shader/kernel-srp';
+import { projectionFar } from '@forgeax/engine-shader/kernel-frame';
 import {
   type BindingSetBuilder,
   type BindingSetId,

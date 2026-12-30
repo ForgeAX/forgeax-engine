@@ -17,6 +17,29 @@ const directions = [
   [0.4, 0.2, -1],
 ] as const;
 
+function expectedOrientedCubeColor(
+  original: readonly [number, number, number],
+  mode: 0 | 1 | 2,
+): readonly [number, number, number] {
+  const d: number[] = [...original];
+  if (mode === 2) d[1] = -(d[1] ?? 0);
+  const a = d.map(Math.abs);
+  const axis = a.indexOf(Math.max(...a));
+  if (mode === 1) {
+    const flip = axis === 0 ? 2 : 0;
+    d[flip] = -(d[flip] ?? 0);
+  }
+  const [x = 0, y = 0, z = 0] = d;
+  const face = axis * 2 + Number((d[axis] ?? 0) < 0);
+  const uv =
+    axis === 0 ? [x > 0 ? -z : z, -y] : axis === 1 ? [x, y > 0 ? z : -z] : [z > 0 ? x : -x, -y];
+  return [
+    (20 + face * 35) / 255,
+    (20 + (((uv[0] ?? 0) + 1) * 4 - 0.5) * 30) / 255,
+    (20 + (((uv[1] ?? 0) + 1) * 4 - 0.5) * 30) / 255,
+  ];
+}
+
 it('bakes all CubeUV levels and retains the independent native-cube orientation oracle', async ({
   annotate,
 }) => {
@@ -130,11 +153,11 @@ const directions = array<vec3<f32>, ${directions.length}>(${directions.map((d) =
       ],
     });
     let maximumMirrorError = 0;
-    for (const camera of [false, true]) {
+    for (const mode of [0, 1, 2] as const) {
       const data = new Float32Array(42 * 64);
       for (let level = 0; level < 7; level++)
         for (let face = 0; face < 6; face++)
-          data.set([level, face, Number(camera), 0], (level * 6 + face) * 64);
+          data.set([level, face, mode, 0], (level * 6 + face) * 64);
       device.queue.writeBuffer(uniform, 0, data);
       const encoder = device.createCommandEncoder();
       for (let level = 0; level < 7; level++)
@@ -186,26 +209,7 @@ const directions = array<vec3<f32>, ${directions.length}>(${directions.map((d) =
       const values = new Float32Array(readback.getMappedRange().slice(0));
       readback.unmap();
       for (const [index, original] of directions.entries()) {
-        const d: number[] = [...original];
-        const a = d.map(Math.abs),
-          axis = a.indexOf(Math.max(...a));
-        if (camera) {
-          const flip = axis === 0 ? 2 : 0;
-          d[flip] = -(d[flip] ?? 0);
-        }
-        const [x = 0, y = 0, z = 0] = d;
-        const face = axis * 2 + Number((d[axis] ?? 0) < 0);
-        const uv =
-          axis === 0
-            ? [x > 0 ? -z : z, -y]
-            : axis === 1
-              ? [x, y > 0 ? z : -z]
-              : [z > 0 ? x : -x, -y];
-        const expected = [
-          (20 + face * 35) / 255,
-          (20 + (((uv[0] ?? 0) + 1) * 4 - 0.5) * 30) / 255,
-          (20 + (((uv[1] ?? 0) + 1) * 4 - 0.5) * 30) / 255,
-        ];
+        const expected = expectedOrientedCubeColor(original, mode);
         for (let channel = 0; channel < 3; channel++)
           maximumMirrorError = Math.max(
             maximumMirrorError,

@@ -42,8 +42,7 @@
     "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json"
   },
   "dependencies": {
-    "@forgeax/engine": "workspace:*",
-    "@forgeax-assets/volumetric-clouds": "file:../../../forgeax-engine-assets/demo-assets/volumetric-clouds"
+    "@forgeax/engine": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^20.19.40",

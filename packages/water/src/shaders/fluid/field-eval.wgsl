@@ -1,4 +1,4 @@
-// SimStage[12]: ComputeNormals -> NormalAndHeight = (Normal.x, Normal.z, Height_m, Foam) & VelocityRT = (vx, vz, 0, 0).
+// Post-simulation surface normal & velocity field packing: NormalAndHeight = (nx, nz, heightM, foam) & VelocityRT = (vx, vz, 0, 0).
 const FIELD_MAX_F16_SAFE: f32 = 65500.0;
 
 fn sanitizeFieldF16(v: f32, limit: f32) -> f32 {
@@ -36,7 +36,7 @@ fn fluid_field_eval(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
   }
 
-  //  shallow-water body solver SimStage[12] forward-difference normal mapped to ForgeaX RH Y-up:
+  // Forward-difference heightfield normal in ForgeaX RH Y-up:
   // T_z(0, h_up - h, dz) x T_x(dx, h_right - h, 0) -> normalize(-(h_right - h)/dx, +1, -(h_up - h)/dz)
   let hHere = elevHere.etaM;
   let hRight = fluid_elevation(min(p + vec2<i32>(1, 0), last), dims);
@@ -59,7 +59,7 @@ fn fluid_field_eval(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   let clampedHeightM = sanitizeFieldF16(hHere, maxDispM);
   let clampedFoam = clamp(sanitizeFieldF16(centerRaw.foam, 1.0), 0.0, 1.0);
 
-  // SampleFluidSimulation (@ 0x20dcd) & water-surface.wgsl:438-446:
+  // Packed shallow-water render field layout consumed by water-surface.wgsl:
   // .rg = Normal.xz, .b = Height_m in [-10.24, +10.24], .a = Foam in [0, 1]
   return vec4<f32>(normalYUp.x, normalYUp.z, clampedHeightM, clampedFoam);
 }

@@ -1,7 +1,5 @@
-// SI-metric & ForgeaX RH Y-up RenderGraph implementation of WaterInfo rendering:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.h:22-48
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterInfoRendering.cpp:41-648
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp:830-859
+// SI-metric & ForgeAX RH Y-up RenderGraph feature for orthographic WaterInfo texture capture,
+// ground/water/dilation merging, and separable velocity blur finalization.
 
 import type * as RK from '@forgeax/engine-render-kernel';
 import {
@@ -12,6 +10,8 @@ import {
   TEXTURE_FORMAT_RGBA32_FLOAT,
   VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
 } from '@forgeax/engine-render-kernel';
+import { composeWgslModules, preprocessWgsl } from '@forgeax/engine-shader';
+import { WATER_RENDER_WGSL_ASSETS } from '../shaders/embedded.js';
 
 type BindingSetId = RK.BindingSetId;
 type KernelAssetApi = RK.KernelAssetApi;
@@ -28,12 +28,6 @@ type ShaderProgramId = RK.ShaderProgramId;
 type TextureFormatCode = RK.TextureFormatCode;
 type TextureId = RK.TextureId;
 
-import {
-  expandWaterWgslTemplate,
-  preprocessWaterWgslModule,
-  WATER_RENDER_WGSL_ASSETS,
-} from '../shaders/embedded.js';
-
 export const WATER_INFO_KERNEL_FEATURE = 'kernel.water-info' as const;
 export const WATER_INFO_FEATURE_IDENTITY = 'water-info-texture' as const;
 export const WATER_INFO_DEPTH_PASS = 'water-info-depth' as const;
@@ -44,13 +38,13 @@ export const WATER_INFO_FINALIZE_COMPUTE_PASS = 'water-info-finalize-compute' as
 export const WATER_INFO_MERGE_RASTER_PASS = 'water-info-merge-raster' as const;
 export const WATER_INFO_FINALIZE_RASTER_PASS = 'water-info-finalize-raster' as const;
 
-/**  WaterZone::CaptureZOffset = 64.0f cm -> 0.64 m (WaterZoneActor.h:186). */
+/** Vertical margin (m) placing the orthographic WaterInfo capture plane above the highest geometry. */
 export const DEFAULT_WATER_INFO_CAPTURE_Z_OFFSET_M = 0.64;
-/**  r.Water.WaterInfo.UndergroundDilationDepthOffset = 64.0f cm -> 0.64 m (WaterInfoRendering.cpp:137, 153). */
+/** Vertical offset (m) depressing dilated shoreline pixels beneath the terrain when outside open water. */
 export const DEFAULT_WATER_INFO_UNDERGROUND_DILATION_DEPTH_OFFSET_M = 0.64;
-/**  r.Water.WaterInfo.DilationOverwriteMinimumDistance = 128.0f cm -> 1.28 m (WaterInfoRendering.cpp:136, 152). */
+/** Minimum vertical separation (m) before a dilated shoreline write can overwrite an existing water pixel. */
 export const DEFAULT_WATER_INFO_DILATION_OVERWRITE_MIN_DISTANCE_M = 1.28;
-/**  r.Water.FallbackDepth = 3000.0f cm -> 30.0 m (WaterZoneActor.cpp:38-42). */
+/** Default seabed fallback depth (m) when no ground primitives overlap a water zone. */
 export const DEFAULT_WATER_INFO_FALLBACK_DEPTH_M = 30.0;
 export const MIN_WATER_INFO_RESOLUTION_PX = 1;
 export const MAX_WATER_INFO_RESOLUTION_PX = 4096;
@@ -208,9 +202,9 @@ const toFormatCode = (format: WaterInfoGpuFormat): TextureFormatCode =>
   format === 'rgba32float' ? TEXTURE_FORMAT_RGBA32_FLOAT : TEXTURE_FORMAT_RGBA16_FLOAT;
 
 /**
- *  WaterInfoRendering.cpp:287-304 (BuildOrthoMatrix) & 324-334, 557-574 (FLookAtMatrix):
- * ForgeaX RH Y-up top-down ortho locks Forward=(0,-1,0), Up=(0,0,-1), Right=(1,0,0) so
- * worldZ=minZM -> ndcY=+1 -> texelY=0 -> uv.y=0, matching uv=(worldXZ-centerXZ)/extentXZ+0.5 (V2-02).
+ * Writes a top-down orthographic view-projection matrix in ForgeAX RH Y-up coordinates
+ * (Forward = (0,-1,0), Up = (0,0,-1), Right = (1,0,0)) so worldZ = minZM maps to ndcY = +1
+ * (texelY = 0, uv.y = 0), matching uv = (worldXZ - centerXZ) / extentXZ + 0.5.
  */
 export function writeWaterInfoOrthoViewProj(
   out: Float32Array,
@@ -260,7 +254,7 @@ export const resolveWaterInfoOutputGpuFormat = (
   mode: WaterInfoExecutionMode,
   rgba32floatRenderable: boolean,
 ): WaterInfoGpuFormat =>
-  //  WaterZoneActor.cpp:830 & V8-401: raster color output requires float32-renderable.
+  // Raster color attachment output requires float32-renderable hardware support for rgba32float.
   requestedFormat === 'rgba32f' && (mode === 'compute' || rgba32floatRenderable)
     ? 'rgba32float'
     : 'rgba16float';
@@ -269,19 +263,17 @@ function registerMergeFinalizeShaderPair(
   assets: KernelAssetApi,
   featureName: string,
   isComputeMode: boolean,
-  commonPair: readonly [string, string],
+  mergeCommonRaw: string,
   targetFormat: WaterInfoGpuFormat,
   ownedShaders: ShaderProgramId[],
 ): Result<readonly [ShaderProgramId, ShaderProgramId], KernelError> {
   const registerStage = (isFinalize: boolean): Result<ShaderProgramId, KernelError> => {
-    const common = isFinalize ? commonPair[1] : commonPair[0];
     const defines = isFinalize ? new Set(['WATER_INFO_FINALIZE']) : new Set<string>();
     const tag = isFinalize ? 'finalize' : 'merge';
     if (isComputeMode) {
-      const tpl = WATER_RENDER_WGSL_ASSETS['water-info/compute'];
-      const code = preprocessWaterWgslModule(
-        expandWaterWgslTemplate(tpl, [common, targetFormat]),
-        defines,
+      const code = composeWgslModules(
+        [mergeCommonRaw, WATER_RENDER_WGSL_ASSETS['water-info/compute']],
+        { defines, macros: { WATER_STORAGE_FORMAT: targetFormat } },
       );
       return assets.registerShaderProgram({
         code,
@@ -290,9 +282,11 @@ function registerMergeFinalizeShaderPair(
         label: `${featureName}.${tag}.compute.${targetFormat}`,
       });
     }
-    const tpl = WATER_RENDER_WGSL_ASSETS['water-info/merge-raster'];
     return assets.registerShaderProgram({
-      code: preprocessWaterWgslModule(expandWaterWgslTemplate(tpl, [common]), defines),
+      code: composeWgslModules(
+        [mergeCommonRaw, WATER_RENDER_WGSL_ASSETS['water-info/merge-raster']],
+        { defines },
+      ),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -461,13 +455,9 @@ export function createWaterInfoKernelFeature(
   };
 
   const mergeCommonRaw = WATER_RENDER_WGSL_ASSETS['water-info/merge-common'];
-  const commonPair = [
-    preprocessWaterWgslModule(mergeCommonRaw, new Set()),
-    preprocessWaterWgslModule(mergeCommonRaw, new Set(['WATER_INFO_FINALIZE'])),
-  ] as const;
 
   const captureShaderRes = assets.registerShaderProgram({
-    code: preprocessWaterWgslModule(mergeCommonRaw, new Set(['WATER_INFO_CAPTURE'])),
+    code: preprocessWgsl(mergeCommonRaw, { defines: new Set(['WATER_INFO_CAPTURE']) }),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -491,7 +481,7 @@ export function createWaterInfoKernelFeature(
       assets,
       featureName,
       isComputeMode,
-      commonPair,
+      mergeCommonRaw,
       fmt,
       ownedShaders,
     );

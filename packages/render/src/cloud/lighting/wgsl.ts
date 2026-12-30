@@ -14,7 +14,7 @@ import { RENDER_CLOUD_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-
 import {
   type KernelGraphAtmosphereBundle,
   readGraphAtmosphereBundle,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 type View = 'main' | 'capture' | 'aerial';
 export interface LightingBindings {

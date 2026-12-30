@@ -14,12 +14,12 @@ import alphaZeroCase from '../../cases/material-alpha/material-alpha-mask-zero.j
 import alphaRgbaCase from '../../cases/material-alpha/material-alpha-rgba-factor.json' with { type: 'json' };
 import capabilityLoss from '../../cases/ibl/capability-loss.json' with { type: 'json' };
 import constantEnvironment from '../../cases/ibl/constant-environment.json' with { type: 'json' };
-import directionalUrp from '../../cases/direct-light/cases/directional-urp.json' with { type: 'json' };
-import khrSpotUrp from '../../cases/direct-light/cases/khr-spot-urp.json' with { type: 'json' };
-import pointUrp from '../../cases/direct-light/cases/point-urp.json' with { type: 'json' };
-import spotUrp from '../../cases/direct-light/cases/spot-urp.json' with { type: 'json' };
-import transparentHdrp from '../../cases/transparency-post/transparent-hdr-hdrp.json' with { type: 'json' };
-import transparentUrp from '../../cases/transparency-post/transparent-ldr-urp.json' with { type: 'json' };
+import directionalForward from '../../cases/direct-light/cases/directional-forward.json' with { type: 'json' };
+import khrSpotForward from '../../cases/direct-light/cases/khr-spot-forward.json' with { type: 'json' };
+import pointForward from '../../cases/direct-light/cases/point-forward.json' with { type: 'json' };
+import spotForward from '../../cases/direct-light/cases/spot-forward.json' with { type: 'json' };
+import transparentDeferred from '../../cases/transparency-post/transparent-hdr-deferred.json' with { type: 'json' };
+import transparentForward from '../../cases/transparency-post/transparent-ldr-forward.json' with { type: 'json' };
 import falsificationManifest from '../../cases/default/falsification/manifest.json' with { type: 'json' };
 import { M1_REQUIRED_CASES } from '../report/m1-required';
 import { TONE_REQUIRED_CASES } from '../report/tone-required';
@@ -88,8 +88,8 @@ const chromiumFallbackSentinelCaseIds = new Set([
   'material-alpha-mask-default',
   'material-alpha-blend',
   'tone-aces-filmic-2',
-  'direct-directional-urp',
-  'transparent-ldr-urp',
+  'direct-directional-forward',
+  'transparent-ldr-forward',
 ]);
 
 function browserBackends(caseId: string): readonly ParityBackendId[] {
@@ -129,10 +129,10 @@ const m2Cases = [
 });
 
 const m4Cases = [
-  directionalUrp,
-  khrSpotUrp,
-  pointUrp,
-  spotUrp,
+  directionalForward,
+  khrSpotForward,
+  pointForward,
+  spotForward,
 ].map((fixture) => entry(fixture.caseId, true, 'm4', ['browser-webgpu', 'dawn']));
 
 const m5Cases = [
@@ -193,8 +193,8 @@ const vertexColorCases: readonly VertexColorCaseDefinition[] = [
 ];
 
 const m6Cases = [
-  entry(transparentHdrp.caseId, transparentHdrp.required, 'm6', ['browser-webgpu', 'dawn']),
-  entry(transparentUrp.caseId, transparentUrp.required, 'm6', ['browser-webgpu', 'dawn', 'chromium-webgl2']),
+  entry(transparentDeferred.caseId, transparentDeferred.required, 'm6', ['browser-webgpu', 'dawn']),
+  entry(transparentForward.caseId, transparentForward.required, 'm6', ['browser-webgpu', 'dawn', 'chromium-webgl2']),
 ];
 
 const m3Cases = TONE_REQUIRED_CASES.map((fixture) => {
@@ -203,7 +203,7 @@ const m3Cases = TONE_REQUIRED_CASES.map((fixture) => {
 });
 
 const m4AuthorityCases = m4Cases.map((fixture) => {
-  if (fixture.caseId !== 'direct-directional-urp') return fixture;
+  if (fixture.caseId !== 'direct-directional-forward') return fixture;
   return entry(fixture.caseId, fixture.required, fixture.owner, ['browser-webgpu', 'dawn', 'chromium-webgl2']);
 });
 

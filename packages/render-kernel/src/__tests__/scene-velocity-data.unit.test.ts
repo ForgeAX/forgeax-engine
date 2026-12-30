@@ -19,7 +19,7 @@ function translated(tx: number, ty = 0, tz = 0): Float32Array {
   return m;
 }
 
-describe('UE 5.9 velocity pass gating (ShouldForceFullDepthPass & EVelocityOutputPass)', () => {
+describe('velocity pass gating (ShouldForceFullDepthPass & EVelocityOutputPass)', () => {
   it('separates full depth prepass necessity from velocity output pass timing', () => {
     // Clean Deferred with no pre-BasePass depth consumers activates AfterBasePass read-only
     // velocity regardless of renderScale (not hardcoded to "Deferred 1x").
@@ -100,7 +100,7 @@ describe('UE 5.9 velocity pass gating (ShouldForceFullDepthPass & EVelocityOutpu
   });
 });
 
-describe('SceneVelocityData (UE 5.9 FSceneVelocityData single source of truth)', () => {
+describe('SceneVelocityData (FSceneVelocityData single source of truth)', () => {
   it('emits velocity while moving, emits exactly 1 settle frame of zero motion on stop, then exits active set', () => {
     const data = new SceneVelocityData();
 

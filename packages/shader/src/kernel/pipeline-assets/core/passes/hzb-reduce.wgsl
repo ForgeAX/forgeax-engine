@@ -1,6 +1,5 @@
 
 @group(0) @binding(0) var t_src: texture_2d<f32>;
-__FX_TPL_0__
 @fragment
 fn fs_hzb_reduce(in: VsOut) -> @location(0) vec4<f32> {
   let src_dims = vec2<i32>(textureDimensions(t_src, 0));

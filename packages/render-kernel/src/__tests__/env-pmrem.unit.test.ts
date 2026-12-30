@@ -2,7 +2,7 @@ import {
   PMREM_CUBE_UV_MIN_WIDTH_UNIT,
   PMREM_DEFAULT_FACES_PER_STEP,
   pmremCubeUvExtent,
-} from '@forgeax/engine-shader/srp-ibl-pmrem';
+} from '@forgeax/engine-shader/feature-ibl-pmrem';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomSurfaceWgsl,
@@ -374,7 +374,7 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
     // Smooth boundary roll-off and smooth tail without Hammersley stairstep cliff
     expect(maxEdgeStep).toBeLessThan(0.5);
     expect(maxTailStep).toBeLessThan(0.15);
-    // Shaders match UE 5.8.1 ComputeReflectionCaptureMipFromRoughness curve r * (1.7 - 0.7 * r)
+    // Shaders match ComputeReflectionCaptureMipFromRoughness curve r * (1.7 - 0.7 * r)
     expect(WGSL_KERNEL_4BGL_PBR).toContain('r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip');
   });
 

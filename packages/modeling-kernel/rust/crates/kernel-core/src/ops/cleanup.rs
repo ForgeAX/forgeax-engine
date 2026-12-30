@@ -18,6 +18,7 @@ use crate::mesh::{
     NONE,
 };
 use crate::ops::region::{region_groups, RegionMode};
+use crate::ops::soft::OpBudget;
 use crate::ops::wave2::flip_faces;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -775,11 +776,37 @@ fn remove_collinear_vertices(
     Ok(removed)
 }
 
+/// Structured report for `cleanup_planar_report_with_budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupPlanarReport {
+    pub merged_groups: usize,
+    pub removed_collinear_verts: usize,
+}
+
 pub fn cleanup_planar(
     mesh: &mut EditMesh,
     faces: &[i32],
     tolerance: f64,
 ) -> Result<(usize, usize), KernelError> {
+    let rep = cleanup_planar_report_with_budget(mesh, faces, tolerance, &OpBudget::default())?;
+    Ok((rep.merged_groups, rep.removed_collinear_verts))
+}
+
+pub fn cleanup_planar_report_with_budget(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<CleanupPlanarReport, KernelError> {
+    budget.validate("cleanup.planar")?;
+    budget.check_cancel("cleanup.planar")?;
+    budget.check_faces("cleanup.planar", mesh.face_count())?;
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance must be finite and > 0",
+        ));
+    }
     let dist = tolerance * 10.0;
     let allowed: HashSet<i32> = faces.iter().copied().collect();
     let mut order: Vec<(i32, f64)> = faces
@@ -797,6 +824,7 @@ pub fn cleanup_planar(
     let mut touched_verts = HashSet::new();
 
     for (seed, _) in order {
+        budget.check_cancel("cleanup.planar")?;
         if !mesh.is_face_alive(seed) || visited.contains(&seed) {
             continue;
         }
@@ -977,7 +1005,10 @@ pub fn cleanup_planar(
     let removed_verts = remove_collinear_vertices(mesh, &active_faces, dist)?;
     let _ = merge_flags;
     let _ = CHANNEL_COUNT;
-    Ok((merged_groups, removed_verts))
+    Ok(CleanupPlanarReport {
+        merged_groups,
+        removed_collinear_verts: removed_verts,
+    })
 }
 
 #[inline]
@@ -1800,6 +1831,25 @@ pub fn cleanup_slivers_report(
     width: f64,
     tolerance: f64,
 ) -> Result<SliverReport, KernelError> {
+    cleanup_slivers_report_with_budget(mesh, faces, width, tolerance, &OpBudget::default())
+}
+
+pub fn cleanup_slivers_report_with_budget(
+    mesh: &mut EditMesh,
+    faces: &[i32],
+    width: f64,
+    tolerance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<SliverReport, KernelError> {
+    budget.validate("cleanup.slivers")?;
+    budget.check_cancel("cleanup.slivers")?;
+    budget.check_faces("cleanup.slivers", mesh.face_count())?;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(KernelError::invalid_value(
+            "tolerance",
+            "tolerance must be finite and >= 0",
+        ));
+    }
     if !width.is_finite() || width <= 0.0 {
         return Err(KernelError::invalid_value(
             "width",
@@ -1833,6 +1883,7 @@ pub fn cleanup_slivers_report(
     let mut removed_slivers: Vec<Vec<i32>> = Vec::new();
 
     for _pass in 0..4 {
+        budget.check_cancel("cleanup.slivers")?;
         let mut around: HashMap<i32, BTreeSet<i32>> = HashMap::new();
         for g in mesh.faces() {
             for v in mesh.face_vertices(g) {
@@ -2102,6 +2153,17 @@ pub fn resolve_t_junctions_report(
     mesh: &mut EditMesh,
     distance: f64,
 ) -> Result<ResolveTJunctionsReport, KernelError> {
+    resolve_t_junctions_report_with_budget(mesh, distance, &OpBudget::default())
+}
+
+pub fn resolve_t_junctions_report_with_budget(
+    mesh: &mut EditMesh,
+    distance: f64,
+    budget: &OpBudget<'_>,
+) -> Result<ResolveTJunctionsReport, KernelError> {
+    budget.validate("resolveTJunctions")?;
+    budget.check_cancel("resolveTJunctions")?;
+    budget.check_faces("resolveTJunctions", mesh.face_count())?;
     if !distance.is_finite() || distance <= 0.0 {
         return Err(KernelError::invalid_value(
             "distance",
@@ -2114,6 +2176,7 @@ pub fn resolve_t_junctions_report(
     let piece_key = |a: i32, b: i32| if a < b { (a, b) } else { (b, a) };
 
     for _pass in 0..8 {
+        budget.check_cancel("resolveTJunctions")?;
         let open_edges: Vec<i32> = mesh
             .edges()
             .into_iter()

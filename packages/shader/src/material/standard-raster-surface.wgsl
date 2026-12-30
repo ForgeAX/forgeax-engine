@@ -32,7 +32,7 @@ fn encodeStandardDeferredSurface(
   diffuseTransmission = evaluateStandardDiffuseTransmission(uvs);
 #endif
 #ifdef SUBSURFACE_SHADING_MODEL
-  // Ordinary Subsurface owns the custom-data word, as one Unreal shading model per pixel.
+  // Ordinary Subsurface owns the custom-data word, as one standard shading model per pixel.
   diffuseTransmission = vec4<f32>(0.0);
 #endif
   let hasDiffuseTransmission = diffuseTransmission.a > 0.0;
@@ -91,7 +91,7 @@ fn encodeStandardDeferredSurface(
 #ifdef ALPHA_HASH_AVAILABLE
   if (material.alphaHash > 0.5) { reactive = temporal.reactive; }
 #endif
-  // Unreal Responsive AA, per pixel: an animated Surface without geometric
+  // standard Responsive AA, per pixel: an animated Surface without geometric
   // motion (rippling or scrolling normals) lowers its own color history.
   // Max-combined so instance, LOD and coverage reactivity are never reduced.
   reactive = max(reactive, surfaceTemporalReactive(surface.reactive));

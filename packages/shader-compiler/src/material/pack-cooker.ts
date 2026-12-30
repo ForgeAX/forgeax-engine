@@ -360,7 +360,7 @@ function materialInput(value: unknown): MaterialPackCookInput {
 
 /** Projection uses the shared projector shader. Its Pack payload contains only admitted values and dependencies. */
 function cookProjectedDecal(input: MaterialPackCookInput) {
-  if (input.source.domain !== 'decal') return undefined;
+  if (input.source.parent === undefined && input.source.domain !== 'decal') return undefined;
   const table = { ...input.table, [input.guid]: input.source };
   const resolved = resolveMaterialAsset(input.guid, table);
   if (!resolved.ok) throw resolved.error;

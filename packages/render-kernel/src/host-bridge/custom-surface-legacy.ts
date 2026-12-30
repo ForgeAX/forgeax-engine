@@ -1,5 +1,6 @@
+import { composeWgslModules, preprocessWgsl } from '@forgeax/engine-shader';
 import { RENDER_CORE_WGSL_ASSETS as RENDER_WGSL_ASSETS } from '@forgeax/engine-shader/internal/render-assets-core';
-import type { KernelStandardCustomShaderOptions } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardCustomShaderOptions } from '@forgeax/engine-shader/kernel-frame';
 import { buildKernel4BglCustomSurfaceWgsl } from '../pipeline/shaders.js';
 import type {
   CustomTextureParamBinding,
@@ -265,9 +266,10 @@ function extractCustomClipVertex(
       params.body,
     );
     return {
-      helperWgsl: RENDER_WGSL_ASSETS[
-        'ecs/custom-surface/fx-legacy-vs-extract-custom-clip-vertex'
-      ].replaceAll('__FX_RTPL_0__', String(body)),
+      helperWgsl: preprocessWgsl(
+        RENDER_WGSL_ASSETS['ecs/custom-surface/fx-legacy-vs-extract-custom-clip-vertex'],
+        { macros: { LEGACY_VS_BODY: body } },
+      ),
       vsClipOverrideWgsl: '  out.pos = _fx_legacy_vs(pos, normal, uv);',
     };
   }
@@ -284,7 +286,7 @@ function extractCustomClipVertex(
       ? RENDER_WGSL_ASSETS['ecs/custom-surface/fx-legacy-vs-out']
       : RENDER_WGSL_ASSETS['ecs/custom-surface/fx-legacy-vs-ecs-custom-surface-sync'];
   return {
-    helperWgsl: tpl.replaceAll('__FX_RTPL_0__', String(body)),
+    helperWgsl: preprocessWgsl(tpl, { macros: { LEGACY_VS_BODY: body } }),
     vsClipOverrideWgsl:
       returnType === 'VertexOut'
         ? '  let _fx_lvs = _fx_legacy_vs(pos, normal, uv);\n  out.pos = _fx_lvs.position;'
@@ -390,21 +392,26 @@ function buildLegacyFullWgsl(input: {
     (/\bsampleSphericalMap\b/.test(rewrittenHelpers) ||
       /\bsampleSphericalMap\b/.test(rewrittenBody)) &&
     !/\bfn\s+sampleSphericalMap\b/.test(rewrittenHelpers);
-  const tangentPrelude = /\b_fx_tvp\b|\b_fx_tfp\b|\b_fx_tlp\b/.test(rewrittenBody)
-    ? `  let _fx_tn = normalize(_fx_wn);\n  let _fx_tt = normalize(_fx_wt.xyz);\n  let _fx_tb = cross(_fx_tn, _fx_tt) * _fx_wt.w;\n  let _fx_w2t = transpose(mat3x3<f32>(_fx_tt, _fx_tb, _fx_tn));\n  let _fx_tvp = _fx_w2t * u_view.camera_pos_exposure.xyz;\n  let _fx_tfp = _fx_w2t * _fx_wp;\n  let _fx_tlp = _fx_w2t * LIGHT_POS;\n`
-    : '';
-  const helperWgsl = RENDER_WGSL_ASSETS['ecs/custom-surface/build-legacy-module-full']
-    .replaceAll('__FX_RTPL_0__', /\bf_schlick\b/.test(rewrittenBody) ? LEGACY_FS_HELPERS_WGSL : '')
-    .replaceAll(
-      '__FX_RTPL_1__',
-      /\bdecodeTangentSpaceNormalRg\b/.test(rewrittenBody) ? LEGACY_TBN_HELPER_WGSL : '',
-    )
-    .replaceAll('__FX_RTPL_2__', needsSpherical ? LEGACY_SPHERICAL_MAP_HELPER_WGSL : '')
-    .replaceAll('__FX_RTPL_3__', rewrittenHelpers)
-    .replaceAll('__FX_RTPL_4__', input.customVertex?.helperWgsl ?? '')
-    .replaceAll('__FX_RTPL_5__', buildLegacyUvPrelude(rewrittenBody, input.slots))
-    .replaceAll('__FX_RTPL_6__', tangentPrelude)
-    .replaceAll('__FX_RTPL_7__', rewrittenBody);
+  const legacyFsWgsl = preprocessWgsl(
+    RENDER_WGSL_ASSETS['ecs/custom-surface/build-legacy-module-full'],
+    {
+      defines: {
+        LEGACY_FS_TANGENT_PRELUDE: /\b_fx_tvp\b|\b_fx_tfp\b|\b_fx_tlp\b/.test(rewrittenBody),
+      },
+      macros: {
+        LEGACY_FS_UV_PRELUDE: buildLegacyUvPrelude(rewrittenBody, input.slots),
+        LEGACY_FS_BODY: rewrittenBody,
+      },
+    },
+  );
+  const helperWgsl = composeWgslModules([
+    /\bf_schlick\b/.test(rewrittenBody) && LEGACY_FS_HELPERS_WGSL,
+    /\bdecodeTangentSpaceNormalRg\b/.test(rewrittenBody) && LEGACY_TBN_HELPER_WGSL,
+    needsSpherical && LEGACY_SPHERICAL_MAP_HELPER_WGSL,
+    rewrittenHelpers,
+    input.customVertex?.helperWgsl,
+    legacyFsWgsl,
+  ]);
   return buildKernel4BglCustomSurfaceWgsl({
     skinned: false,
     extraVec4Count: input.extraVec4Count,

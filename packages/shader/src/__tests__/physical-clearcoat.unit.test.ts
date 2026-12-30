@@ -7,13 +7,13 @@ import {
   KERNEL_WGSL_IBL_ENERGY_COMP,
 } from '../kernel/shared-pbr-wgsl.js';
 import { StandardMaterialLayer } from '../kernel/standard-material-slots.js';
-import { packStandardViewTailUniforms } from '../kernel-srp/standard-renderer-helpers.js';
+import { packStandardViewTailUniforms } from '../kernel-frame/standard-renderer-helpers.js';
 
 const source = (name: string) =>
   readFileSync(new URL(`../material/physical/${name}`, import.meta.url), 'utf8');
 
 describe('clearcoat physical shader layer', () => {
-  it('owns UE 5.8.1 Kelemen direct visibility and DFG IBL attenuation', () => {
+  it('owns Kelemen direct visibility and DFG IBL attenuation', () => {
     const clearcoat = source('clearcoat.wgsl');
     expect(clearcoat).toContain('struct ClearcoatLayer');
     expect(clearcoat).toContain('fn visKelemen(');

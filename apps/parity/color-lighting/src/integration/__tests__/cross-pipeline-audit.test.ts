@@ -49,13 +49,13 @@ function makeAuditInput(): CrossPipelineAuditInput {
     caseId: 'direct-directional',
     size: REQUIRED_SIZE,
     missingPipelineIds: [],
-    urp: makeObservation('forgeax::standard', 1),
-    hdrp: makeObservation('forgeax::standard', 11),
+    forward: makeObservation('forgeax::standard', 1),
+    deferred: makeObservation('forgeax::standard', 11),
   };
 }
 
 describe('cross-pipeline evidence audit', () => {
-  it('accepts independent live URP and HDRP producer evidence', () => {
+  it('accepts independent live forward and deferred producer evidence', () => {
     expect(auditCrossPipelineEvidence(makeAuditInput())).toMatchObject({
       ok: true,
       missingPipelineIds: [],
@@ -65,15 +65,15 @@ describe('cross-pipeline evidence audit', () => {
 
   it.each([
     ['missing pipeline', (input: CrossPipelineAuditInput) => ({ ...input, missingPipelineIds: ['forgeax::standard'] })],
-    ['COPY_SRC removal', (input: CrossPipelineAuditInput) => ({ ...input, urp: { ...input.urp, copySrc: false } })],
-    ['stale lifetime', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: { ...input.hdrp, lifetime: 'retired' as const } })],
-    ['replay substitution', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: { ...input.hdrp, source: 'replay' as const } })],
-    ['same producer evidence', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: input.urp })],
-    ['guessed multiplier', (input: CrossPipelineAuditInput) => ({ ...input, urp: { ...input.urp, normalization: { ...input.urp.normalization, intensityScale: 2 } } })],
-    ['unsquared curve', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: { ...input.hdrp, normalization: { ...input.hdrp.normalization, rangeModel: 'unsquared' as const } } })],
-    ['bad format', (input: CrossPipelineAuditInput) => ({ ...input, urp: { ...input.urp, evidence: { ...input.urp.evidence, linearHdr: { ...input.urp.evidence.linearHdr, format: 'rgba8unorm' } } } })],
-    ['bad size', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: { ...input.hdrp, size: { width: 2, height: 1 } } })],
-    ['self comparison', (input: CrossPipelineAuditInput) => ({ ...input, hdrp: input.urp })],
+    ['COPY_SRC removal', (input: CrossPipelineAuditInput) => ({ ...input, forward: { ...input.forward, copySrc: false } })],
+    ['stale lifetime', (input: CrossPipelineAuditInput) => ({ ...input, deferred: { ...input.deferred, lifetime: 'retired' as const } })],
+    ['replay substitution', (input: CrossPipelineAuditInput) => ({ ...input, deferred: { ...input.deferred, source: 'replay' as const } })],
+    ['same producer evidence', (input: CrossPipelineAuditInput) => ({ ...input, deferred: input.forward })],
+    ['guessed multiplier', (input: CrossPipelineAuditInput) => ({ ...input, forward: { ...input.forward, normalization: { ...input.forward.normalization, intensityScale: 2 } } })],
+    ['unsquared curve', (input: CrossPipelineAuditInput) => ({ ...input, deferred: { ...input.deferred, normalization: { ...input.deferred.normalization, rangeModel: 'unsquared' as const } } })],
+    ['bad format', (input: CrossPipelineAuditInput) => ({ ...input, forward: { ...input.forward, evidence: { ...input.forward.evidence, linearHdr: { ...input.forward.evidence.linearHdr, format: 'rgba8unorm' } } } })],
+    ['bad size', (input: CrossPipelineAuditInput) => ({ ...input, deferred: { ...input.deferred, size: { width: 2, height: 1 } } })],
+    ['self comparison', (input: CrossPipelineAuditInput) => ({ ...input, deferred: input.forward })],
   ])('%s fails closed', (_name, mutate) => {
     const result = auditCrossPipelineEvidence(mutate(makeAuditInput()));
     expect(result.ok).toBe(false);

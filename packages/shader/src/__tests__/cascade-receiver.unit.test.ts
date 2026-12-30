@@ -4,14 +4,14 @@ import { MOBILE_PCF3, uniformCascadeFlags } from '../kernel/forward-pass-variant
 import { kernelUniformFallbackReverseZShadowWgsl } from '../kernel/ltc-planar-wgsl.js';
 import { buildKernelUniformPbrOitWgsl } from '../kernel/oit-pbr-wgsl.js';
 import { kernelPbrLighting } from '../kernel/shared-pbr-wgsl.js';
-import { KernelViewUniform } from '../kernel-srp/shared-shaders.js';
+import { KernelViewUniform } from '../kernel-frame/shared-shaders.js';
 import {
   FALLBACK_SCENE_UBO_FLOATS,
   packFallbackSceneUniform,
-} from '../kernel-srp/standard-fallback-uniforms.js';
-import { resolveUniformPbrFeatureFlags } from '../kernel-srp/standard-graph-passes.js';
-import { getCachedUniformPbrBgl } from '../kernel-srp/standard-renderer-resources.js';
-import type { KernelStandardPipelineFrame } from '../kernel-srp/types.js';
+} from '../kernel-frame/standard-fallback-uniforms.js';
+import { resolveUniformPbrFeatureFlags } from '../kernel-frame/standard-graph-passes.js';
+import { getCachedUniformPbrBgl } from '../kernel-frame/standard-renderer-resources.js';
+import type { KernelStandardPipelineFrame } from '../kernel-frame/types.js';
 
 it('uses one conditional second cascade with either shadow binding layout', () => {
   const variants = [false, true].flatMap((typedShadowArrays) =>

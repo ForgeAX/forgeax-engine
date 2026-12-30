@@ -91,40 +91,54 @@ describe('registry load graph', () => {
     }
   });
 
-  it('preserves zero and integer material values through production and rejects legacy parent', async () => {
+  it('preserves zero and integer material values through production and parent inheritance', async () => {
     const registry = new AssetRegistry();
     registry.installDecoder(materialContribution.kind, materialContribution.decoder);
     const values = { emissionStrength: 0, pigmentStrength: 0, surfaceMetallic: 0, bandCount: 1 };
-    const flat = (
+    const root = (
       await materialAssetOutputProducer.produce({
         guid: B,
-        sourceKey: 'flat',
+        sourceKey: 'root',
         asset: {
           kind: 'material',
           passes: [{ name: 'Forward', program: { module: 'test::toon' } }],
           parameters: Object.keys(values).map((name) => ({ name, type: 'f32' as const })),
-          values,
+          values: {
+            emissionStrength: 0.5,
+            pigmentStrength: 0.5,
+            surfaceMetallic: 0.5,
+            bandCount: 2,
+          },
         },
       })
     ).unwrap();
-    const rejected = await materialAssetOutputProducer.produce({
-      guid: A,
-      sourceKey: 'legacy-child',
-      asset: { kind: 'material', parent: registry.parseGuid(A) as never, values },
-    });
-    expect(rejected.ok).toBe(false);
-    expect(flat.artifacts).toEqual({});
+    const child = (
+      await materialAssetOutputProducer.produce({
+        guid: A,
+        sourceKey: 'child',
+        asset: { kind: 'material', parent: registry.parseGuid(B), values },
+      })
+    ).unwrap();
+    expect(root.artifacts).toEqual({});
+    expect(child.refs).toEqual([{ guid: B, sourceField: { fieldName: 'parent' } }]);
     publish(registry, [
       {
         guid: B,
         kind: 'material',
-        payload: flat.payload,
+        payload: root.payload,
         artifacts: {},
-        refs: flat.refs.map((ref) => ref.guid),
+        refs: root.refs.map((ref) => ref.guid),
+      },
+      {
+        guid: A,
+        kind: 'material',
+        payload: child.payload,
+        artifacts: {},
+        refs: child.refs.map((ref) => ref.guid),
       },
     ]);
     onTestFinished(() => registry.dispose());
-    const material = registry.read((await registry.load(B, 'material')).unwrap()).unwrap();
+    const material = registry.read((await registry.load(A, 'material')).unwrap()).unwrap();
     expect(material).toMatchObject({ kind: 'material', values });
     expect(material).not.toHaveProperty('parent');
   });

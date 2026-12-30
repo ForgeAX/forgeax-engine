@@ -1,7 +1,7 @@
 import {
   type KernelStandardFrameInput,
   packKernelMeshVertices,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { expect, it } from 'vitest';
 import { CMD_RHI_DRAW_INDIRECT, FrameRecorder } from '../../command-stream.js';
 import type { RenderKernelExecutionTarget } from '../../contract.js';

@@ -11,7 +11,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 /**
  * `split` is the shipped model: the factor moves energy from reflection to
  * transmission. `additive` restores the full front diffuse on top of the same
- * transmission lobe (the Unreal raster two-sided foliage composite); the
+ * transmission lobe (an additive raster two-sided foliage composite); the
  * furnace gate must then fail (falsifier).
  */
 export type FurnaceMode = 'split' | 'additive';

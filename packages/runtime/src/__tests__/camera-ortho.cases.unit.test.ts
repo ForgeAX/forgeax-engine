@@ -35,9 +35,9 @@ afterEach(() => vi.restoreAllMocks());
     ];
   }
 
-  describe('Camera schema (44 fields: projection, exposure, color grading, post-process, target, targetLayer, clearColor, and aspect-sync)', () => {
-    it('Camera.schema has 44 fields including auto exposure and color grading state', () => {
-      expect(Object.keys(Camera.fields).length).toBe(44);
+  describe('Camera schema (43 fields: projection, exposure, color grading, post-process, target, targetLayer, clearColor, and aspect-sync)', () => {
+    it('Camera.schema has 43 fields including auto exposure and color grading state', () => {
+      expect(Object.keys(Camera.fields).length).toBe(43);
       expect(componentFieldType(Camera, 'cullMask')).toBe('f64');
       expect(componentFieldType(Camera, 'target')).toBe('shared<RenderTarget>');
       expect(componentFieldType(Camera, 'targetLayer')).toBe('u32');
@@ -61,17 +61,16 @@ afterEach(() => vi.restoreAllMocks());
       // feat-20260827-auto-exposure-hdr-color-grading: exposure control state.
       expect(componentFieldType(Camera, 'exposureMode')).toBe('f32');
       expect(componentFieldType(Camera, 'compensationEv')).toBe('f32');
-      expect(componentFieldType(Camera, 'rangeEv')).toBe('array<f32, 2>');
+      expect(componentFieldType(Camera, 'minBrightness')).toBe('f32');
+      expect(componentFieldType(Camera, 'maxBrightness')).toBe('f32');
       expect(componentFieldType(Camera, 'rates')).toBe('array<f32, 2>');
-      expect(componentFieldType(Camera, 'whitePoint')).toBe('f32');
       expect(componentFieldType(Camera, 'outputGamma')).toBe('f32');
       expect(componentFieldType(Camera, 'temperature')).toBe('f32');
       expect(componentFieldType(Camera, 'tint')).toBe('f32');
       expect(componentFieldType(Camera, 'colorLut')).toBe('asset<texture>');
-      expect(componentFieldType(Camera, 'generatedColorLut')).toBe('asset<gpu-texture>');
       expect(componentFieldType(Camera, 'colorLutStrength')).toBe('f32');
       expect(componentFieldType(Camera, 'antialias')).toBe('f32');
-      expect(componentFieldType(Camera, 'tsrQuality')).toBe('f32');
+      expect(componentFieldType(Camera, 'temporalUpscalerQuality')).toBe('f32');
       expect(componentFieldType(Camera, 'taaFlickering')).toBe('f32');
       expect(componentFieldType(Camera, 'historyVersion')).toBe('u32');
       // feat-20260531-bloom-first-declarative-render-graph-pass / w2.

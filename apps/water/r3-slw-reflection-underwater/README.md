@@ -7,7 +7,7 @@ The header icon hides or restores the complete panel in one action.
 Open `?pipeline=forward&view=surface&aa=none` for the Forward reflection
 comparison. The screen-space reflection control toggles the scene's SSR.
 Use `ssr=off` for the same starting view with only environment reflection.
-The camera can start with `aa=taa`, `aa=tsr`, or `aa=msaa` on Forward.
+The camera can start with `aa=taa`, `aa=temporal-upscaler`, or `aa=msaa` on Forward.
 The default renderer for this demo is Deferred.
 
 Focus the canvas to move with <kbd>W</kbd>, <kbd>A</kbd>, <kbd>S</kbd>, <kbd>D</kbd>;
@@ -58,7 +58,7 @@ carries this phase; current and previous submitted phases use the same mapping.
 World time scaling and freezing therefore affect waves and texture motion
 together. Frequency ratios, displacement size and pulse contrast remain artistic
 policy, not a pointwise optical reconstruction. No private Water buffers or
-Engine policy additions are involved. Neither route imports UE assets.
+Engine policy additions are involved. Neither route imports external proprietary assets.
 
 Water's reusable receiver feature uses the generic `before-medium` placement, after
 opaque lighting and before Single Layer Water and transparency. It reads the

@@ -171,7 +171,7 @@ export async function verifyLensFlare(
           near: 0.1,
           far: 50,
           tonemap: TONEMAP_ACES_FILMIC,
-          temperature: options.whiteBalance ? 7200 : 6504,
+          temperature: options.whiteBalance ? 7200 : 6500,
           antialias: ANTIALIAS_NONE,
           bloom: 0,
         },

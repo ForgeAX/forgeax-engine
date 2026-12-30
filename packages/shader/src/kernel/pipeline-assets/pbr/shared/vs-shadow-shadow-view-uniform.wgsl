@@ -1,4 +1,3 @@
-
 struct ShadowViewUniform {
   view_proj: mat4x4<f32>,
   light_vp: mat4x4<f32>,
@@ -8,20 +7,13 @@ struct ShadowViewUniform {
   clip_plane1: vec4<f32>,
   clip_meta: vec4<f32>,
 };
-__FX_TPL_0__
-__FX_TPL_1__
 @group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
 @group(1) @binding(2) var s_albedo: sampler;
 @group(1) @binding(6) var t_occlusion: texture_2d<f32>;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;__FX_TPL_2__
+@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-__FX_TPL_3__
-__FX_TPL_4__
-__FX_TPL_5__
-__FX_TPL_6__
 
 struct ShadowMaskedVsOut {
   @invariant @builtin(position) pos: vec4<f32>,
@@ -37,11 +29,20 @@ fn vs_shadow(
   @location(0) pos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,__FX_TPL_7__
+  @location(3) tangent: vec4<f32>,
+#ifdef KERNEL_SKINNED
+  @location(4) joints: vec4<f32>,
+  @location(5) weights: vec4<f32>,
+#endif
   @builtin(instance_index) inst: u32,
 ) -> ShadowMaskedVsOut {
-  let obj = s_objects[s_instance_rows[inst]];__FX_TPL_8__
-  let model_mat = __FX_TPL_9__;
+  let obj = s_objects[s_instance_rows[inst]];
+#ifdef KERNEL_SKINNED
+KERNEL_SKIN_MATRIX_STMT
+  let model_mat = skin_mat;
+#else
+  let model_mat = obj.world;
+#endif
   let world_pos = model_mat * vec4<f32>(pos, 1.0);
   let world_n = shadow_transform_normal(model_mat, normal);
   let has_vcolor = tangent.w > 1.5;

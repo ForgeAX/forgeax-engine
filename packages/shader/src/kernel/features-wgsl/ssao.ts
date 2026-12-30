@@ -1,9 +1,10 @@
 import {
   buildForwardSsaoUpsampleWgsl,
-  HDRP_SCREEN_SSAO_COARSE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
-  HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
+  SCREEN_SSAO_COARSE_WGSL,
+  SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL,
+  SCREEN_SSAO_FULL_NORMAL_WGSL,
 } from '../../ssao-gtao-wgsl.js';
+import { composeWgslModules } from '../../wgsl-slice-helpers.js';
 import { SSAO_WGSL_ASSETS } from '../wgsl-slices/ssao.js';
 
 export function toCompactAoNormalLayoutWgsl(wgsl: string): string {
@@ -22,7 +23,7 @@ export function toPortableGtaoRasterWgsl(wgsl: string, supportsCompute: boolean)
 }
 
 function buildScreenSsaoFullDepthWgsl(): string {
-  const withoutNormalBinding = HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL.replace(
+  const withoutNormalBinding = SCREEN_SSAO_FULL_NORMAL_WGSL.replace(
     '@group(0) @binding(2) var gbuffer_normal : texture_2d<u32>;\n',
     '',
   ).replace(
@@ -35,10 +36,10 @@ function buildScreenSsaoFullDepthWgsl(): string {
   );
   const entryStart = withoutNormalData.indexOf('@fragment\nfn fs_ssao_full_normal(');
   const body = entryStart >= 0 ? withoutNormalData.slice(0, entryStart) : withoutNormalData;
-  return SSAO_WGSL_ASSETS['ao/hdrp/fs-ssao-full-depth'].replaceAll('__FX_TPL_0__', String(body));
+  return composeWgslModules([body, SSAO_WGSL_ASSETS['ao/screen/fs-ssao-full-depth']]);
 }
 
-export const HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL = /*#__PURE__*/ buildScreenSsaoFullDepthWgsl();
+export const SCREEN_SSAO_FULL_DEPTH_WGSL = /*#__PURE__*/ buildScreenSsaoFullDepthWgsl();
 
 // The scaled and device-HZB passes share reconstruction, sampling and response with full-size SSAO.
 export type ForwardSsaoHzbEncoding = 'view' | 'device';
@@ -53,26 +54,26 @@ function applyForwardSsaoHzbEncoding(wgsl: string, encoding: ForwardSsaoHzbEncod
 }
 
 export function buildFullDepthForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
-  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
+  return applyForwardSsaoHzbEncoding(SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
 }
 
 export function buildFullDepthForwardSsaoUpsampleWgsl(
   encoding: ForwardSsaoHzbEncoding = 'view',
 ): string {
-  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL, encoding);
+  return applyForwardSsaoHzbEncoding(SCREEN_SSAO_FULL_DEPTH_UPSAMPLE_WGSL, encoding);
 }
 
 export function buildCoarseForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
-  return applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_COARSE_WGSL, encoding);
+  return applyForwardSsaoHzbEncoding(SCREEN_SSAO_COARSE_WGSL, encoding);
 }
 
 export function buildScaledForwardSsaoWgsl(encoding: ForwardSsaoHzbEncoding = 'view'): string {
   // Inline SSR shares a reverse-Z pyramid. Only its taps need unprojection.
   // The center and packed bilateral weights stay in positive view distance.
-  const source = applyForwardSsaoHzbEncoding(HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
-  return `${source}\n${SSAO_WGSL_ASSETS['ao/hdrp/fs-ssao-scaled-depth']}`;
+  const source = applyForwardSsaoHzbEncoding(SCREEN_SSAO_FULL_DEPTH_WGSL, encoding);
+  return `${source}\n${SSAO_WGSL_ASSETS['ao/screen/fs-ssao-scaled-depth']}`;
 }
 
 export function buildScaledForwardSsaoResolveWgsl(): string {
-  return buildForwardSsaoUpsampleWgsl(SSAO_WGSL_ASSETS['ao/hdrp/fs-ssao-upsample']);
+  return buildForwardSsaoUpsampleWgsl(SSAO_WGSL_ASSETS['ao/screen/fs-ssao-upsample']);
 }

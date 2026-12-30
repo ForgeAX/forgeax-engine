@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { AssetGuid, definePackageId, PackageId } from '@forgeax/engine-pack/source';
 import { loadScriptablePack } from '@forgeax/engine-pack/source-node';
+import { createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
 import { afterEach, expect, it } from 'vitest';
 import { createDefaultCloudCookers } from '../cloud-cookers.js';
 import { createViteConfig } from '../host.js';
@@ -99,7 +100,10 @@ it('cooks the shipped Render example in the ordinary dev host without a project 
 
 it('publishes cloud material and instance artifacts through the ordinary Pack producer', async () => {
   const { sourcePath } = await fixture();
-  const content = await workspacePackCookPlugin(createDefaultCloudCookers()).prepareContent({
+  const content = await workspacePackCookPlugin([
+    ...createDefaultCloudCookers(),
+    createTextureGeneratorPackCooker(),
+  ]).prepareContent({
     packageId,
     sourcePath,
     outputs: {
@@ -126,7 +130,7 @@ it('publishes cloud material and instance artifacts through the ordinary Pack pr
   expect(content.source.assets.instance?.payload).toMatchObject({ overrides: { density: 0.0002 } });
 });
 
-it('cooks the built-in EngineContent volumetric clouds pack with both detail variants and all presets', async () => {
+it('cooks the built-in EngineContent volumetric clouds pack with GPU textures, both detail variants, and all presets', async () => {
   const sourcePath = resolve(import.meta.dirname, '../../../engine/content/assets/clouds.pack.ts');
   const definition = (await loadScriptablePack(sourcePath)).unwrap();
   const built = await definition.build({
@@ -137,7 +141,10 @@ it('cooks the built-in EngineContent volumetric clouds pack with both detail var
     },
   });
   if (!built.ok) throw built.error;
-  const content = await workspacePackCookPlugin(createDefaultCloudCookers()).prepareContent({
+  const content = await workspacePackCookPlugin([
+    ...createDefaultCloudCookers(),
+    createTextureGeneratorPackCooker(),
+  ]).prepareContent({
     packageId: PackageId.format(definition.packageId),
     sourcePath,
     outputs: built.value,
@@ -146,16 +153,24 @@ it('cooks the built-in EngineContent volumetric clouds pack with both detail var
   });
   if (!('assets' in content.source)) throw new Error('Expected direct Pack');
   const assets = content.source.assets;
-  const materialGuid = AssetGuid.format(AssetGuid.derive(definition.packageId, 'cloud/simple'));
-  expect(assets['cloud/simple']?.payload).toMatchObject({
+  const materialGuid = AssetGuid.format(
+    AssetGuid.derive(definition.packageId, 'material/volumetric-cloud'),
+  );
+  expect(assets['generator/volumetric-clouds']?.payload).toMatchObject({
+    kind: 'texture-generator',
+  });
+  expect(assets['generator/volumetric-clouds-cirrus']?.payload).toMatchObject({
+    kind: 'texture-generator',
+  });
+  expect(assets['material/volumetric-cloud']?.payload).toMatchObject({
     variants: [
-      { staticValues: { detail: false }, programDigest: expect.any(String) },
-      { staticValues: { detail: true }, programDigest: expect.any(String) },
+      { staticValues: { useDetail: false }, programDigest: expect.any(String) },
+      { staticValues: { useDetail: true }, programDigest: expect.any(String) },
     ],
   });
   for (const preset of ['cumulus', 'stratocumulus', 'overcast', 'wispy']) {
-    expect(assets[`cloud/${preset}`]?.refs).toContain(materialGuid);
-    expect(assets[`cloud/${preset}`]?.payload).toMatchObject({
+    expect(assets[`instance/${preset}`]?.refs).toContain(materialGuid);
+    expect(assets[`instance/${preset}`]?.payload).toMatchObject({
       material: materialGuid,
     });
   }

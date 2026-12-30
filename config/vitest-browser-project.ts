@@ -262,7 +262,7 @@ export function createBrowserProject() {
     weaponSpiritMaterialFixture(),
     weaponSpiritMaterialFixture(true),
     forgeaxShader({
-      engineEntries: { pointShadows: true, hdrpSsao: true },
+      engineEntries: { pointShadows: true, screenSsao: true },
       materialPackages,
     }),
     pluginPack({

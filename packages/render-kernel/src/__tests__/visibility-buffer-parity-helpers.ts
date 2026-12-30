@@ -7,7 +7,7 @@ import type {
   KernelStandardMeshInput,
   KernelStandardObjectInput,
   KernelStandardTextureInput,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   halfToFloat32,
   kernelMat4LookAt,
@@ -15,7 +15,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshChannels,
   packKernelMeshVertices,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 
 export interface VisibilityRegionErrorStats {
   readonly pixelCount: number;

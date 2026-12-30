@@ -11,8 +11,8 @@ export const DEFAULT_SKIN_PROFILE: SubsurfaceProfileAsset = {
   meanFreePathMm: [2.8, 0.85, 0.45],
 };
 
-/** UE converts MFP to diffuse MFP using the searchlight/perpendicular ratio.
- * Dividing by the searchlight scale for Burley d cancels that numerator. */
+/** Converts mean free path (mm) to Burley normalized diffusion shape parameter d
+ * (Christensen & Burley, 2015), where the searchlight/perpendicular ratio cancels. */
 export function subsurfaceProfileShape(
   profile: SubsurfaceProfileAsset,
 ): [number, number, number] | undefined {

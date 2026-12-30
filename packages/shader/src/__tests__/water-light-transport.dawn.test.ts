@@ -415,9 +415,9 @@ ${sampling}
   }
 });
 
-it('locks TIR DirLightPhaseValue = 0.0 beyond critical angle (UE 5.8 SingleLayerWaterShading.ush:186-198)', async () => {
+it('locks TIR DirLightPhaseValue = 0.0 beyond critical angle', async () => {
   expect(slwPrograms.forwardWgsl).toContain(
-    'let _slw_rray = slwWaterRefract(v, n, 1.0 / max(_slw_ior, 1.0001));',
+    '(*sm).rray = slwWaterRefract(v, n, 1.0 / max((*sm).ior, 1.0001));',
   );
   const schlickFn = functionSource(slwPrograms.forwardWgsl, 'slwSchlickPhase');
   const refractFn = functionSource(slwPrograms.forwardWgsl, 'slwWaterRefract');
@@ -539,7 +539,7 @@ it('executes Deferred SLW Water GBuffer -> 8x8 Tile Classify -> Indirect HZB Wat
     compute: { module: traceFullMod, entryPoint: 'ssr_water_trace_gbuffer_full_tiled_history' },
   });
 
-  // UE 5.8 SingleLayerWaterRendering.cpp:1814, 1842: TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha>
+  //TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha>
   const slwBlendTarget: GPUColorTargetState = {
     format: 'rgba32float',
     writeMask: GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE,
@@ -578,7 +578,7 @@ it('executes Deferred SLW Water GBuffer -> 8x8 Tile Classify -> Indirect HZB Wat
   const gbufHelperCode = [
     WATER_TILE_CLASSIFY_WGSL.slice(
       0,
-      WATER_TILE_CLASSIFY_WGSL.indexOf('// UE 5.8 SingleLayerWaterComposite'),
+      WATER_TILE_CLASSIFY_WGSL.indexOf('// 8x8 Single-Layer Water GBuffer tile classification'),
     ),
     `
 struct VsOut { @builtin(position) pos: vec4<f32> };
@@ -1083,7 +1083,7 @@ struct FullOut {
       // CW_RGB writeMask preserves destination alpha = 1.0
       expect(above.pixels[deepIdx + 3]).toBeCloseTo(1.0, 3);
 
-      // Underwater composite (UE 5.8 SingleLayerWaterComposite.usf:254-266):
+      // Underwater composite:
       // BasePass color (0.4, 0.6, 0.8) is attenuated by dot(1/3, (1 - EnvBrdf) * (0.1, 0.1, 0.8)) (~0.326),
       // reducing red channel well below BasePass 0.4 while preserving destination alpha = 1.0!
       const under = await runVariant(compact, true);
@@ -1260,7 +1260,7 @@ it('traces positive HZB Water SSR hit against SceneNoWaterDepth and blends SSR.r
   // and water horizontal plane y = 0 (z in [-2..-7.4]) into waterDepthTex + compact Water GBuffer!
   const gbufPrefix = WATER_TILE_CLASSIFY_WGSL.slice(
     0,
-    WATER_TILE_CLASSIFY_WGSL.indexOf('// UE 5.8 SingleLayerWaterComposite'),
+    WATER_TILE_CLASSIFY_WGSL.indexOf('// 8x8 Single-Layer Water GBuffer tile classification'),
   );
   const geomMod = device.createShaderModule({
     code: `

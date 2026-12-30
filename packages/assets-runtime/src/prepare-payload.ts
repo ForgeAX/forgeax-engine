@@ -21,7 +21,9 @@ import {
   type AssetRef,
   createMaterialError,
   err,
+  type MaterialAsset,
   type MaterialError,
+  materialChildForbiddenFields,
   materialGuidText,
   ok,
   type Result,
@@ -55,22 +57,45 @@ const assetErr = (
 const parseErr = (expected: string, hint: string, detail?: AssetErrorDetail) =>
   assetErr('asset-parse-failed', expected, hint, detail);
 
-function rejectLegacyMaterialParent(asset: Asset): Result<Asset, MaterialError> {
+function validateMaterialParent(asset: Asset): Result<Asset, AssetError | MaterialError> {
   if (asset.kind !== 'material') return ok(asset);
   const raw = asset as { readonly parent?: unknown; readonly parentGuid?: unknown };
-  const legacyParent = raw.parent !== undefined ? raw.parent : raw.parentGuid;
-  if (legacyParent === undefined) return ok(asset);
-  return err(
-    createMaterialError('material-parent-unsupported', {
-      code: 'material-parent-unsupported',
-      material: '<material>',
-      parent:
-        typeof legacyParent === 'string' || legacyParent instanceof Uint8Array
-          ? materialGuidText(legacyParent)
-          : String(legacyParent),
-      action: 'inline-material',
-    }),
-  );
+  if (Object.hasOwn(raw, 'parentGuid') && raw.parentGuid !== undefined) {
+    return err(
+      parseErr(
+        'canonical parent field instead of legacy parentGuid',
+        'replace legacy parentGuid with parent containing the parent material GUID',
+      ),
+    );
+  }
+  if (raw.parent === undefined) return ok(asset);
+  const parentText =
+    typeof raw.parent === 'string'
+      ? raw.parent
+      : raw.parent instanceof Uint8Array && raw.parent.byteLength === 16
+        ? materialGuidText(raw.parent)
+        : undefined;
+  if (parentText === undefined || !AssetGuid.parse(parentText).ok) {
+    return err(
+      parseErr(
+        'a valid material parent GUID',
+        `parent GUID '${String(raw.parent)}' is not a valid UUID format`,
+      ),
+    );
+  }
+  const forbidden = materialChildForbiddenFields(asset as MaterialAsset);
+  if (forbidden.length > 0) {
+    return err(
+      createMaterialError('material-child-contract-invalid', {
+        code: 'material-child-contract-invalid',
+        material: '<material>',
+        parent: parentText,
+        forbidden,
+        action: 'remove-forbidden-fields',
+      }),
+    );
+  }
+  return ok(asset);
 }
 
 export function assertPrivateMeshStorage(value: unknown, seen = new Set<object>()): void {
@@ -144,9 +169,9 @@ export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError | Ma
       return err(parseErr(valid.error.expected, valid.error.hint));
     }
   }
-  const flat = rejectLegacyMaterialParent(asset);
-  if (!flat.ok) return flat;
-  const prepared = flat.value;
+  const parentValid = validateMaterialParent(asset);
+  if (!parentValid.ok) return parentValid;
+  const prepared = parentValid.value;
   const meshError = validateMeshPayload(prepared);
   if (meshError) return err(meshError);
   if (prepared.kind === 'material') {

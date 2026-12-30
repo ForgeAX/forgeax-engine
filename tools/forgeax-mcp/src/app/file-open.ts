@@ -156,7 +156,9 @@ async function selectFileAsset(client: ViewFileClient, file: ViewFile, projectId
     signal.throwIfAborted();
     // Scriptable Packs already materialized by this running project have no
     // static source-index outputs. Use the existing catalog, never evaluate again.
-    const outputs = source.diagnostic?.code === 'pack-source-unmaterialized'
+    const outputs =
+      source.diagnostic?.code === 'pack-source-unmaterialized' ||
+      (source.outputs.length === 0 && source.sourcePath.endsWith('.pack.ts'))
       ? (await client.listAssets(projectId, { signal, tabId: VIEW_WORKSPACE_TAB_ID })).assets.filter(asset => {
         const path = asset.sourcePath ?? asset.path;
         return path !== undefined && sourceKey(path, file.projectRoot) === sourceKey(file.sourcePath, file.projectRoot);

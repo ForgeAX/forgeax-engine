@@ -8,6 +8,16 @@ ForgeAX Layer 1 unified Rust native aggregation runtime (`packages/native-runtim
 - **Zero `v8.h` in Layer 1**: `rust/` builds as a pure C-ABI `cdylib`/`staticlib` (`--no-default-features --features c-abi-only`) for Layer 2 V8 Host and iOS static linking, or with transitional `napi-binding` for Phase 1 Node-API consumers.
 - **Batched hot paths**: `FXC2` Canvas2D binary command stream (`Canvas2DBatchEncoder`) and `FXU1` UiDocument binary mutation stream (`UiMutationBatchEncoder`).
 
+## V8 native buffer ownership
+
+Generated and asynchronous byte results pass their release context directly
+to the V8 backing store. V8 charges the attached ArrayBuffer and releases
+that charge on detach or collection. The last backing store reference frees
+the native bytes, even if the creating host has already exited. Legacy pump
+trace fields `extMem` and `sumExtMemMs` stay at zero. The desktop CMake target
+`forgeax-v8-host-owned-bytes-test` checks memory pressure through both asset
+read paths, including a surviving subview and release.
+
 ## Android V8 scheduling
 
 When an Android game thread with elevated priority initializes V8, a

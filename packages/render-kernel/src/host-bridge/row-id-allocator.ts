@@ -1,4 +1,4 @@
-import type { KernelStandardRenderObjectInput } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardRenderObjectInput } from '@forgeax/engine-shader/kernel-frame';
 
 let nextGlobalKernelRowId = 1;
 const globalRowToEntity = new Map<number, number>();
@@ -94,26 +94,50 @@ export function isPrimaryEntityRowId(rowId: number): boolean {
   return rowId < 0x10_0000_0000 && rowId % 4096 === 0;
 }
 
+function shiftMat4ByTranslation(
+  src: ArrayLike<number>,
+  px: number,
+  py: number,
+  pz: number,
+  shifted: Map<ArrayLike<number>, Float32Array>,
+): Float32Array {
+  let copy = shifted.get(src);
+  if (!copy) {
+    copy = src instanceof Float32Array ? src.slice() : Float32Array.from(src);
+    copy[12] = (copy[12] ?? 0) + px;
+    copy[13] = (copy[13] ?? 0) + py;
+    copy[14] = (copy[14] ?? 0) + pz;
+    shifted.set(src, copy);
+  }
+  return copy;
+}
+
 export function shiftKernelUpsertsByTranslation(
   upserts: readonly KernelStandardRenderObjectInput[],
   pvt: readonly [number, number, number],
 ): void {
   const [px, py, pz] = pvt;
   if ((px === 0 && py === 0 && pz === 0) || upserts.length === 0) return;
-  const shifted = new Map<Float32Array, Float32Array>();
+  const shifted = new Map<ArrayLike<number>, Float32Array>();
   for (let i = 0; i < upserts.length; i++) {
     const u = upserts[i];
     if (!u) continue;
-    const src = u.worldMatrix;
-    let copy = shifted.get(src);
-    if (!copy) {
-      copy = src.slice();
-      copy[12] = (copy[12] ?? 0) + px;
-      copy[13] = (copy[13] ?? 0) + py;
-      copy[14] = (copy[14] ?? 0) + pz;
-      shifted.set(src, copy);
+    (u as { worldMatrix: Float32Array }).worldMatrix = shiftMat4ByTranslation(
+      u.worldMatrix,
+      px,
+      py,
+      pz,
+      shifted,
+    );
+    if (u.shadowBoundsMatrix !== undefined) {
+      (u as { shadowBoundsMatrix?: ArrayLike<number> }).shadowBoundsMatrix = shiftMat4ByTranslation(
+        u.shadowBoundsMatrix,
+        px,
+        py,
+        pz,
+        shifted,
+      );
     }
-    (u as { worldMatrix: Float32Array }).worldMatrix = copy;
   }
 }
 

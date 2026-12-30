@@ -3,13 +3,13 @@ import {
   getGlobalForgeaxNative,
   type NativeExtensionRegistry,
 } from '@forgeax/engine-native-runtime/cabi';
-import { decodeTangentFrame32Word } from '@forgeax/engine-shader/kernel-srp';
+import { decodeTangentFrame32Word } from '@forgeax/engine-shader/kernel-frame';
 
 // Opt-in Node-API native Rust wgpu 30 dedicated OS render thread backend for @forgeax/engine-render-kernel.
 // Keeps the main `@forgeax/engine-render-kernel` entrypoint 100% browser-portable while enabling
 // off-main-thread culling, pass planning, and native Metal/DX12/Vulkan command encoding in Node hosts.
 
-import type { KernelStandardRendererOptions } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardRendererOptions } from '@forgeax/engine-shader/kernel-frame';
 import {
   kernelMat4Invert,
   kernelMat4LookAt,
@@ -18,7 +18,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshChannels,
   packKernelSkinnedMeshChannels,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { FrameRecorder } from '../command-stream.js';
 import type {
   FrameSubmitReceipt,
@@ -26,7 +26,7 @@ import type {
   KernelBackendKind,
   KernelCullParams,
   KernelCullSummary,
-  KernelLumenRuntimeStats,
+  KernelDynamicGiRuntimeStats,
   KernelMeshDesc,
   KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
@@ -499,8 +499,10 @@ export interface NativeThreadStats {
   readonly skinnedRt?: KernelSkinnedRtStats;
 }
 
-/** Projects `NativeThreadStats` into the portable `KernelLumenRuntimeStats` contract. */
-export function toKernelLumenRuntimeStats(stats: NativeThreadStats): KernelLumenRuntimeStats {
+/** Projects `NativeThreadStats` into the portable `KernelDynamicGiRuntimeStats` contract. */
+export function toKernelDynamicGiRuntimeStats(
+  stats: NativeThreadStats,
+): KernelDynamicGiRuntimeStats {
   const rawSc = stats.surfaceCache;
   const totalTexels = rawSc?.totalTexels ?? 0;
   const occupiedTexels = rawSc?.occupiedTexels ?? 0;
@@ -2296,9 +2298,9 @@ export class NativeRenderKernel {
     return this.wrap('getThreadStats', () => this.handle.stats());
   }
 
-  getLumenRuntimeStats(): KernelLumenRuntimeStats | undefined {
+  getDynamicGiRuntimeStats(): KernelDynamicGiRuntimeStats | undefined {
     const res = this.getThreadStats();
-    return res.ok ? toKernelLumenRuntimeStats(res.value) : undefined;
+    return res.ok ? toKernelDynamicGiRuntimeStats(res.value) : undefined;
   }
 
   supportsPrimitiveIndex(): boolean {
@@ -2564,7 +2566,7 @@ export type {
   KernelStandardSubmeshInput,
   KernelStandardTextureInput,
   KernelStandardWitnessFrameResult,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 export type { KernelError } from '../errors.js';
 export {
   KernelStandardSceneRenderer,

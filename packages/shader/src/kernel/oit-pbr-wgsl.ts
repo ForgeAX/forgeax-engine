@@ -1,3 +1,4 @@
+import { composeWgslModules } from '../wgsl-slice-helpers.js';
 import { uniformSkinTransform, uniformSkinVertex } from './uniform-skin-wgsl.js';
 import { CORE_WGSL_ASSETS } from './wgsl-slices/core.js';
 import { OIT_WGSL_ASSETS } from './wgsl-slices/oit.js';
@@ -28,7 +29,7 @@ export const OIT_ACCUMULATE_WGSL_HELPER: string = /*#__PURE__*/ (() =>
 
 import {
   KERNEL_CLUSTER_LOOKUP_WGSL,
-  KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL,
+  KERNEL_DYNAMIC_GI_TRANSLUCENCY_GI_WGSL,
   KERNEL_MATERIAL_CLIP_HELPER,
   KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
   KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
@@ -116,44 +117,44 @@ export function buildKernel4BglPbrOitWgsl(options: Kernel4BglPbrOitOptions = {})
   const reflectionProbesWgsl = forwardExtras
     ? KERNEL_REFLECTION_PROBE_ARRAY_WGSL
     : KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL;
-  const forwardExtrasBindings = forwardExtras
-    ? CORE_WGSL_ASSETS['core/passes/forward-extras-bindings']
-    : '';
-  const oitHelpers = forwardExtras
-    ? `${OIT_DISPATCH_HELPER_WGSL}\n${kernelWgslInlineSsrHelper('s_env_cube')}\n${KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_WGSL}`
-    : `${OIT_DISPATCH_HELPER_WGSL}\n${KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL}`;
-  const oitLumenEval = forwardExtras
-    ? OIT_WGSL_ASSETS['material/oit/lumen-eval-subsurface']
-    : '    let _lumen_tr_gi = vec4<f32>(0.0);\n    let ssr_hit = vec4<f32>(0.0);';
 
-  return OIT_WGSL_ASSETS['material/oit/lumen-eval-fs-oit']
-    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
-    .replaceAll('__FX_TPL_1__', String(bindings))
-    .replaceAll('__FX_TPL_2__', String(vsWgsl))
-    .replaceAll('__FX_TPL_3__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
-    .replaceAll('__FX_TPL_4__', String(pbrLighting))
-    .replaceAll('__FX_TPL_5__', String(KERNEL_PLANAR_REFLECTION_FUNCS_WGSL))
-    .replaceAll('__FX_TPL_6__', String(KERNEL_CLUSTER_LOOKUP_WGSL))
-    .replaceAll('__FX_TPL_7__', String(reflectionProbesWgsl))
-    .replaceAll('__FX_TPL_8__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
-    .replaceAll(
-      '__FX_TPL_9__',
-      String(kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial')),
-    )
-    .replaceAll('__FX_TPL_10__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
-    .replaceAll('__FX_TPL_11__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
-    .replaceAll('__FX_TPL_12__', String(KERNEL_WGSL_PERTURB_NORMAL_ARB))
-    .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_HDR_GUARD))
-    .replaceAll('__FX_TPL_14__', String(ALPHA_HASH_WGSL))
-    .replaceAll('__FX_TPL_15__', String(OIT_SPECULAR_AA_WGSL))
-    .replaceAll('__FX_TPL_16__', String(KERNEL_MATERIAL_CLIP_HELPER))
-    .replaceAll('__FX_TPL_17__', String(OIT_LOD_COVERAGE_WGSL))
-    .replaceAll('__FX_TPL_18__', String(KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES))
-    .replaceAll('__FX_TPL_19__', String(OIT_ACCUMULATE_WGSL_HELPER))
-    .replaceAll('__FX_TPL_20__', String(oitHelpers))
-    .replaceAll('__FX_TPL_21__', String(directLighting))
-    .replaceAll('__FX_TPL_22__', String(forwardExtrasBindings))
-    .replaceAll('__FX_TPL_23__', String(oitLumenEval));
+  return composeWgslModules(
+    [
+      KERNEL_STANDARD_VIEW_UNIFORM,
+      bindings,
+      forwardExtras && CORE_WGSL_ASSETS['core/passes/forward-extras-bindings'],
+      vsWgsl,
+      KERNEL_WGSL_IBL_ENERGY_COMP,
+      pbrLighting,
+      KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
+      KERNEL_CLUSTER_LOOKUP_WGSL,
+      reflectionProbesWgsl,
+      kernelWgslApplyFog('u_view', 'apply_view_fog', true),
+      kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial'),
+      kernelWgslTransformUv('u_mat', 'transform_mat_uv'),
+      KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+      KERNEL_WGSL_PERTURB_NORMAL_ARB,
+      KERNEL_WGSL_HDR_GUARD,
+      ALPHA_HASH_WGSL,
+      OIT_SPECULAR_AA_WGSL,
+      KERNEL_MATERIAL_CLIP_HELPER,
+      OIT_LOD_COVERAGE_WGSL,
+      KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES,
+      OIT_ACCUMULATE_WGSL_HELPER,
+      OIT_DISPATCH_HELPER_WGSL,
+      forwardExtras && kernelWgslInlineSsrHelper('s_env_cube'),
+      forwardExtras && KERNEL_DYNAMIC_GI_TRANSLUCENCY_GI_WGSL,
+      forwardExtras ? KERNEL_VOLUMETRIC_FOG_3D_WGSL : KERNEL_VOLUMETRIC_FOG_3D_DISABLED_WGSL,
+      OIT_WGSL_ASSETS['material/oit/dynamic-gi-eval-fs-oit'],
+    ],
+    {
+      defines: { OIT_FORWARD_EXTRAS: forwardExtras },
+      macros: {
+        OIT_DIRECT_LIGHTING_BODY: directLighting,
+        OIT_DYNAMIC_GI_EVAL_BODY: OIT_WGSL_ASSETS['material/oit/dynamic-gi-eval-subsurface'],
+      },
+    },
+  );
 }
 
 export interface KernelUniformPbrOitOptions {
@@ -164,25 +165,6 @@ export interface KernelUniformPbrOitOptions {
   readonly ltcManualBilinear?: boolean | undefined;
   /** Demand-driven WebGL2 OIT variant mask (`inlineSsr` bit 0 is always masked off in OIT). */
   readonly featureFlags?: number | undefined;
-}
-
-function buildUniformOitOptionalSections(flags: number, ltcManualBilinear: boolean) {
-  const hasPlanar = (flags & UNIFORM_PBR_FLAG_PLANAR_REFLECTION) !== 0;
-  const hasLtc = (flags & UNIFORM_PBR_FLAG_RECT_AREA_LTC) !== 0;
-  return {
-    ltcBindings: hasLtc
-      ? '\n@group(0) @binding(24) var t_ltc_lambert: texture_2d<f32>;\n@group(0) @binding(25) var t_ltc_ggx: texture_2d<f32>;'
-      : '',
-    planarBindings: hasPlanar
-      ? '\n@group(0) @binding(26) var t_planar_reflection: texture_2d<f32>;\n@group(0) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;'
-      : '',
-    ltcHelper: hasLtc
-      ? kernelLtcRectAreaWgsl({ manualBilinear: ltcManualBilinear, samplerIdent: 's_albedo' })
-      : '',
-    planarHelper: hasPlanar ? KERNEL_PLANAR_REFLECTION_FUNCS_WGSL : '',
-    ltcEval: hasLtc ? OIT_WGSL_ASSETS['material/oit/ltc-eval'] : '',
-    planarEval: hasPlanar ? OIT_WGSL_ASSETS['material/oit/planar-eval'] : '',
-  };
 }
 
 function buildUniformOitSkinHeader(
@@ -211,24 +193,23 @@ function buildUniformOitSkinHeader(
 }
 
 const UNIFORM_OIT_SHARED_STRUCTS_WGSL = /*#__PURE__*/ (() =>
-  OIT_WGSL_ASSETS['material/oit/uniform-oit-shared-structs'].replaceAll(
-    '__FX_TPL_0__',
-    String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL),
-  ))();
+  composeWgslModules([
+    OIT_WGSL_ASSETS['material/oit/uniform-oit-shared-structs'],
+    KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  ]))();
 
 function buildUniformUnlitOitWgsl(): string {
-  return OIT_WGSL_ASSETS['material/oit/fs-oit']
-    .replaceAll('__FX_TPL_0__', String(UNIFORM_OIT_SHARED_STRUCTS_WGSL))
-    .replaceAll('__FX_TPL_1__', String(kernelWgslTransformUv('u_draw', 'fb_transform_uv')))
-    .replaceAll('__FX_TPL_2__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
-    .replaceAll('__FX_TPL_3__', String(KERNEL_WGSL_HDR_GUARD))
-    .replaceAll('__FX_TPL_4__', String(kernelWgslApplyFog('u_scene', 'fb_apply_fog')))
-    .replaceAll(
-      '__FX_TPL_5__',
-      String(kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial')),
-    )
-    .replaceAll('__FX_TPL_6__', String(OIT_ACCUMULATE_WGSL_HELPER))
-    .replaceAll('__FX_TPL_7__', String(OIT_DISPATCH_HELPER_WGSL));
+  return composeWgslModules([
+    UNIFORM_OIT_SHARED_STRUCTS_WGSL,
+    kernelWgslTransformUv('u_draw', 'fb_transform_uv'),
+    KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+    KERNEL_WGSL_HDR_GUARD,
+    kernelWgslApplyFog('u_scene', 'fb_apply_fog'),
+    kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial'),
+    OIT_ACCUMULATE_WGSL_HELPER,
+    OIT_DISPATCH_HELPER_WGSL,
+    OIT_WGSL_ASSETS['material/oit/fs-oit'],
+  ]);
 }
 
 /**
@@ -243,45 +224,54 @@ export function buildKernelUniformPbrOitWgsl(options: KernelUniformPbrOitOptions
   const instanced = options.instanced === true;
   const features = options.featureFlags ?? UNIFORM_PBR_FLAGS_OIT_ALL;
   const flags = features & UNIFORM_PBR_FLAGS_OIT_ALL;
+  const hasPlanar = (flags & UNIFORM_PBR_FLAG_PLANAR_REFLECTION) !== 0;
+  const hasLtc = (flags & UNIFORM_PBR_FLAG_RECT_AREA_LTC) !== 0;
   const solar = uniformSolarIntegration(features);
-  const opt = buildUniformOitOptionalSections(flags, options.ltcManualBilinear === true);
   const skin = buildUniformOitSkinHeader(skinned, options.singleWeightVertices === true, instanced);
-  return OIT_WGSL_ASSETS['material/oit/skin']
-    .replaceAll('__FX_TPL_0__', String(UNIFORM_OIT_SHARED_STRUCTS_WGSL))
-    .replaceAll('__FX_TPL_1__', String(skin.binding))
-    .replaceAll('__FX_TPL_2__', String(opt.ltcBindings))
-    .replaceAll('__FX_TPL_3__', String(opt.planarBindings))
-    .replaceAll('__FX_TPL_4__', String(skin.inputs))
-    .replaceAll('__FX_TPL_5__', String(skin.transform))
-    .replaceAll('__FX_TPL_6__', String(kernelWgslTransformUv('u_draw', 'fb_transform_uv')))
-    .replaceAll('__FX_TPL_7__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
-    .replaceAll('__FX_TPL_8__', String(KERNEL_WGSL_PERTURB_NORMAL_ARB))
-    .replaceAll('__FX_TPL_9__', String(KERNEL_WGSL_HDR_GUARD))
-    .replaceAll('__FX_TPL_10__', String(kernelWgslApplyFog('u_scene', 'fb_apply_fog')))
-    .replaceAll(
-      '__FX_TPL_11__',
-      String(kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial')),
-    )
-    .replaceAll('__FX_TPL_12__', solar?.functions ?? '')
-    .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
-    .replaceAll('__FX_TPL_14__', String(physicalBrdfWgsl(-1)))
-    .replaceAll('__FX_TPL_15__', String(opt.ltcHelper))
-    .replaceAll('__FX_TPL_16__', String(opt.planarHelper))
-    .replaceAll('__FX_TPL_17__', kernelUniformFallbackReverseZShadowWgsl(0, features))
-    .replaceAll('__FX_TPL_18__', String(OIT_ACCUMULATE_WGSL_HELPER))
-    .replaceAll('__FX_TPL_19__', String(OIT_DISPATCH_HELPER_WGSL))
-    .replaceAll(
-      '__FX_TPL_20__',
-      kernelUniformDirectLighting({
-        solar,
-        brdf: 'eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv)',
-        ltc: opt.ltcEval,
-        contact: false,
-        extraDirectionals: true,
-        locals: true,
-      }),
-    )
-    .replaceAll('__FX_TPL_21__', String(opt.planarEval));
+  return composeWgslModules(
+    [
+      UNIFORM_OIT_SHARED_STRUCTS_WGSL,
+      skin.binding,
+      kernelWgslTransformUv('u_draw', 'fb_transform_uv'),
+      KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+      KERNEL_WGSL_PERTURB_NORMAL_ARB,
+      KERNEL_WGSL_HDR_GUARD,
+      kernelWgslApplyFog('u_scene', 'fb_apply_fog'),
+      kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial'),
+      solar?.functions,
+      KERNEL_WGSL_IBL_ENERGY_COMP,
+      physicalBrdfWgsl(-1),
+      hasLtc &&
+        kernelLtcRectAreaWgsl({
+          manualBilinear: options.ltcManualBilinear === true,
+          samplerIdent: 's_albedo',
+        }),
+      hasPlanar && KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
+      kernelUniformFallbackReverseZShadowWgsl(0, features),
+      OIT_ACCUMULATE_WGSL_HELPER,
+      OIT_DISPATCH_HELPER_WGSL,
+      OIT_WGSL_ASSETS['material/oit/skin'],
+    ],
+    {
+      defines: {
+        OIT_HAS_RECT_AREA_LTC: hasLtc,
+        OIT_HAS_PLANAR_REFLECTION: hasPlanar,
+      },
+      macros: {
+        OIT_VERTEX_EXTRA_INPUTS: skin.inputs,
+        OIT_VERTEX_MODEL_MATRIX: skin.transform,
+        OIT_UNIFORM_DIRECT_LIGHTING_BODY: kernelUniformDirectLighting({
+          solar,
+          brdf: 'eval_pbr_brdf(n, v, l_dir, base, f0, 1.0, roughness, metallic, ndotv)',
+          ltc: hasLtc ? OIT_WGSL_ASSETS['material/oit/ltc-eval'] : '',
+          contact: false,
+          extraDirectionals: true,
+          locals: true,
+        }),
+        OIT_PLANAR_REFLECTION_EVAL: OIT_WGSL_ASSETS['material/oit/planar-eval'],
+      },
+    },
+  );
 }
 
 export const WGSL_KERNEL_4BGL_PBR_OIT = /*#__PURE__*/ buildKernel4BglPbrOitWgsl({ skinned: false });

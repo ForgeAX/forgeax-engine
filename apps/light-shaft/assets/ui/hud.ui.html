@@ -69,7 +69,7 @@
         <label><span>Y</span><input type="number" data-ui-setting="override.1" min="-1" max="1" step="0.01"></label>
         <label><span>Z</span><input type="number" data-ui-setting="override.2" min="-1" max="1" step="0.01"></label>
       </div>
-      <div class="caption">控制台画质 (r.LightShaft*)</div>
+      <div class="caption">光轴画质配置</div>
       <label>光轴总开关<input type="checkbox" data-ui-setting="profile.enabled"></label>
       <label class="slider">降采样倍率<output></output>
         <input type="range" data-ui-setting="profile.downSampleFactor" min="1" max="8" step="1">
@@ -89,7 +89,7 @@
       <label>主相机 TAA<input type="checkbox" data-ui-setting="cameraTaaEnabled"></label>
       <div class="colors">
         <button type="button" class="mini" data-ui-action="aa:taa">TAA</button>
-        <button type="button" class="mini" data-ui-action="aa:tsr">TSR</button>
+        <button type="button" class="mini" data-ui-action="aa:temporal-upscaler">时域超分</button>
         <button type="button" class="mini" data-ui-action="aa:fxaa">FXAA</button>
         <button type="button" class="mini" data-ui-action="aa:none">无AA</button>
       </div>
@@ -98,7 +98,7 @@
       </label>
       <div class="colors">
         <button type="button" class="mini" data-ui-action="scenario:taa-100">TAA 1.0x</button>
-        <button type="button" class="mini" data-ui-action="scenario:tsr-75">TSR 0.75x</button>
+        <button type="button" class="mini" data-ui-action="scenario:upscaler-75">超分 0.75x</button>
         <button type="button" class="mini" data-ui-action="scenario:fxaa-75">FXAA 0.75x</button>
         <button type="button" class="mini" data-ui-action="scenario:none-75">None 0.75x</button>
       </div>

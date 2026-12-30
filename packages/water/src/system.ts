@@ -1,14 +1,9 @@
-// SI-metric (m, m/s) & ForgeaX RH Y-up implementation of Water runtime core:
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterSubsystem.h (lines 80-293)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterSubsystem.cpp (lines 52-115, 179-274, 417-456, 510-767)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterBodyManager.h (lines 17-82)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyManager.cpp (lines 8-135)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterZoneActor.h (lines 22-227)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterZoneActor.cpp (lines 94-451)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyComponent.cpp (lines 150-256, 352-560, 1998-2095)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyOceanComponent.cpp (lines 66-90, 512-521)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Public/WaterBodyExclusionVolume.h (lines 13-79)
-// - Engine/Plugins/Experimental/Water/Source/Runtime/Private/WaterBodyExclusionVolume.cpp (lines 33-141)
+// SI-metric (m, m/s) & ForgeAX RH Y-up core water runtime coordinator:
+//   - Wave clock management (elapsed, smoothed, fixed-step, pause/freeze/override)
+//   - Stable lowest-free-index slot pools for registered water bodies and zones
+//   - Zone ownership arbitration, rebuild bitmask tracking, and view-window caching
+//   - Water body registration, ocean flood elevation, baked shallow-water grids, and collision caching
+//   - 3D exclusion volume filtering, CPU surface queries, and multi-view underwater state tracking
 
 import { err, type MeshAsset, ok, type Result, type TerrainAsset } from '@forgeax/engine-types';
 import {
@@ -67,14 +62,14 @@ import {
   WaterViewStateManager,
 } from './view-state.js';
 import {
-  buildWaterQuadTreeForWindow,
-  traverseWaterQuadTreeForView,
+  buildWaterTileTreeForWindow,
+  traverseWaterTileTreeForView,
   WATER_DEFAULT_LOD_SCALE,
   WATER_DEFAULT_TESSELLATION_FACTOR,
   WATER_UNBOUNDED_FRUSTUM,
   type WaterFrustum,
-  type WaterQuadTree,
-  type WaterQuadTreeBuilderBody,
+  type WaterSurfaceQuadtree,
+  type WaterTileTreeBuilderBody,
   type WaterViewTraversalResult,
 } from './water-mesh.js';
 import {
@@ -90,9 +85,7 @@ import {
   type WaterZoneViewWindow,
 } from './zone-view-window.js';
 
-/**
- * Implementation of `EWaterZoneRebuildFlags` (`WaterZoneActor.h:22-29`).
- */
+/** Bitmask controlling which derived zone artifacts require regeneration. */
 export const WaterZoneRebuildFlags = Object.freeze({
   None: 0,
   UpdateWaterInfoTexture: 1 << 0,
@@ -143,7 +136,7 @@ export interface WaterZoneMeshPublication {
   readonly zoneGeneration: number;
   readonly meshGeneration: number;
   readonly window: WaterZoneViewWindow;
-  readonly quadTree: WaterQuadTree;
+  readonly quadTree: WaterSurfaceQuadtree;
   readonly traversal: WaterViewTraversalResult;
 }
 
@@ -195,10 +188,10 @@ const DEFAULT_CHANNEL_DEPTH_FLOOR_M = 5.12;
 const OCEAN_COLLISION_DEFAULT_HALF_HEIGHT_M = 100.0;
 
 /**
- * 1:1 `TSparseArray::EmplaceAtLowestFreeIndex` (`WaterBodyManager.cpp:26-27, 41-42`).
- * Allocates stable 0-based indices for registered WaterBodies and WaterZones across their lifetime.
+ * Lowest-free-index slot pool assigning stable 0-based indices for registered
+ * water bodies and water zones across their lifetimes.
  */
-class PersistentSparseSlotTable {
+class FreeListSlotPool {
   private readonly indexByKey = new Map<string, number>();
   private readonly keyByIndex: (string | undefined)[] = [];
   private readonly freeIndices: number[] = [];
@@ -314,9 +307,9 @@ interface CachedPhysicsCandidateEntry {
   readonly result: Result<WaterPhysicsCandidateResult | undefined, WaterError>;
 }
 
-interface CachedZoneQuadTreeEntry {
+interface CachedZoneTileTreeEntry {
   readonly signature: string;
-  readonly quadTree: WaterQuadTree;
+  readonly quadTree: WaterSurfaceQuadtree;
 }
 
 interface OrientedBox3D {
@@ -365,9 +358,7 @@ function computeZoneBoundsXZ(
   });
 }
 
-/**
- * 1:1 `TBox2<T>::Intersect` (`Box2D.h:313-331`): inclusive edge overlap in world XZ meters.
- */
+/** Inclusive 2D axis-aligned rectangle intersection test in world XZ meters. */
 export function doWaterBoundsIntersectXZ(
   left: WaterZoneBoundsXZ,
   right: WaterZoneBoundsXZ,
@@ -431,10 +422,9 @@ function buildExclusionOrientedBox3D(volume: WaterExclusionVolumeSnapshot): Orie
 }
 
 /**
- * 1:1 3D box overlap test for `WaterExclusionVolume::UpdateOverlappingWaterBodies`
- * (`WaterBodyExclusionVolume.cpp:43-44`): checks full 3D overlap (including vertical Y bounds
- * and oriented exclusion volume local-space projection) so airborne or subterranean volumes
- * never falsely bind to planar or river water bodies.
+ * Full 3D overlap test between an oriented exclusion box and a water body's world AABB
+ * (testing world AABB overlap and local-space projection) so airborne or subterranean
+ * exclusion volumes do not falsely bind to planar or river water bodies.
  */
 function doesExclusionOverlapBody3D(
   obb: OrientedBox3D,
@@ -484,11 +474,9 @@ function doesExclusionOverlapBody3D(
 }
 
 /**
- * 1:1 `EWaterExclusionMode` dual-list filter (`WaterBodyExclusionVolume.cpp:67-71`):
- * - `RemoveWaterBodiesListFromExclusion` (`1` / `'removeListedBodiesFromExclusion'`):
- *   excludes every overlapping body EXCEPT those listed in `waterBodies`.
- * - `AddWaterBodiesListToExclusion` (`0` / `'addListedBodiesToExclusion'`):
- *   excludes ONLY overlapping bodies explicitly listed in `waterBodies`.
+ * Dual-mode exclusion list filter:
+ * - `removeListedBodiesFromExclusion` (`1`): excludes every overlapping body except those listed;
+ * - `addListedBodiesToExclusion` (`0`): excludes only overlapping bodies explicitly listed.
  */
 function shouldExclusionVolumeAffectBody(
   record: WaterExclusionVolumeRecord,
@@ -506,8 +494,7 @@ function shouldExclusionVolumeAffectBody(
 }
 
 function normalizeBodyAssetRules(asset: WaterBodyAsset): WaterBodyAsset {
-  //  WaterBodyCustomComponent.h:24-25: Transition / Custom water bodies NEVER affect
-  // WaterMesh QuadTree tiles or WaterInfoTexture rendering.
+  // Custom water bodies never participate in tile-tree mesh rendering or WaterInfo texture capture.
   if (asset.type === 'custom' && (asset.flags.affectsWaterMesh || asset.flags.affectsWaterInfo)) {
     return {
       ...asset,
@@ -577,9 +564,8 @@ function extractDependencyCustomMesh(
 }
 
 /**
- * Computes full 3D world bounds in SI meters for a WaterBody, accounting for
- * `WaterBody (ocean)::CalcBounds` (`WaterBodyOceanComponent.cpp:512-521`),
- * `bCenterOnWaterZone`, `heightOffsetM`, collision vertical envelope, and `maxWaveHeightM`.
+ * Computes 3D world bounds in SI meters for a water body, accounting for
+ * zone centering, ocean flood height offset, collision vertical envelope, and maximum wave height.
  */
 function resolveOceanCenterWorldXZ(
   asset: WaterBodyAsset,
@@ -856,16 +842,14 @@ function createFrozenBodySnapshot(record: InternalBodyRecord): WaterBodySnapshot
 }
 
 /**
- * TypeScript implementation of `WaterSystem` + `WaterBody registry`
- * (`WaterSubsystem.h:81-292`, `WaterBodyManager.h:17-82`).
+ * Authoritative runtime coordinator for ForgeAX water simulation and rendering state.
  *
- * Single source of truth for:
- * - Wave clock state machine (`GetWaterTimeSeconds`, `GetSmoothedWorldTimeSeconds`, pause/freeze/override);
- * - Persistent `TSparseArray` `WaterBodyIndex` & `WaterZoneIndex` slots and `GlobalMaxWaveHeight`;
- * - `WaterZone` registry, `FindWaterZone` priority arbitration, bitmask `MarkForRebuild`, and view windows;
- * - `WaterBody` registry, Ocean flood height, baked shallow-water query grids, and 3D collision candidates;
- * - `WaterExclusionVolume` 3D overlap & dual-mode inclusion/exclusion filtering;
- * - Unified CPU water surface/wave/depth queries and multi-view underwater post-process & audio state.
+ * Manages:
+ * - Wave clock state (elapsed, smoothed, fixed-step, pause/freeze/override);
+ * - Stable lowest-free-index slot pools for water bodies and zones plus global max wave height;
+ * - Zone registration, priority-based spatial binding, rebuild flags, and view windows;
+ * - Water body registration, ocean flood height, baked shallow-water grids, and collision shapes;
+ * - 3D exclusion volume filtering, CPU surface queries, and multi-view underwater state tracking.
  */
 export class WaterSystem {
   private readonly isGameWorld: boolean;
@@ -874,12 +858,12 @@ export class WaterSystem {
   private readonly terrainQueryResolver: WaterTerrainQueryResolver | undefined;
   private readonly maxTrackedPrimaryViews: number;
 
-  private readonly bodySlotTable = new PersistentSparseSlotTable();
-  private readonly zoneSlotTable = new PersistentSparseSlotTable();
+  private readonly bodySlotTable = new FreeListSlotPool();
+  private readonly zoneSlotTable = new FreeListSlotPool();
   private readonly zonesByGuid = new Map<string, InternalZoneRecord>();
   private readonly zoneGroundByGuid = new Map<string, InternalGroundState>();
   private readonly zoneWindows = new Map<string, WaterZoneViewWindow>();
-  private readonly zoneQuadTrees = new Map<string, CachedZoneQuadTreeEntry>();
+  private readonly zoneTileTrees = new Map<string, CachedZoneTileTreeEntry>();
 
   private readonly bodiesByGuid = new Map<string, InternalBodyRecord>();
   private readonly bodyGuidByEntity = new Map<number, string>();
@@ -895,7 +879,7 @@ export class WaterSystem {
   private currentSceneGeneration = 1;
   private globalMaxWaveHeightValueM = 0.0;
 
-  // WaterSystem wave clock fields (WaterSubsystem.h:262-270, WaterSubsystem.cpp:60-74, 181-186)
+  // Wave simulation clock state
   private smoothedWorldTimeSeconds = 0.0;
   private nonSmoothedWorldTimeSeconds = 0.0;
   private prevWorldTimeSeconds = 0.0;
@@ -945,9 +929,7 @@ export class WaterSystem {
     return this.viewStateManager.isUnderwaterForAudio;
   }
 
-  /**
-   * 1:1 `WaterSystem::Tick(float DeltaTime)` (`WaterSubsystem.cpp:242-274`).
-   */
+  /** Advances the water wave clock, refreshes zone snapshots, and updates underwater audio state. */
   tick(deltaTimeSeconds: number): void {
     if (
       !this.freezeWaves &&
@@ -966,9 +948,7 @@ export class WaterSystem {
     this.viewStateManager.tickAudioState();
   }
 
-  /**
-   * 1:1 `WaterSystem::GetWaterTimeSeconds()` (`WaterSubsystem.cpp:510-525`).
-   */
+  /** Returns the active wave evaluation time in seconds, honoring override and smoothed clock modes. */
   getWaterTimeSeconds(): number {
     if (this.overrideWavesTimeSeconds >= 0.0) {
       return this.overrideWavesTimeSeconds;
@@ -979,16 +959,12 @@ export class WaterSystem {
     return this.nonSmoothedWorldTimeSeconds;
   }
 
-  /**
-   * 1:1 `WaterSystem::GetSmoothedWorldTimeSeconds()` (`WaterSubsystem.cpp:527-530`).
-   */
+  /** Returns the externally supplied smoothed world time in seconds. */
   getSmoothedWorldTimeSeconds(): number {
     return this.smoothedWorldTimeSeconds;
   }
 
-  /**
-   * 1:1 `WaterSystem::SetSmoothedWorldTimeSeconds(float InTime)` (`WaterSubsystem.cpp:544-551`).
-   */
+  /** Enables smoothed clock mode and updates the smoothed time unless waves are frozen. */
   setSmoothedWorldTimeSeconds(inTimeSeconds: number): void {
     if (!Number.isFinite(inTimeSeconds)) return;
     this.usingSmoothedTime = true;
@@ -1017,7 +993,7 @@ export class WaterSystem {
 
   /**
    * Resolves wave evaluation time for a specific body honoring `WaterWaveSetAsset.timeSource`
-   * (`'fixed-step'` vs `'scene-clock'`) and `r.Water.OverrideWavesTime`.
+   * (`'fixed-step'` vs `'scene-clock'`) and explicit time overrides.
    */
   resolveBodyWaveTimeSeconds(bodyGuid: string, fallbackTimeSeconds?: number): number {
     if (this.overrideWavesTimeSeconds >= 0.0) {
@@ -1034,10 +1010,7 @@ export class WaterSystem {
     return clock;
   }
 
-  /**
-   * 1:1 `WaterSystem::GetOceanFloodHeight` (`WaterSubsystem.cpp:569-572`),
-   * resolved directly from the active Ocean body's `heightOffsetM` asset state.
-   */
+  /** Returns the active ocean body's flood height offset in meters, or 0 if no ocean is mounted. */
   getOceanFloodHeightM(): number {
     for (const candidate of this.bodiesByGuid.values()) {
       if (candidate.effectiveAsset.type === 'ocean') {
@@ -1055,9 +1028,7 @@ export class WaterSystem {
     return this.zoneSlotTable.indexOf(zoneGuid);
   }
 
-  /**
-   * Registers or updates an `WaterZone` (`WaterZoneActor.cpp:277-307, 459-469`).
-   */
+  /** Registers or updates a water zone and rebinds overlapping water bodies when spatial bounds change. */
   upsertZone(input: WaterZoneMountInput): WaterZoneSnapshot {
     const worldMatrixM = freezeMatrix16(input.worldMatrixM);
     const boundsXZ = computeZoneBoundsXZ(input.asset, worldMatrixM);
@@ -1140,9 +1111,7 @@ export class WaterSystem {
     return record.snapshot;
   }
 
-  /**
-   * Unregisters an `WaterZone` (`WaterZoneActor.cpp:309-339`).
-   */
+  /** Unregisters a water zone and evicts its per-view caches. */
   removeZone(zoneGuid: string): boolean {
     const existing = this.zonesByGuid.get(zoneGuid);
     if (!existing) {
@@ -1174,8 +1143,8 @@ export class WaterSystem {
   }
 
   /**
-   * 1:1 `WaterZone::MarkForRebuild` (`WaterZoneActor.cpp:349-374`):
-   * separates `UpdateWaterInfoTexture` from `UpdateWaterMesh` and suppresses updates outside `ZoneBounds2D`.
+   * Marks specific derived zone artifacts dirty for rebuild, separating WaterInfo texture updates
+   * from tile-tree mesh rebuilds and ignoring updates outside the zone's XZ footprint.
    */
   markZoneForRebuild(
     zoneGuid: string,
@@ -1246,9 +1215,7 @@ export class WaterSystem {
     }
   }
 
-  /**
-   * 1:1 `WaterZone::Update()` (`WaterZoneActor.cpp:435-451`).
-   */
+  /** Refreshes frozen zone snapshots for zones with pending rebuild flags. */
   updateZones(): void {
     for (const record of this.zonesByGuid.values()) {
       if (!record.needsWaterInfoRebuild && !record.needsWaterMeshRebuild) {
@@ -1259,8 +1226,8 @@ export class WaterSystem {
   }
 
   /**
-   * 1:1 `Water view orchestrator::UpdateViewInfo` (`WaterViewExtension.cpp:403-450`).
-   * Keyed strictly by `zone.generation` so terrain updates NEVER desynchronize `WaterInfo` and `WaterMesh`.
+   * Resolves the sliding view window for a zone and camera, keyed by `zone.generation`
+   * so terrain-only invalidations keep WaterInfo and tile-tree bounds synchronized.
    */
   zoneViewWindow(
     zoneGuid: string,
@@ -1284,9 +1251,7 @@ export class WaterSystem {
     return nextWindow;
   }
 
-  /**
-   * Evaluates and caches the `WaterQuadTree` for a zone view window and traverses visible tiles.
-   */
+  /** Evaluates and caches the surface tile quadtree for a zone view window and traverses visible tiles. */
   buildZoneMeshView(
     zoneGuid: string,
     viewId: string,
@@ -1302,8 +1267,8 @@ export class WaterSystem {
       return undefined;
     }
 
-    const quadTree = this.getOrBuildCachedZoneQuadTree(zone, viewId, window);
-    const traversal = traverseWaterQuadTreeForView({
+    const quadTree = this.getOrBuildCachedZoneTileTree(zone, viewId, window);
+    const traversal = traverseWaterTileTreeForView({
       quadTree,
       observerPositionM,
       tessellationFactor: zone.asset.tessellationFactor ?? WATER_DEFAULT_TESSELLATION_FACTOR,
@@ -1324,7 +1289,7 @@ export class WaterSystem {
     });
   }
 
-  private buildQuadTreeBodyEntry(body: InternalBodyRecord): WaterQuadTreeBuilderBody {
+  private buildTileTreeBodyEntry(body: InternalBodyRecord): WaterTileTreeBuilderBody {
     const { effectiveAsset: asset, worldMatrixM, geometry } = body;
     let polygonBatches: readonly (readonly Vec2[])[] | undefined;
     let riverBoxes: readonly WaterBodyBounds3D[] | undefined;
@@ -1345,9 +1310,8 @@ export class WaterSystem {
         ]);
       }
     } else if (asset.type === 'ocean') {
-      //  WaterMeshComponent.cpp:497-535 & WaterQuadTree.cpp:664-670, 992-1051:
-      // WaterQuadTree::AddOcean expects interior island coastline cutouts (carving dry land inside
-      // and filling ocean outside), never the ocean's own outer bounding box.
+      // Ocean tile insertion accepts interior island coastline cutouts (carving dry land inside
+      // and filling ocean tiles outside), not the ocean's own outer bounding box.
       const localHoles =
         geometry?.queryFootprint.holes ?? asset.geometrySnapshot?.queryFootprint.holes ?? [];
       const projectedHoles: (readonly Vec2[])[] = [];
@@ -1416,12 +1380,12 @@ export class WaterSystem {
     return 0.0;
   }
 
-  private getOrBuildCachedZoneQuadTree(
+  private getOrBuildCachedZoneTileTree(
     zone: InternalZoneRecord,
     viewId: string,
     window: WaterZoneViewWindow,
-  ): WaterQuadTree {
-    const builderBodies: WaterQuadTreeBuilderBody[] = [];
+  ): WaterSurfaceQuadtree {
+    const builderBodies: WaterTileTreeBuilderBody[] = [];
     const sigParts: string[] = [
       `zg:${zone.generation}:mg:${zone.meshGeneration}`,
       `qt:${window.quadTreeCenterXZ[0]},${window.quadTreeCenterXZ[1]}:${window.extentInTilesXZ[0]}x${window.extentInTilesXZ[1]}@${window.effectiveTileSizeM}`,
@@ -1429,16 +1393,16 @@ export class WaterSystem {
 
     for (const bodyGuid of zone.ownedBodyGuids) {
       const body = this.bodiesByGuid.get(bodyGuid);
-      if (!body || !this.shouldBodyGenerateQuadTreeTiles(body)) {
+      if (!body || !this.shouldBodyGenerateTileTreeTiles(body)) {
         continue;
       }
-      builderBodies.push(this.buildQuadTreeBodyEntry(body));
+      builderBodies.push(this.buildTileTreeBodyEntry(body));
       sigParts.push(`b:${body.guid}@${body.sceneGeneration}:${body.waterBodyIndex}`);
     }
 
     const cacheKey = `${zone.guid}::${viewId}`;
     const signature = sigParts.join('|');
-    const cachedTree = this.zoneQuadTrees.get(cacheKey);
+    const cachedTree = this.zoneTileTrees.get(cacheKey);
     if (cachedTree !== undefined && cachedTree.signature === signature) {
       return cachedTree.quadTree;
     }
@@ -1466,7 +1430,7 @@ export class WaterSystem {
       farExtentM > 0.0
         ? (zone.asset.farMaterialGuid ?? WaterContent.materials['far-mesh'])
         : undefined;
-    const quadTree = buildWaterQuadTreeForWindow(window, builderBodies, {
+    const quadTree = buildWaterTileTreeForWindow(window, builderBodies, {
       ...(farMaterialKey !== undefined
         ? {
             farDistanceMaterialKey: farMaterialKey,
@@ -1485,14 +1449,13 @@ export class WaterSystem {
       ...(useFarMeshWithoutOcean ? { useFarMeshWithoutOcean: true } : {}),
       ...(farOwnerBodyIndex !== undefined ? { farWaterBodyIndex: farOwnerBodyIndex } : {}),
     });
-    this.zoneQuadTrees.set(cacheKey, { signature, quadTree });
+    this.zoneTileTrees.set(cacheKey, { signature, quadTree });
     return quadTree;
   }
 
   /**
-   * 1:1 `WaterSystem::OnWaterTerrainActorChanged` (`WaterSubsystem.cpp:429-456`,
-   * `WaterTerrainComponent.cpp:46-88`): updates registered terrain providers for `zoneGuid`
-   * and marks ONLY `UpdateWaterInfoTexture` without rebuilding `WaterQuadTree` or bumping `sceneGeneration`.
+   * Updates registered terrain providers for `zoneGuid` and marks only `UpdateWaterInfoTexture`
+   * without rebuilding the tile tree or incrementing `sceneGeneration`.
    */
   setZoneGroundProviders(
     zoneGuid: string,
@@ -1576,10 +1539,7 @@ export class WaterSystem {
     });
   }
 
-  /**
-   * Registers or updates a `WaterBody` (`WaterBodyManager.cpp:23-30`,
-   * `WaterBodyComponent.cpp:417-490`, `WaterBodyOceanComponent.cpp:81-90`).
-   */
+  /** Registers or updates a water body, recomputing bounds, zone binding, exclusions, and wave height. */
   upsertBody(input: WaterBodyMountInput): WaterBodySnapshot {
     const prepared = this.prepareBodyMountPayload(input);
     const existing = this.bodiesByGuid.get(input.guid);
@@ -1791,9 +1751,7 @@ export class WaterSystem {
     return record.snapshot;
   }
 
-  /**
-   * Unregisters a `WaterBody` (`WaterBodyManager.cpp:32-37`).
-   */
+  /** Unregisters a water body and releases its slot and derived caches. */
   unmountBody(bodyGuid: string): boolean {
     const existing = this.bodiesByGuid.get(bodyGuid);
     if (!existing) {
@@ -1927,8 +1885,8 @@ export class WaterSystem {
   }
 
   /**
-   * 1:1 `UBakedShallowWaterSimulationComponent` publication (`WaterBodyComponent.h:447`).
-   * Preserved across non-destructive entity updates so queries and buoyancy never lose baked grids.
+   * Publishes a baked shallow-water query grid for CPU queries and buoyancy.
+   * Preserved across non-destructive entity updates.
    */
   publishBakedQueryGrid(
     bodyGuid: string,
@@ -1994,10 +1952,8 @@ export class WaterSystem {
   }
 
   /**
-   * 1:1 `WaterExclusionVolume::UpdateOverlappingWaterBodies` &
-   * `UpdateAffectedWaterBodyCollisions` (`WaterBodyExclusionVolume.cpp:33-141`):
-   * evaluates 3D OBB overlap + dual-mode list filtering and bumps `collisionGeneration`
-   * strictly on affected water bodies.
+   * Updates active exclusion volumes, re-evaluates 3D OBB overlap and dual-mode inclusion/exclusion
+   * filters, and bumps `collisionGeneration` only on affected water bodies.
    */
   setExclusionVolumes(volumes: readonly WaterExclusionVolumeRecord[]): void {
     const frozenList = Object.freeze(
@@ -2027,9 +1983,7 @@ export class WaterSystem {
     return this.exclusionVolumeRecords;
   }
 
-  /**
-   * 1:1 `WaterBody::TryQueryWaterInfoClosestToWorldLocation` (`query.ts`).
-   */
+  /** Evaluates a CPU water surface, wave, depth, velocity, and exclusion query against `bodyGuid`. */
   queryBody(
     bodyGuid: string,
     input: WaterQueryInput,
@@ -2093,9 +2047,7 @@ export class WaterSystem {
     return queryWaterBodySnapshot(queryBodySnapshot, effectiveInput, options);
   }
 
-  /**
-   * 1:1 `WaterSystem::ComputeUnderwaterPostProcess` (`view-state.ts`).
-   */
+  /** Evaluates underwater camera intersection, post-process selection, and audio submersion state. */
   updateViewState(
     view: WaterViewInput,
     options?: WaterUpdateViewStateOptions | undefined,
@@ -2143,7 +2095,7 @@ export class WaterSystem {
     this.zonesByGuid.clear();
     this.zoneGroundByGuid.clear();
     this.zoneWindows.clear();
-    this.zoneQuadTrees.clear();
+    this.zoneTileTrees.clear();
     this.bodiesByGuid.clear();
     this.bodyGuidByEntity.clear();
     this.bakedGridsByBodyGuid.clear();
@@ -2189,7 +2141,7 @@ export class WaterSystem {
     return best;
   }
 
-  private shouldBodyGenerateQuadTreeTiles(record: InternalBodyRecord): boolean {
+  private shouldBodyGenerateTileTreeTiles(record: InternalBodyRecord): boolean {
     const asset = record.effectiveAsset;
     return (
       asset.type !== 'custom' &&
@@ -2230,9 +2182,7 @@ export class WaterSystem {
     this.markZoneForRebuild(record.binding.zoneGuid, flags, bodyRegionXZ);
   }
 
-  /**
-   * 1:1 `WaterBody::UpdateWaterZones` (`WaterBodyComponent.cpp:417-458`).
-   */
+  /** Updates the spatial zone binding for a single water body. */
   private updateSingleBodyZoneBinding(record: InternalBodyRecord): boolean {
     const previousZoneGuid = record.binding.kind === 'bound' ? record.binding.zoneGuid : undefined;
     const requestedGuid = record.effectiveAsset.zoneGuid;
@@ -2418,9 +2368,9 @@ export class WaterSystem {
         this.zoneWindows.delete(key);
       }
     }
-    for (const key of [...this.zoneQuadTrees.keys()]) {
+    for (const key of [...this.zoneTileTrees.keys()]) {
       if (key.startsWith(prefix)) {
-        this.zoneQuadTrees.delete(key);
+        this.zoneTileTrees.delete(key);
       }
     }
   }

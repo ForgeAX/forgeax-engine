@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { meshPreviewFactRows, texturePreviewFactRows, materialPreviewFacts, materialPassStateRows } from '../packages/view-workspace-core/src/preview-facts.ts';
+import {
+  boundPreviewInspection,
+  formatBlendState,
+  meshPreviewFactRows,
+  texturePreviewFactRows,
+  materialPreviewFacts,
+  materialPassStateRows,
+} from '../packages/view-workspace-core/src/preview-facts.ts';
 
 test('missing owner facts stay unavailable rather than acquiring zero counts or latest catalog data', () => {
   assert.ok(meshPreviewFactRows(undefined).every(row => row.value === null));
@@ -45,4 +52,48 @@ test('material state remains per pass and unknown authored defaults remain unava
   const rows = materialPassStateRows({ name: 'color', program: 'standard', renderState: { depthWriteEnabled: false } });
   assert.equal(rows.find(row => row.key === 'depthWriteEnabled').value, 'false');
   assert.equal(rows.find(row => row.key === 'blend').value, null);
+});
+
+test('formats WebGPU blend state concisely instead of raw JSON', () => {
+  const same = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+  assert.equal(formatBlendState(same), 'src-alpha / one-minus-src-alpha (add)');
+
+  const split = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+  assert.equal(
+    formatBlendState(split),
+    'src-alpha / one-minus-src-alpha (add), alpha: one / one-minus-src-alpha (add)',
+  );
+
+  const rows = materialPassStateRows({ name: 'transparent', program: 'glass', renderState: { blend: same } });
+  assert.equal(rows.find(row => row.key === 'blend').value, 'src-alpha / one-minus-src-alpha (add)');
+});
+
+test('deduplicates material stat keys from boundPreviewInspection and formats pass blend', () => {
+  const binding = {
+    meta: {
+      kind: 'material',
+      materialDomain: 'surface',
+      passCount: 2,
+      parameterCount: 12,
+      textureParameterCount: 4,
+      passes: [{
+        name: 'color',
+        renderState: {
+          blend: { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' } },
+        },
+      }],
+    },
+  };
+  const inspected = boundPreviewInspection({ guid: 'm1', kind: 'material', name: 'glass' }, binding);
+  assert.equal('passCount' in inspected.meta, false);
+  assert.equal('parameterCount' in inspected.meta, false);
+  assert.equal('textureParameterCount' in inspected.meta, false);
+  assert.equal(inspected.meta.materialDomain, 'surface');
+  assert.equal(inspected.meta.passes[0].renderState.blend, 'src-alpha / one-minus-src-alpha (add)');
 });

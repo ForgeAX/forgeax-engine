@@ -56,7 +56,7 @@ water bake`, `World Ocean FFT patch`) route to
 and `packages/water/src/__tests__/advanced-simulation.unit.test.ts`. Their
 producer-backed Pack, durable Bake reload and real GPU resource lifetime belong
 to that project rather than the Lab's empty asset catalog. `GATE_PROVED_ROWS`
-records this owner route; fresh hardware acceptance and paired UE runtime/pixel
+records this owner route; fresh hardware acceptance and external reference pixel
 equivalence remain separate, pending evidence.
 
 | Kind | Where | Proof |
@@ -98,7 +98,7 @@ RT readback and captured pass/binding identities; CPU state alone is insufficien
 The owning gates are Water's `fluid-simulation.unit.test.ts`, Runtime's
 `water-scene-plugin.integration.test.ts`, Render's `fluid-feature.unit.test.ts`
 and `fluid-normal.dawn.test.ts`, plus the maintained browser/Dawn and core-smoke
-routes. Engine GPU evidence does not establish UE runtime pixel matching.
+routes. Engine GPU evidence does not establish external runtime pixel matching.
 
 `src/node-features/cli-preview/pack-live-parameters-and-drafts.ts` runs real
 filesystem draft edit/undo/redo/Save/reopen and conflict refresh without executing

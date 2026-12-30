@@ -10,13 +10,13 @@ import type {
   KernelStandardRenderObjectInput,
   KernelStandardSkylightInput,
   KernelTonemapMode,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import {
   kernelMat4Invert,
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4OrthoReverseZ,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';
 import { ok, type Result } from '@forgeax/engine-types';
 import {
   canBlendReduceOpaqueAlpha,

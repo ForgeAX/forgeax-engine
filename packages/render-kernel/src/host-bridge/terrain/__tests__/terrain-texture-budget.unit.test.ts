@@ -1,4 +1,4 @@
-import { linkForwardPass } from '@forgeax/engine-shader/kernel-srp';
+import { linkForwardPass } from '@forgeax/engine-shader/kernel-frame';
 import type { TerrainAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import type { KernelSceneSource, KernelStandardRenderObjectInput } from '../../../core-index.js';
@@ -270,6 +270,6 @@ describe('Terrain 4-BGL sampled texture stage budget (16-texture WebGPU GPUs)', 
     const { readFileSync } = await import('node:fs');
     const shaderSrc = readFileSync(new URL('../terrain-shaders.ts', import.meta.url), 'utf8');
     expect(shaderSrc).not.toMatch(/from\s+['"]@forgeax\/engine-shader\/internal\/kernel-wgsl['"]/);
-    expect(shaderSrc).not.toContain('kernelLumenWgsl');
+    expect(shaderSrc).not.toContain('kernelDynamicGiWgsl');
   });
 });

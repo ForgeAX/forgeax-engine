@@ -143,7 +143,7 @@ describe('4-BGL SLW Material Layout, Frame Pool & Shader Lowering', () => {
     pool.dispose();
   });
 
-  it('compiles Forward and Deferred GBuffer SLW shaders with 3-tap normal sampling, aerial perspective, and shadow-safe BeachFoam', () => {
+  it('compiles Forward and Deferred GBuffer SLW shaders with 3-tap normal sampling, aerial perspective, and sky-modulated surface foam', () => {
     const mat = createWaterMaterialAsset({
       kind: 'ocean',
       textures: WATER_CONTENT_TEXTURE_BINDINGS,
@@ -162,7 +162,7 @@ describe('4-BGL SLW Material Layout, Frame Pool & Shader Lowering', () => {
       new URL('../../shaders/water-surface.wgsl', import.meta.url),
       'utf8',
     );
-    expect(surfaceSrc).toContain('evaluateUeFresnel');
+    expect(surfaceSrc).toContain('evaluateSchlickFresnelPower');
     expect(surfaceSrc).toContain('WATER_FOAM_SCATTERING_MIP_LEVEL');
   });
 });

@@ -32,7 +32,7 @@ describe('direct-light Dawn partition runner contract', () => {
       'paired-and-contracts',
       'real-pixel-falsifiers-1',
       'real-pixel-falsifiers-2',
-      'hdrp-producers',
+      'deferred-producers',
     ]);
     expect(DIRECT_LIGHT_DAWN_PARTITIONS[0]?.tests).toHaveLength(6);
   });
@@ -44,7 +44,7 @@ describe('direct-light Dawn partition runner contract', () => {
     expect(covered).toHaveLength(DIRECT_LIGHT_DAWN_TEST_NAMES.length);
     expect(new Set(covered)).toEqual(new Set(DIRECT_LIGHT_DAWN_TEST_NAMES));
     expect(DIRECT_LIGHT_DAWN_SCOPES.producer.map((partition) => partition.id)).toEqual([
-      'hdrp-producers',
+      'deferred-producers',
     ]);
     expect(DIRECT_LIGHT_DAWN_SCOPES.producer.flatMap((partition) => partition.tests)).toEqual(
       DIRECT_LIGHT_DAWN_TEST_NAMES.slice(10, 14),

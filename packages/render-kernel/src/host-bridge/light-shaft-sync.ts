@@ -1,4 +1,4 @@
-import type { KernelStandardLightShaftsProfile } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardLightShaftsProfile } from '@forgeax/engine-shader/kernel-frame';
 import type {
   KernelStandardCameraInput,
   KernelStandardFogInput,

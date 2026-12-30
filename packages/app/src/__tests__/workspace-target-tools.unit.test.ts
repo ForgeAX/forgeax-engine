@@ -67,7 +67,7 @@ describe('workspace target tools plugin', () => {
         ...(registered
           ? [
               {
-                id: 'vc-ue5.cloud',
+                id: 'vc-sky.cloud',
                 title: 'Cloud',
                 read: cliRead,
                 workspace: { entity: () => cloud, read },
@@ -92,7 +92,7 @@ describe('workspace target tools plugin', () => {
     snapshot.density = 0.9;
     expect(first.gameObservations).toEqual([
       {
-        id: 'vc-ue5.cloud',
+        id: 'vc-sky.cloud',
         targetId: 'play',
         worldId: world.identity,
         value: { snapshotHistory: { version: 1, entries: [{ density: 0.4 }] } },

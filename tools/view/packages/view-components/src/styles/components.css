@@ -115,6 +115,14 @@
   background: var(--fx-color-action-danger-bg);
   color: var(--fx-color-action-danger-fg);
 }
+.fx-button--danger:hover:not(:disabled) {
+  background: var(--fx-color-action-danger-hover);
+  color: var(--fx-color-action-danger-fg);
+}
+.fx-button--danger:active:not(:disabled) {
+  background: var(--fx-color-action-danger-pressed);
+  color: var(--fx-color-action-danger-fg);
+}
 .fx-button:disabled:not([aria-busy="true"]),
 .fx-button[aria-disabled="true"] {
   border-color: transparent;
@@ -774,7 +782,7 @@ textarea.fx-input {
   word-break: break-all;
 }
 .fx-error-notice__description { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fx-error-notice__hint { margin: 0; }
+.fx-error-notice__hint { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 .fx-error-notice__details {
   min-width: 0;
   margin-right: calc(-1 * (var(--fx-space-control) + var(--fx-component-control-height-compact)));

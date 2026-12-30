@@ -1,5 +1,5 @@
 import { type DescribedPlugin, definePlugin, type Plugin } from '@forgeax/engine-plugin/core';
-import { createTaaKernelFeature } from '@forgeax/engine-shader/srp-taa';
+import { createTaaKernelFeature } from '@forgeax/engine-shader/feature-taa';
 import type {} from '../graph/render-plugin-host.js';
 
 export const taaPlugin: DescribedPlugin<Plugin.Object> = /*#__PURE__*/ definePlugin(

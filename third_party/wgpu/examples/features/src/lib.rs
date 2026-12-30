@@ -27,10 +27,8 @@ pub mod ray_scene;
 pub mod ray_shadows;
 pub mod ray_traced_triangle;
 pub mod render_to_texture;
-pub mod render_with_compute;
 pub mod repeated_compute;
 pub mod shadow;
-pub mod skybox;
 pub mod srgb_blend;
 pub mod stencil_triangles;
 pub mod storage_texture;
@@ -65,10 +63,6 @@ fn all_tests() -> Vec<wgpu_test::GpuTestInitializer> {
         ray_shadows::TEST,
         ray_traced_triangle::TEST,
         shadow::TEST,
-        skybox::TEST,
-        skybox::TEST_ASTC,
-        skybox::TEST_BCN,
-        skybox::TEST_ETC2,
         srgb_blend::TEST_LINEAR,
         srgb_blend::TEST_SRGB,
         stencil_triangles::TEST,

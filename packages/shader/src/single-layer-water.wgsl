@@ -39,7 +39,7 @@ fn waterSceneSampleInRect(
   );
 }
 
-// UE 5.8 SingleLayerWaterCommon.ush:47-61 GetSingleLayerWaterRefractionUVMinMax (PixelSafeGuardBand = 0.55)
+// Clamped refraction UV bounds with 0.55px guard band against viewport edge bleed.
 // & SampleSceneDepthWithoutWaterBilateral: clamp refracted color & depth taps strictly inside the active
 // sub-viewport / DRS rectangle [uvMin + 0.55 * invTexSize, uvMax - 0.55 * invTexSize] so distorted UVs
 // never bleed into unrendered texels outside the active viewport.
@@ -157,7 +157,7 @@ fn waterRefractedSceneSampleBilateralInRect(
   let minDepthPx = vec2<i32>(floor(depthRect.xy));
   let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
   let displacedPosition = waterClampSubViewportRectPos(pixelPosition + offset, rect.xy, rect.zw, colorSizeF);
-  // UE 5.8 SingleLayerWaterCommon.ush:123, 129: bias UV by (0.5 / 256.0) * InvTexSize before 2x2 Gather block selection.
+  // Bias UV by (0.5 / 256.0) * invTexSize before 2x2 quad selection for half-texel alignment.
   let biasedUv = displacedPosition * invTexSize + vec2<f32>(0.5 / 256.0) * invTexSize;
   let position = biasedUv * colorSizeF - vec2<f32>(0.5);
   let first = vec2<i32>(floor(position));
@@ -176,7 +176,7 @@ fn waterRefractedSceneSampleBilateralInRect(
       let depthPixel = clamp(vec2<i32>(floor(depthTapPos)), minDepthPx, maxDepthPx);
       let tapDeviceZ = textureLoad(surfaceRawDepthTexture, depthPixel, 0).r;
       let tapSceneDepth = waterConvertFromDeviceZ(tapDeviceZ, projection);
-      // UE 5.8 SingleLayerWaterCommon.ush:138: reject foreground taps where (SceneDepth + SlopeTolerance) < WaterSurfaceSceneDepth.
+      // Bilateral depth filter: reject foreground taps where (sceneDepth + slopeTolerance) < waterSurfaceDepth.
       let bilateralWeight = select(0.0, 1.0, (tapSceneDepth + slopeToleranceM) >= waterSurfaceDepthM);
       let finalWeight = bilinearWeight * bilateralWeight;
       if (finalWeight > 0.0) {
@@ -187,7 +187,7 @@ fn waterRefractedSceneSampleBilateralInRect(
       }
     }
   }
-  // UE 5.8 SingleLayerWaterCommon.ush:150-156 & SingleLayerWaterShading.ush:140-146.
+  // Fallback to center depth sample when all 4 bilateral taps fail the behind-water test.
   if (weightsSum <= 1e-5) {
     return original;
   }

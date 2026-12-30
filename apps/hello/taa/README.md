@@ -1,7 +1,7 @@
 # hello-taa
 
-For the bounded 1080p TAA/TAAU/TSR cost experiment, build this carrier and run
-`FORGEAX_TSR_BENCH_OUTPUT=<external.json> node scripts/benchmark-temporal.mjs`
+For the bounded 1080p TAA/TAAU/temporal-upscaler cost experiment, build this carrier and run
+`FORGEAX_TEMPORAL_BENCH_OUTPUT=<external.json> node scripts/benchmark-temporal.mjs`
 from this directory. It keeps 60 warm-up and 120 measured ready frames per route,
 disables Dawn timestamp quantization, and preserves the frozen budget's failed
 exit status. Temporal pass sums are distinct from whole-frame GPU interval unions;

@@ -3,16 +3,17 @@
 // @forgeax/engine-shader - ibl-irradiance.wgsl
 // (feat-20260520-skylight-ibl-cubemap M3 / t44).
 //
-// Diffuse irradiance convolution. Per LearnOpenGL §6.2.2: a bounded
-// hemisphere Riemann sum (sampleDelta = 0.05) integrates the environment to
-// produce the convolved irradiance cubemap consumed by sampleIblDiffuse() at
-// runtime. The sum reads a band-limited PMREM level, never the full
-// resolution cube: point samples on a 2.9 degree grid alias a small, very
-// bright source (an HDR sun disc) into blocky per-texel speckles, because
-// neighbouring irradiance texels hit or miss it. three.js avoids the same
-// problem by reading its PMREM at roughness 1 for diffuse. The budget is deliberately bounded for the rgba16float bake target
-// so every backend completes the fragment without overflowing its shader
-// work budget.
+// Diffuse irradiance convolution (Lambertian hemisphere integral, Karis 2013 /
+// Ramamoorthi & Hanrahan 2001): evaluates a bounded polar-azimuth quadrature
+// (step = 0.05 rad) over the upper hemisphere to produce the convolved
+// irradiance cubemap consumed by sampleIblDiffuse() at runtime. The integral
+// reads a band-limited PMREM level, never the full-resolution cube: point
+// samples on a 2.9 degree grid alias a small, very bright source (an HDR sun
+// disc) into blocky per-texel speckles, because neighbouring irradiance texels
+// hit or miss it. three.js avoids the same problem by reading its PMREM at
+// roughness 1 for diffuse. The budget is deliberately bounded for the
+// rgba16float bake target so every backend completes the fragment without
+// overflowing its shader work budget.
 //
 // @group(0) = per-face viewProj uniform.
 // @group(1) = finished PMREM atlas (texture_2d<f32>) + sampler. The
@@ -86,46 +87,44 @@ fn irradianceConvolve_fs(in0: CubemapVsOut) -> @location(0) vec4<f32> {
   let up = normalize(cross(N, right));
 
   var irradiance = vec3<f32>(0.0);
-  var nrSamples: f32 = 0.0;
+  var sampleCount: f32 = 0.0;
 
-  var phi: f32 = 0.0;
-  while (phi < 2.0 * PI) {
-    var theta: f32 = 0.0;
-    while (theta < 0.5 * PI) {
-      let tangentSample = vec3<f32>(
-        sin(theta) * cos(phi),
-        sin(theta) * sin(phi),
-        cos(theta),
-      );
-      let sampleVec = tangentSample.x * right +
-                      tangentSample.y * up +
-                      tangentSample.z * N;
+  var azimuth: f32 = 0.0;
+  while (azimuth < 2.0 * PI) {
+    let cosAz = cos(azimuth);
+    let sinAz = sin(azimuth);
+    var polar: f32 = 0.0;
+    while (polar < 0.5 * PI) {
+      let sinPolar = sin(polar);
+      let cosPolar = cos(polar);
+      let localDir = vec3<f32>(sinPolar * cosAz, sinPolar * sinAz, cosPolar);
+      let worldDir = localDir.x * right + localDir.y * up + localDir.z * N;
 
-      let sampleColor = samplePmremLevel(
-        envPmrem, envSamplerS, sampleVec, IRRADIANCE_SOURCE_MIP,
+      let radiance = samplePmremLevel(
+        envPmrem, envSamplerS, worldDir, IRRADIANCE_SOURCE_MIP,
       );
       // A malformed direction or backend sample must not poison the whole
       // irradiance face. Skip only non-finite samples and keep the
       // normalization count in lockstep with the accumulated radiance.
-      let sampleWeight = cos(theta) * sin(theta);
+      let solidAngleCosWeight = cosPolar * sinPolar;
       if (
-        irradianceFiniteVec3(sampleVec) &&
-        irradianceFiniteVec3(sampleColor) &&
-        irradianceFiniteScalar(sampleWeight)
+        irradianceFiniteVec3(worldDir) &&
+        irradianceFiniteVec3(radiance) &&
+        irradianceFiniteScalar(solidAngleCosWeight)
       ) {
-        irradiance += sampleColor * sampleWeight;
-        nrSamples += 1.0;
+        irradiance += radiance * solidAngleCosWeight;
+        sampleCount += 1.0;
       }
-      theta += IRRADIANCE_SAMPLE_DELTA;
+      polar += IRRADIANCE_SAMPLE_DELTA;
     }
-    phi += IRRADIANCE_SAMPLE_DELTA;
+    azimuth += IRRADIANCE_SAMPLE_DELTA;
   }
 
-  // IRRADIANCE_PAYLOAD_E_OVER_PI: PI * the uniform theta/phi sample average
+  // IRRADIANCE_PAYLOAD_E_OVER_PI: PI * the uniform polar/azimuth sample average
   // produces the Lambert-normalized diffuse radiance E / PI. Runtime sampling
   // consumes this payload directly; applying another Lambert divide would
   // darken diffuse IBL by PI.
-  irradiance = PI * irradiance / max(nrSamples, 1.0);
+  irradiance = PI * irradiance / max(sampleCount, 1.0);
   return vec4<f32>(
     irradianceSanitizeScalar(irradiance.x),
     irradianceSanitizeScalar(irradiance.y),

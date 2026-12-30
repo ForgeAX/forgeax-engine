@@ -249,6 +249,38 @@ fn format_location(loc: &BooleanFullLocation) -> String {
     }
 }
 
+fn push_fatal_location(locs: &mut Vec<BooleanFullLocation>, loc: BooleanFullLocation) {
+    if locs.len() < BOOLEAN_MAX_LOCATIONS {
+        locs.push(loc);
+    } else if let Some(slot) = locs.iter_mut().rev().find(|l| l.reason == "unmapped-face") {
+        *slot = loc;
+    }
+}
+
+fn evaluate_partial_verdict(
+    locations: &mut Vec<BooleanFullLocation>,
+    has_fatal_defect: bool,
+    has_degenerate_face: bool,
+    unmapped_count: usize,
+    on_partial: BooleanOnPartial,
+    first_degenerate: Option<BooleanFullLocation>,
+) -> (&'static str, bool, bool) {
+    if let Some(loc) = first_degenerate {
+        if !locations.iter().any(|l| l.reason == "degenerate-face") {
+            push_fatal_location(locations, loc);
+        }
+    }
+    let status = if has_fatal_defect || unmapped_count > 0 || !locations.is_empty() {
+        "partial"
+    } else {
+        "ok"
+    };
+    let broken = has_fatal_defect;
+    let should_err = status == "partial" && (on_partial == BooleanOnPartial::Error || broken);
+    let _ = has_degenerate_face;
+    (status, broken, should_err)
+}
+
 fn format_locations(locs: &[BooleanFullLocation]) -> String {
     let parts: Vec<String> = locs.iter().map(format_location).collect();
     format!("[{}]", parts.join(","))
@@ -629,14 +661,30 @@ fn on_source_face(
         return false;
     }
     let normal = normalize(newell(&outline));
-    let origin = outline[0];
+    // Use the centroid (unbiased relative to vertex order) and check planarity at the
+    // nominal boolean tolerance when triangulated source geometry is available so slightly
+    // warped quads are validated against the exact triangles that boolean_job intersected.
+    let inv_n = 1.0 / (outline.len() as f64);
+    let origin = [
+        outline.iter().map(|p| p[0]).sum::<f64>() * inv_n,
+        outline.iter().map(|p| p[1]).sum::<f64>() * inv_n,
+        outline.iter().map(|p| p[2]).sum::<f64>() * inv_n,
+    ];
     let in_plane = |p: Vec3| dot(sub(p, origin), normal).abs() <= tolerance;
+    let planarity_tol = if source_triangles.is_some() {
+        tolerance * 0.1
+    } else {
+        tolerance
+    };
     let vertices: Vec<Vec3> = result
         .face_vertices(face)
         .into_iter()
         .map(|v| result.position(v))
         .collect();
-    if outline.iter().all(|&p| in_plane(p)) {
+    if outline
+        .iter()
+        .all(|&p| dot(sub(p, origin), normal).abs() <= planarity_tol)
+    {
         return vertices.iter().all(|&p| in_plane(p))
             && inside_face(source, source_face, interior_point(result, face), tolerance);
     }
@@ -2577,6 +2625,7 @@ pub fn boolean_op_full(
 
     // Face provenance verification & role/material/label/tag attribution.
     let mut mapped = 0usize;
+    let mut unmapped_count = 0usize;
     let mut total = 0usize;
     let mut cut_sources: BTreeSet<(usize, u8, i32)> = BTreeSet::new();
     let mut survivors: BTreeSet<(usize, u8, i32)> = BTreeSet::new();
@@ -2608,12 +2657,15 @@ pub fn boolean_op_full(
                 .and_then(|o| o.as_deref());
             if on_source_face(&next, f, src, s.face, src_tris, options.tolerance * 10.0) {
                 mapped += 1;
-            } else if locations.len() < BOOLEAN_MAX_LOCATIONS {
-                locations.push(BooleanFullLocation {
-                    reason: "unmapped-face",
-                    position: face_centroid(&next, f),
-                    detail_json: Some(format!("{{\"face\":{f}}}")),
-                });
+            } else {
+                unmapped_count += 1;
+                if locations.len() < BOOLEAN_MAX_LOCATIONS {
+                    locations.push(BooleanFullLocation {
+                        reason: "unmapped-face",
+                        position: face_centroid(&next, f),
+                        detail_json: Some(format!("{{\"face\":{f}}}")),
+                    });
+                }
             }
             let on_cut = next.face_halves(f).into_iter().any(|h| {
                 let twin = next.h_face[(h ^ 1) as usize];
@@ -2699,6 +2751,12 @@ pub fn boolean_op_full(
         hint: Some("move or resize the operand so it overlaps the target".to_string()),
     };
 
+    // Track fatal defects independently of the capped display `locations` buffer so
+    // non-fatal `unmapped-face` samples filling the 32-item cap can never relax failure checks.
+    let mut has_fatal_defect = raw_broken;
+    let mut has_degenerate_face = false;
+    let mut has_volume_violation = false;
+
     match op {
         BooleanJobOp::Difference => {
             if *roles.get("cutB").unwrap_or(&0) == 0 {
@@ -2707,30 +2765,40 @@ pub fn boolean_op_full(
                 ));
             }
             if outside(result_volume, volume_a - volume_b, volume_a) {
-                locations.push(BooleanFullLocation {
-                    reason: "volume",
-                    position: mesh_center(&next),
-                    detail_json: Some(format!(
-                        "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
-                        json_f64(result_volume),
-                        json_f64(volume_a),
-                        json_f64(volume_b),
-                    )),
-                });
+                has_fatal_defect = true;
+                has_volume_violation = true;
+                push_fatal_location(
+                    &mut locations,
+                    BooleanFullLocation {
+                        reason: "volume",
+                        position: mesh_center(&next),
+                        detail_json: Some(format!(
+                            "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
+                            json_f64(result_volume),
+                            json_f64(volume_a),
+                            json_f64(volume_b),
+                        )),
+                    },
+                );
             }
         }
         BooleanJobOp::Union => {
             if outside(result_volume, volume_a.max(volume_b), volume_a + volume_b) {
-                locations.push(BooleanFullLocation {
-                    reason: "volume",
-                    position: mesh_center(&next),
-                    detail_json: Some(format!(
-                        "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
-                        json_f64(result_volume),
-                        json_f64(volume_a),
-                        json_f64(volume_b),
-                    )),
-                });
+                has_fatal_defect = true;
+                has_volume_violation = true;
+                push_fatal_location(
+                    &mut locations,
+                    BooleanFullLocation {
+                        reason: "volume",
+                        position: mesh_center(&next),
+                        detail_json: Some(format!(
+                            "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
+                            json_f64(result_volume),
+                            json_f64(volume_a),
+                            json_f64(volume_b),
+                        )),
+                    },
+                );
             }
         }
         BooleanJobOp::Intersection => {
@@ -2738,16 +2806,21 @@ pub fn boolean_op_full(
                 return Err(make_no_effect("the operands overlap"));
             }
             if outside(result_volume, 0.0, volume_a.min(volume_b)) {
-                locations.push(BooleanFullLocation {
-                    reason: "volume",
-                    position: mesh_center(&next),
-                    detail_json: Some(format!(
-                        "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
-                        json_f64(result_volume),
-                        json_f64(volume_a),
-                        json_f64(volume_b),
-                    )),
-                });
+                has_fatal_defect = true;
+                has_volume_violation = true;
+                push_fatal_location(
+                    &mut locations,
+                    BooleanFullLocation {
+                        reason: "volume",
+                        position: mesh_center(&next),
+                        detail_json: Some(format!(
+                            "{{\"resultVolume\":{},\"volumeA\":{},\"volumeB\":{}}}",
+                            json_f64(result_volume),
+                            json_f64(volume_a),
+                            json_f64(volume_b),
+                        )),
+                    },
+                );
             }
         }
         BooleanJobOp::Split => {
@@ -2756,22 +2829,27 @@ pub fn boolean_op_full(
             }
             let sum = volumes[0] + volumes[1];
             if outside(sum, volume_a, volume_a) {
-                locations.push(BooleanFullLocation {
-                    reason: "volume",
-                    position: mesh_center(&next),
-                    detail_json: Some(format!(
-                        "{{\"volumes\":[{},{}],\"volumeA\":{}}}",
-                        json_f64(volumes[0]),
-                        json_f64(volumes[1]),
-                        json_f64(volume_a),
-                    )),
-                });
+                has_fatal_defect = true;
+                has_volume_violation = true;
+                push_fatal_location(
+                    &mut locations,
+                    BooleanFullLocation {
+                        reason: "volume",
+                        position: mesh_center(&next),
+                        detail_json: Some(format!(
+                            "{{\"volumes\":[{},{}],\"volumeA\":{}}}",
+                            json_f64(volumes[0]),
+                            json_f64(volumes[1]),
+                            json_f64(volume_a),
+                        )),
+                    },
+                );
             }
         }
     }
 
     // Locality guard: reject any result vertex outside operand bounds.
-    if !locations.iter().any(|l| l.reason == "volume") {
+    if !has_volume_violation {
         if let Some(stray) = stray_vertex(&next, &sources, op, STRAY_REACH) {
             return Err(FxemJobError {
                 code: "model-internal",
@@ -2786,43 +2864,62 @@ pub fn boolean_op_full(
         }
     }
 
-    // Record first open boundary edge if none was already logged.
-    if !locations.iter().any(|l| l.reason == "open-edge") {
-        for e in next.edges() {
-            if !next.is_boundary_edge(e) {
-                continue;
+    // Record first open boundary edge and set fatal flag even if display locations are full.
+    let has_open_boundary = next.edges().iter().any(|&e| next.is_boundary_edge(e));
+    if has_open_boundary {
+        has_fatal_defect = true;
+        if !locations.iter().any(|l| l.reason == "open-edge") {
+            for e in next.edges() {
+                if !next.is_boundary_edge(e) {
+                    continue;
+                }
+                let [p, q] = next.edge_vertices(e);
+                let pa = next.position(p);
+                let pb = next.position(q);
+                push_fatal_location(
+                    &mut locations,
+                    BooleanFullLocation {
+                        reason: "open-edge",
+                        position: [
+                            (pa[0] + pb[0]) * 0.5,
+                            (pa[1] + pb[1]) * 0.5,
+                            (pa[2] + pb[2]) * 0.5,
+                        ],
+                        detail_json: None,
+                    },
+                );
+                break;
             }
-            let [p, q] = next.edge_vertices(e);
-            let pa = next.position(p);
-            let pb = next.position(q);
-            locations.push(BooleanFullLocation {
-                reason: "open-edge",
-                position: [
-                    (pa[0] + pb[0]) * 0.5,
-                    (pa[1] + pb[1]) * 0.5,
-                    (pa[2] + pb[2]) * 0.5,
-                ],
-                detail_json: None,
-            });
-            break;
         }
     }
 
     // Reject any remaining face at or below the validator's degenerate-area floor
     // (tolerance^2) so finer-tolerance boolean attempts never return an invalid solid.
     let min_face_area = options.tolerance * options.tolerance;
+    let mut degenerate_count = 0usize;
+    let mut first_degenerate: Option<BooleanFullLocation> = None;
     for piece in &pieces {
         for &f in &piece.faces {
             let area = face_area(&next, f);
             if area <= min_face_area {
-                if locations.len() < BOOLEAN_MAX_LOCATIONS {
-                    locations.push(BooleanFullLocation {
-                        reason: "degenerate-face",
-                        position: face_centroid(&next, f),
-                        detail_json: Some(format!("{{\"face\":{f},\"area\":{}}}", json_f64(area))),
-                    });
+                has_fatal_defect = true;
+                has_degenerate_face = true;
+                degenerate_count += 1;
+                let loc = BooleanFullLocation {
+                    reason: "degenerate-face",
+                    position: face_centroid(&next, f),
+                    detail_json: Some(format!(
+                        "{{\"face\":{f},\"area\":{},\"threshold\":{}}}",
+                        json_f64(area),
+                        json_f64(min_face_area)
+                    )),
+                };
+                if first_degenerate.is_none() {
+                    first_degenerate = Some(loc.clone());
                 }
-                raw_broken = true;
+                if locations.len() < BOOLEAN_MAX_LOCATIONS {
+                    locations.push(loc);
+                }
             }
         }
     }
@@ -2838,14 +2935,19 @@ pub fn boolean_op_full(
     metrics.insert("slivers".to_string(), collapsed_slivers as f64);
     metrics.insert("provenanceMapped".to_string(), mapped as f64);
     metrics.insert("provenanceFaces".to_string(), total as f64);
+    metrics.insert("unmappedFaces".to_string(), unmapped_count as f64);
+    metrics.insert("degenerateFaces".to_string(), degenerate_count as f64);
 
-    let status = if raw_broken || !locations.is_empty() {
-        "partial"
-    } else {
-        "ok"
-    };
+    let (status, broken, should_err) = evaluate_partial_verdict(
+        &mut locations,
+        has_fatal_defect,
+        has_degenerate_face,
+        unmapped_count,
+        options.on_partial,
+        first_degenerate,
+    );
     let summary_json = format!(
-        "{{\"operation\":{},\"status\":{},\"backend\":\"ts\",\"quality\":\"baseline\",\"metrics\":{}}}",
+        "{{\"operation\":{},\"status\":{},\"backend\":\"ts\",\"executionBackend\":\"rust\",\"quality\":\"baseline\",\"metrics\":{}}}",
         json_escape(op_str),
         json_escape(status),
         format_f64_map(&metrics),
@@ -2858,33 +2960,38 @@ pub fn boolean_op_full(
             .cloned()
             .collect();
         let detail_json = format!(
-            "{{\"operation\":{},\"status\":{},\"backend\":\"ts\",\"quality\":\"baseline\",\"metrics\":{},\"locations\":{}}}",
+            "{{\"operation\":{},\"status\":{},\"backend\":\"ts\",\"executionBackend\":\"rust\",\"quality\":\"baseline\",\"metrics\":{},\"locations\":{}}}",
             json_escape(op_str),
             json_escape(status),
             format_f64_map(&metrics),
             format_locations(&capped),
         );
-        let broken = locations.is_empty()
-            || locations.iter().any(|l| l.reason != "unmapped-face")
-            || next.edges().iter().any(|&e| next.is_boundary_edge(e));
-        if options.on_partial == BooleanOnPartial::Error || broken {
+        if should_err {
+            let message = if has_degenerate_face {
+                format!(
+                    "the {op_str} result is a closed manifold without degenerate faces (area <= tolerance^2) within the operands' volume bounds"
+                )
+            } else if broken {
+                format!(
+                    "the {op_str} result is a closed manifold within the operands' volume bounds"
+                )
+            } else {
+                format!(
+                    "the {op_str} result is a closed manifold whose faces all map to their sources"
+                )
+            };
+            let hint = if has_degenerate_face {
+                "inspect detail.locations (degenerate-face entries carry face, area, and threshold = tolerance^2), which onPartial: 'accept' does not keep; adjust operand alignment or tolerance"
+            } else if broken {
+                "inspect detail.locations; the result is open, non-manifold, degenerate or outside the volume bounds, which onPartial: 'accept' does not keep; adjust the operands (coplanar or touching geometry is the usual cause)"
+            } else {
+                "inspect detail.locations; adjust the operands (coplanar or touching geometry is the usual cause), or pass onPartial: 'accept' to keep the partial result"
+            };
             return Err(FxemJobError {
                 code: "model-partial",
-                message: if broken {
-                    format!(
-                        "the {op_str} result is a closed manifold within the operands' volume bounds"
-                    )
-                } else {
-                    format!(
-                        "the {op_str} result is a closed manifold whose faces all map to their sources"
-                    )
-                },
+                message,
                 detail_json,
-                hint: Some(if broken {
-                    "inspect detail.locations; the result is open, non-manifold or outside the volume bounds, which onPartial: 'accept' does not keep; adjust the operands (coplanar or touching geometry is the usual cause)".to_string()
-                } else {
-                    "inspect detail.locations; adjust the operands (coplanar or touching geometry is the usual cause), or pass onPartial: 'accept' to keep the partial result".to_string()
-                }),
+                hint: Some(hint.to_string()),
             });
         }
         diagnostics.push(BooleanDiagnostic {
@@ -2927,7 +3034,7 @@ pub fn boolean_op_full(
 
     diagnostics.push(BooleanDiagnostic {
         severity: "info",
-        message: format!("{op_str} ran on the ts backend (baseline)"),
+        message: format!("{op_str} ran on the rust backend (ts baseline policy)"),
         detail_json: summary_json,
     });
 
@@ -3156,876 +3263,5 @@ pub fn boolean_op_full_json(
 // ---- Unit Tests ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mesh::geom::{is_closed, volume_about};
-    use crate::ops::cleanup::{mark_float, mark_part_role};
-    use crate::ops::primitives::{append_box, append_cylinder, mark_edge_flags, tag_faces};
-    use crate::ops::wave2::flip_faces;
-
-    fn make_box(size: Vec3, center: Vec3) -> EditMesh {
-        let mut m = EditMesh::new();
-        append_box(
-            &mut m,
-            size,
-            [1, 1, 1],
-            center,
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        m
-    }
-
-    fn make_box_with_role(size: Vec3, center: Vec3, role: PartRole) -> EditMesh {
-        let mut m = make_box(size, center);
-        let faces = m.faces();
-        mark_part_role(&mut m, &faces, role);
-        m
-    }
-
-    fn make_hollow(outer: f64, inner: f64) -> EditMesh {
-        let mut m = EditMesh::new();
-        append_box(
-            &mut m,
-            [outer, outer, outer],
-            [1, 1, 1],
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let before = m.face_count();
-        append_box(
-            &mut m,
-            [inner, inner, inner],
-            [1, 1, 1],
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let inner_faces: Vec<i32> = m.faces().into_iter().skip(before).collect();
-        flip_faces(&mut m, &inner_faces).unwrap();
-        m
-    }
-
-    fn mesh_vol(m: &EditMesh) -> f64 {
-        volume_about(m, [0.0, 0.0, 0.0])
-    }
-
-    #[test]
-    fn extract_faces_preserves_attributes_corners_and_edge_flags() {
-        let mut src = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let lbl = src.name_index_label("plate");
-        let role = src.name_index_role("body");
-        let mat = src.name_index_material("steel");
-        let tag = src.tag_index("top", true);
-        let f0 = src.faces()[0];
-        src.f_label[f0 as usize] = lbl;
-        src.f_role[f0 as usize] = role;
-        src.f_material[f0 as usize] = mat;
-        src.f_flags[f0 as usize] = FACE_FLOAT;
-        src.add_tag(f0, tag);
-        for (i, h) in src.face_halves(f0).into_iter().enumerate() {
-            src.set_corner(CornerChannelKind::Uv0, h, &[i as f32 * 0.25, 0.5]);
-            mark_edge_flags(&mut src, &[h >> 1], EDGE_SHARP, true);
-        }
-
-        let extracted = extract_faces_mesh(&src, &[f0 as u32]);
-        assert_eq!(extracted.face_count(), 1);
-        assert_eq!(extracted.vertex_count(), 4);
-        let g = extracted.faces()[0];
-        assert_eq!(
-            extracted.label_names[extracted.f_label[g as usize] as usize],
-            "plate"
-        );
-        assert_eq!(
-            extracted.role_names[extracted.f_role[g as usize] as usize],
-            "body"
-        );
-        assert_eq!(
-            extracted.material_names[extracted.f_material[g as usize] as usize],
-            "steel"
-        );
-        assert_eq!(extracted.f_flags[g as usize], FACE_FLOAT);
-        assert!(extracted.has_tag(g, extracted.find_tag_index("top")));
-        for (i, h) in extracted.face_halves(g).into_iter().enumerate() {
-            let uv = extracted.corner(CornerChannelKind::Uv0, h).unwrap();
-            assert!((uv[0] - i as f32 * 0.25).abs() < 1e-6);
-            assert!((uv[1] - 0.5).abs() < 1e-6);
-            assert_ne!(extracted.e_flags[(h >> 1) as usize] & EDGE_SHARP, 0);
-        }
-    }
-
-    #[test]
-    fn difference_drills_through_holes_and_cuts_face_holes_into_ngons() {
-        let mut plate = EditMesh::new();
-        let plate_lbl = plate.name_index_label("plate");
-        let plate_tag = plate.tag_index("plate", true);
-        append_box(
-            &mut plate,
-            [0.4, 0.02, 0.25],
-            [1, 1, 1],
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: plate_lbl,
-                material: 0,
-                tag: plate_tag,
-            },
-        )
-        .unwrap();
-
-        let mut drills = EditMesh::new();
-        let tool_tag = drills.tag_index("drill-tool", true);
-        for i in 0..3 {
-            append_cylinder(
-                &mut drills,
-                0.01,
-                0.01,
-                0.05,
-                16,
-                1,
-                false,
-                [-0.15 + (i as f64) * 0.1, 0.0, 0.06],
-                Attribution {
-                    label: 0,
-                    material: 0,
-                    tag: tool_tag,
-                },
-            )
-            .unwrap();
-        }
-
-        let opts = BooleanFullOptions {
-            label: Some("drill".to_string()),
-            tag: Some("holes".to_string()),
-            material: Some("bore".to_string()),
-            ..Default::default()
-        };
-        let report =
-            boolean_op_full(&mut plate, Some(&drills), BooleanJobOp::Difference, &opts).unwrap();
-        assert_eq!(report.status, "ok");
-        assert!(is_closed(&plate));
-        assert_eq!(report.boundary_edges, 0);
-        assert_eq!(report.roles.get("cutB").copied(), Some(48));
-
-        let prism_vol =
-            (16.0 / 2.0) * 0.01 * 0.01 * (2.0 * std::f64::consts::PI / 16.0).sin() * 0.02;
-        let expected_vol = 0.4 * 0.02 * 0.25 - 3.0 * prism_vol;
-        assert!((mesh_vol(&plate) - expected_vol).abs() < 1e-9);
-
-        // Top and bottom split cleanly through the hole row -> 8 plate faces total.
-        let p_idx = plate.label_names.iter().position(|s| s == "plate").unwrap() as i32;
-        let plate_face_count = plate
-            .faces()
-            .into_iter()
-            .filter(|&f| plate.f_label[f as usize] == p_idx)
-            .count();
-        assert_eq!(plate_face_count, 8);
-
-        let mat_idx = plate
-            .material_names
-            .iter()
-            .position(|s| s == "bore")
-            .unwrap() as i32;
-        let bore_count = plate
-            .faces()
-            .into_iter()
-            .filter(|&f| plate.f_material[f as usize] == mat_idx)
-            .count();
-        assert_eq!(bore_count, 48);
-    }
-
-    #[test]
-    fn union_intersection_and_split_match_analytic_volumes() {
-        let block = make_box([0.1, 0.1, 0.1], [0.2, 0.01, 0.125]);
-        let overlap = 0.05 * 0.02 * 0.05;
-
-        let mut u = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let ru = boolean_op_full(
-            &mut u,
-            Some(&block),
-            BooleanJobOp::Union,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(ru.status, "ok");
-        assert!(is_closed(&u));
-        assert!((mesh_vol(&u) - (0.002 + 0.001 - overlap)).abs() < 1e-9);
-
-        let mut inter = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let ri = boolean_op_full(
-            &mut inter,
-            Some(&block),
-            BooleanJobOp::Intersection,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(ri.status, "ok");
-        assert!(is_closed(&inter));
-        assert!((mesh_vol(&inter) - overlap).abs() < 1e-9);
-
-        let mut sp = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let opts = BooleanFullOptions {
-            label: Some("cut".to_string()),
-            ..Default::default()
-        };
-        let rs = boolean_op_full(&mut sp, Some(&block), BooleanJobOp::Split, &opts).unwrap();
-        assert_eq!(rs.status, "ok");
-        assert!(is_closed(&sp));
-        assert!((mesh_vol(&sp) - 0.002).abs() < 1e-9);
-        assert_eq!(rs.roles.get("piece").copied(), Some(6));
-    }
-
-    #[test]
-    fn handles_freelist_face_holes_on_target_and_operand() {
-        // Create meshes with deleted faces (free-list holes where face_high_water != face_count)
-        let mut target = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let before_t = target.face_count();
-        append_box(
-            &mut target,
-            [0.2, 0.2, 0.2],
-            [1, 1, 1],
-            [5.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        for f in target.faces().into_iter().skip(before_t) {
-            target.remove_face(f);
-        }
-        assert!(target.face_high_water as usize > target.face_count());
-
-        let mut operand = make_box([0.5, 0.5, 0.5], [0.25, 0.0, 0.0]);
-        let before_o = operand.face_count();
-        append_box(
-            &mut operand,
-            [0.2, 0.2, 0.2],
-            [1, 1, 1],
-            [-5.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        for f in operand.faces().into_iter().skip(before_o) {
-            operand.remove_face(f);
-        }
-        assert!(operand.face_high_water as usize > operand.face_count());
-
-        let r = boolean_op_full(
-            &mut target,
-            Some(&operand),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        assert!(is_closed(&target));
-        assert!((mesh_vol(&target) - (1.0 - 0.5 * 0.5 * 0.5)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn details_omit_float_and_weld_match_part_role_contract() {
-        // Omit detail operand
-        let mut host = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let bolt = make_box_with_role([0.2, 0.2, 0.2], [0.5, 0.5, 0.0], PartRole::Detail);
-        let omit_opts = BooleanFullOptions {
-            details: BooleanDetailsMode::Omit,
-            ..Default::default()
-        };
-        let r_omit =
-            boolean_op_full(&mut host, Some(&bolt), BooleanJobOp::Union, &omit_opts).unwrap();
-        assert_eq!(r_omit.roles.get("omitted").copied(), Some(6));
-        assert_eq!(host.face_count(), 6);
-        assert!(r_omit
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("omits a detail operand")));
-
-        // Float detail operand with material and verify passengers survive later booleans
-        let float_opts = BooleanFullOptions {
-            details: BooleanDetailsMode::Float,
-            label: Some("bolt".to_string()),
-            material: Some("steel".to_string()),
-            ..Default::default()
-        };
-        let r_float =
-            boolean_op_full(&mut host, Some(&bolt), BooleanJobOp::Union, &float_opts).unwrap();
-        assert_eq!(r_float.roles.get("float").copied(), Some(6));
-        assert_eq!(host.face_count(), 12);
-        assert_eq!(floating_faces(&host).len(), 6);
-
-        // Cut right through the floated bolt: bolt stays untouched!
-        let cutter = make_box([0.3, 0.3, 0.3], [0.5, 0.5, 0.0]);
-        let r_cut = boolean_op_full(
-            &mut host,
-            Some(&cutter),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r_cut.status, "ok");
-        assert_eq!(floating_faces(&host).len(), 6);
-
-        // Union with an operand that carries floating faces carries them along too
-        let mut arm = make_box([0.5, 0.5, 0.5], [0.0, 1.0, 0.0]);
-        let arm_bolt = make_box_with_role([0.1, 0.1, 0.1], [0.0, 1.25, 0.0], PartRole::Detail);
-        boolean_op_full(
-            &mut arm,
-            Some(&arm_bolt),
-            BooleanJobOp::Union,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Float,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(floating_faces(&arm).len(), 6);
-        boolean_op_full(
-            &mut host,
-            Some(&arm),
-            BooleanJobOp::Union,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(floating_faces(&host).len(), 12);
-
-        // Difference drops operand's floating faces
-        let mut diff_tool = make_box([0.2, 0.2, 0.2], [-0.5, 0.0, 0.0]);
-        let dt_bolt = make_box_with_role([0.05, 0.05, 0.05], [-0.5, 0.0, 0.2], PartRole::Detail);
-        boolean_op_full(
-            &mut diff_tool,
-            Some(&dt_bolt),
-            BooleanJobOp::Union,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Float,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        boolean_op_full(
-            &mut host,
-            Some(&diff_tool),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(floating_faces(&host).len(), 12);
-
-        // Floating-only target fails with model-precondition and markFloat hint
-        let mut only_float = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let all_f = only_float.faces();
-        mark_float(&mut only_float, &all_f, true);
-        let err = boolean_op_full(
-            &mut only_float,
-            Some(&make_box([0.5, 0.5, 0.5], [0.2, 0.0, 0.0])),
-            BooleanJobOp::Union,
-            &Default::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "model-precondition");
-        assert!(err.hint.as_deref().unwrap_or("").contains("markFloat"));
-    }
-
-    #[test]
-    fn union_with_covered_and_partial_cavities_and_cavity_faults() {
-        // Fully covered cavity is dropped during union -> solid cube of volume 1.0
-        for size in [0.8, 0.5, 0.999] {
-            let mut target = make_box([size, size, size], [0.0, 0.0, 0.0]);
-            let tool = make_hollow(1.0, 0.5);
-            let r = boolean_op_full(
-                &mut target,
-                Some(&tool),
-                BooleanJobOp::Union,
-                &Default::default(),
-            )
-            .unwrap();
-            assert_eq!(r.status, "ok");
-            assert!(is_closed(&target));
-            assert!((mesh_vol(&target) - 1.0).abs() < 1e-6);
-        }
-
-        // Partially covered cavity keeps the uncovered void
-        let mut small = make_box([0.3, 0.3, 0.3], [0.0, 0.0, 0.0]);
-        let tool = make_hollow(1.0, 0.5);
-        let r = boolean_op_full(
-            &mut small,
-            Some(&tool),
-            BooleanJobOp::Union,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        assert!((mesh_vol(&small) - (0.875 + 0.027)).abs() < 1e-6);
-
-        // Orphan cavity rejected with model-precondition
-        let mut bad_tool = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let before = bad_tool.face_count();
-        append_box(
-            &mut bad_tool,
-            [0.5, 0.5, 0.5],
-            [1, 1, 1],
-            [2.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let orphan_faces: Vec<i32> = bad_tool.faces().into_iter().skip(before).collect();
-        flip_faces(&mut bad_tool, &orphan_faces).unwrap();
-
-        let mut host = make_box([4.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
-        let err = boolean_op_full(
-            &mut host,
-            Some(&bad_tool),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "model-precondition");
-        assert!(err.detail_json.contains("\"fault\":\"orphan\""));
-        // Target untouched on failure
-        assert!((mesh_vol(&host) - 4.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn face_selector_subset_operand_subtracts_within_single_mesh() {
-        let mut m = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let before = m.face_count();
-        let tool_tag = m.tag_index("tool", true);
-        append_cylinder(
-            &mut m,
-            0.02,
-            0.02,
-            0.1,
-            12,
-            1,
-            false,
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: tool_tag,
-            },
-        )
-        .unwrap();
-        let tool_faces: Vec<u32> = m
-            .faces()
-            .into_iter()
-            .skip(before)
-            .map(|f| f as u32)
-            .collect();
-        let opts = BooleanFullOptions {
-            label: Some("bore".to_string()),
-            operand_faces: Some(tool_faces),
-            ..Default::default()
-        };
-        let r = boolean_op_full(&mut m, None, BooleanJobOp::Difference, &opts).unwrap();
-        assert_eq!(r.status, "ok");
-        assert!(is_closed(&m));
-        let prism_vol =
-            (12.0 / 2.0) * 0.02 * 0.02 * (2.0 * std::f64::consts::PI / 12.0).sin() * 0.02;
-        assert!((mesh_vol(&m) - (0.002 - prism_vol)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn uv_barycentric_mapping_and_unset_channel_warning() {
-        let mut target = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        for f in target.faces() {
-            for h in target.face_halves(f) {
-                let p = target.position(target.h_vert[h as usize]);
-                target.set_corner(
-                    CornerChannelKind::Uv0,
-                    h,
-                    &[(p[0] * 10.0) as f32, (p[2] * 10.0) as f32],
-                );
-            }
-        }
-        let mut tool = EditMesh::new();
-        append_cylinder(
-            &mut tool,
-            0.01,
-            0.01,
-            0.05,
-            16,
-            1,
-            false,
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let r = boolean_op_full(
-            &mut target,
-            Some(&tool),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        assert_eq!(r.unset_channels, vec!["uv0".to_string()]);
-        assert!(r
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == "warn" && d.message.contains("uv0")));
-    }
-
-    #[test]
-    fn json_entrypoint_handles_options_and_errors() {
-        let mut a = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let b = make_box([0.5, 0.5, 0.5], [0.0, 0.0, 0.0]);
-        let json = boolean_op_full_json(
-            &mut a,
-            Some(&b),
-            r#"{"operation":"union","translate":[0.5,0,0],"label":"add","tolerance":1e-5}"#,
-        )
-        .unwrap();
-        assert!(json.contains("\"status\":\"ok\""));
-        assert!(json.contains("\"names\":{"));
-        assert!(is_closed(&a));
-        // Volume = 1.0 + 0.125 - (0.25 * 0.5 * 0.5) = 1.0625
-        assert!((mesh_vol(&a) - 1.0625).abs() < 1e-6);
-
-        // Invalid details mode rejected cleanly
-        let mut c = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let err = boolean_op_full_json(
-            &mut c,
-            Some(&b),
-            r#"{"operation":"union","details":"FLOAT","tolerance":1e-5}"#,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, "model-invalid-argument");
-        assert_eq!(err.message, "details is 'weld', 'float' or 'omit'");
-        let _ = tag_faces;
-    }
-
-    #[test]
-    fn pinched_hole_region_splits_into_clean_strips() {
-        let mut m = make_box([1.0, 0.2, 1.0], [0.0, 0.0, 0.0]);
-        let mut tool = make_box([0.2, 0.4, 0.2], [-0.2, 0.1, 0.0]);
-        append_cylinder(
-            &mut tool,
-            0.2,
-            0.2,
-            0.4,
-            4,
-            1,
-            false,
-            [0.3, 0.1, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let before = mesh_vol(&m);
-        let r = boolean_op_full(
-            &mut m,
-            Some(&tool),
-            BooleanJobOp::Difference,
-            &BooleanFullOptions {
-                label: Some("cut".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        assert!(is_closed(&m));
-        assert!((before - mesh_vol(&m) - (0.2 * 0.2 * 0.2 + 2.0 * 0.2 * 0.2 * 0.2)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn details_edge_cases_and_all_floating_operand_union() {
-        // Difference treats details: 'float' as weld (cuts normally)
-        let mut cut = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let detail_cutter = make_box_with_role([0.3, 0.3, 0.3], [0.5, 0.0, 0.0], PartRole::Detail);
-        let r = boolean_op_full(
-            &mut cut,
-            Some(&detail_cutter),
-            BooleanJobOp::Difference,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Float,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        assert!(floating_faces(&cut).is_empty());
-        assert!((mesh_vol(&cut) - (1.0 - 0.15 * 0.3 * 0.3)).abs() < 1e-9);
-
-        // Detail-on-detail union welds even with details: 'float'
-        let mut grip = make_box_with_role([0.4, 0.4, 0.4], [0.0, 0.0, 0.0], PartRole::Detail);
-        let knob = make_box_with_role([0.2, 0.2, 0.2], [0.2, 0.2, 0.0], PartRole::Detail);
-        let rg = boolean_op_full(
-            &mut grip,
-            Some(&knob),
-            BooleanJobOp::Union,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Float,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(rg.status, "ok");
-        assert!(floating_faces(&grip).is_empty());
-
-        // details != weld rejected on intersection and on FaceSelector operand
-        let mut a = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let e1 = boolean_op_full(
-            &mut a,
-            Some(&detail_cutter),
-            BooleanJobOp::Intersection,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Omit,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(e1.code, "model-invalid-argument");
-
-        let e2 = boolean_op_full(
-            &mut a,
-            None,
-            BooleanJobOp::Union,
-            &BooleanFullOptions {
-                details: BooleanDetailsMode::Float,
-                operand_faces: Some(vec![0, 1, 2]),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(e2.code, "model-invalid-argument");
-        assert!(e2.hint.as_deref().unwrap_or("").contains("markRole"));
-
-        // All-floating operand rides along untouched on union, fails on difference
-        let mut all_float_op = make_box([0.2, 0.2, 0.2], [2.0, 0.0, 0.0]);
-        let f_all = all_float_op.faces();
-        mark_float(&mut all_float_op, &f_all, true);
-        let mut host = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let r_ride = boolean_op_full(
-            &mut host,
-            Some(&all_float_op),
-            BooleanJobOp::Union,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r_ride.roles.get("float").copied(), Some(6));
-        assert_eq!(floating_faces(&host).len(), 6);
-
-        let e_diff = boolean_op_full(
-            &mut host,
-            Some(&all_float_op),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap_err();
-        assert_eq!(e_diff.code, "model-precondition");
-        assert!(e_diff.detail_json.contains("\"operand\":\"operand\""));
-    }
-
-    #[test]
-    fn error_contracts_degenerate_no_effect_partial_budget_and_overlap() {
-        // 1. Degenerate: operand covers entire target on difference & split
-        let mut t1 = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let big = make_box([2.0, 2.0, 2.0], [0.0, 0.0, 0.0]);
-        assert_eq!(
-            boolean_op_full(
-                &mut t1,
-                Some(&big),
-                BooleanJobOp::Difference,
-                &Default::default()
-            )
-            .unwrap_err()
-            .code,
-            "model-degenerate"
-        );
-        assert_eq!(
-            boolean_op_full(
-                &mut t1,
-                Some(&big),
-                BooleanJobOp::Split,
-                &Default::default()
-            )
-            .unwrap_err()
-            .code,
-            "model-degenerate"
-        );
-
-        // 2. No-effect: disjoint operand on difference, intersection, split
-        let far = make_box([0.2, 0.2, 0.2], [5.0, 0.0, 0.0]);
-        for op in [
-            BooleanJobOp::Difference,
-            BooleanJobOp::Intersection,
-            BooleanJobOp::Split,
-        ] {
-            let err = boolean_op_full(&mut t1, Some(&far), op, &Default::default()).unwrap_err();
-            assert_eq!(err.code, "model-op-no-effect");
-        }
-
-        // 3. Partial non-manifold (edge-touching boxes) rejected even under onPartial: Accept
-        let mut edge_a = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        let edge_b = make_box([1.0, 1.0, 1.0], [1.0, 1.0, 0.0]);
-        let err_partial = boolean_op_full(
-            &mut edge_a,
-            Some(&edge_b),
-            BooleanJobOp::Union,
-            &BooleanFullOptions {
-                on_partial: BooleanOnPartial::Accept,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_partial.code, "model-partial");
-        assert!(err_partial.detail_json.contains("open-edge"));
-        assert_eq!(edge_a.face_count(), 6);
-
-        // 4. Work budget exceeded
-        let mut plate = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let mut drills = EditMesh::new();
-        for i in 0..2 {
-            append_cylinder(
-                &mut drills,
-                0.01,
-                0.01,
-                0.05,
-                16,
-                1,
-                false,
-                [-0.1 + (i as f64) * 0.2, 0.0, 0.0],
-                Attribution {
-                    label: 0,
-                    material: 0,
-                    tag: -1,
-                },
-            )
-            .unwrap();
-        }
-        let err_budget = boolean_op_full(
-            &mut plate,
-            Some(&drills),
-            BooleanJobOp::Difference,
-            &BooleanFullOptions {
-                work_budget: 50.0,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err_budget.code, "model-work-budget");
-        assert!(err_budget.hint.as_deref().unwrap_or("").contains("native"));
-
-        // 5. Overlapping target components rejected
-        let mut overlap_target = make_box([1.0, 1.0, 1.0], [0.0, 0.0, 0.0]);
-        append_box(
-            &mut overlap_target,
-            [1.0, 1.0, 1.0],
-            [1, 1, 1],
-            [0.5, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let err_ov = boolean_op_full(
-            &mut overlap_target,
-            Some(&make_box([0.2, 0.2, 2.0], [0.25, 0.0, 0.0])),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err_ov.code, "model-precondition");
-        assert!(err_ov.message.contains("target components do not overlap"));
-
-        // 6. Invalid translate and negative slivers rejected
-        assert_eq!(
-            boolean_op_full(
-                &mut t1,
-                Some(&far),
-                BooleanJobOp::Union,
-                &BooleanFullOptions {
-                    translate: Some([f64::NAN, 0.0, 0.0]),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-            .code,
-            "model-invalid-argument"
-        );
-        assert_eq!(
-            boolean_op_full(
-                &mut t1,
-                Some(&far),
-                BooleanJobOp::Union,
-                &BooleanFullOptions {
-                    slivers: Some(-0.01),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-            .code,
-            "model-invalid-argument"
-        );
-    }
-
-    #[test]
-    fn sharp_cut_curve_and_target_edge_intent_preserved() {
-        let mut plate = make_box([0.4, 0.02, 0.25], [0.0, 0.0, 0.0]);
-        let all_edges = plate.edges();
-        mark_edge_flags(&mut plate, &all_edges, EDGE_SHARP, true);
-        let mut drill = EditMesh::new();
-        append_cylinder(
-            &mut drill,
-            0.01,
-            0.01,
-            0.05,
-            16,
-            1,
-            false,
-            [0.0, 0.0, 0.0],
-            Attribution {
-                label: 0,
-                material: 0,
-                tag: -1,
-            },
-        )
-        .unwrap();
-        let r = boolean_op_full(
-            &mut plate,
-            Some(&drill),
-            BooleanJobOp::Difference,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(r.status, "ok");
-        let sharp_count = plate
-            .edges()
-            .into_iter()
-            .filter(|&e| (plate.e_flags[e as usize] & EDGE_SHARP) != 0)
-            .count();
-        // 12 box edges + 4 splits where hole cut lines meet outer rim + 2 * 16 hole rims = 48
-        assert_eq!(sharp_count, 12 + 4 + 32);
-    }
-}
+#[path = "boolean_full_tests.rs"]
+mod tests;

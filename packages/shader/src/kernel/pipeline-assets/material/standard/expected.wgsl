@@ -1,1 +1,1 @@
-@location(__FX_TPL_0__) provided in vertex buffers
+@location(KERNEL_VERTEX_LOCATION) provided in vertex buffers

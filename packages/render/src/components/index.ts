@@ -65,7 +65,6 @@ const cvec4 = (x: number, y: number, z: number, w: number) =>
   ({ type: 'array<f32, 4>', default: new Float32Array([x, y, z, w]) }) as const;
 
 export const Atmosphere = defineComponent('Atmosphere', {
-  backgroundOnly: cbool(false),
   planetRadius: cf32(6_360_000),
   atmosphereHeight: cf32(60_000),
   rayleighScattering: cvec3(5.802e-6, 13.558e-6, 33.1e-6),
@@ -80,7 +79,6 @@ export const Atmosphere = defineComponent('Atmosphere', {
   groundAlbedo: cvec3(0.4, 0.4, 0.4),
   multipleScattering: cf32(1),
   transmittanceMinLightElevationDegrees: cf32(-90),
-  sunAngularRadius: cf32(0.004675),
   skyLuminanceFactor: cvec3(1, 1, 1),
   heightFogContribution: cf32(1),
   skyViewSampleCountMin: cf32(4),
@@ -167,10 +165,6 @@ export const DirectionalLight = defineComponent('DirectionalLight', {
   cascadeCount: cf32(3),
   splitLambda: cf32(0.5),
   cascadeBlend: cf32(0.2),
-  shadowMapAspect: cf32(1),
-  shadowCasterChannels: { type: 'f64', default: 0xffffffff },
-  shadowAutoUpdate: cbool(true),
-  shadowRevision: { type: 'f64', default: 0 },
   mapSize: cf32(2048),
   depthBias: cf32(0.00001),
   normalBias: cf32(0),
@@ -180,12 +174,8 @@ export const DirectionalLight = defineComponent('DirectionalLight', {
     default: DirectionalShadowFilterChoice.auto,
     labels: DirectionalShadowFilterChoice,
   },
-  shadowAngularRadius: cf32(0.00465),
   maxPenumbraTexels: cf32(32),
-  shadowProjection: { type: 'enum', labels: { cascaded: 0, matrix: 1 }, default: 0 },
-  shadowViewProjection: { type: 'array<f32, 16>' },
   shadowBiasMode: { type: 'enum', labels: { receiverPlane: 0, constant: 1 }, default: 0 },
-  shadowRadius: cf32(1),
   shadowIntensity: cf32(1),
   staggerCascades: cbool(false),
   staticShadowCache: cbool(false),
@@ -209,10 +199,10 @@ export const Fog = defineComponent('Fog', {
   mode: { type: 'enum', default: FogModeValue.exp, labels: FogModeValue },
   near: cf32(0),
   far: cf32(100),
+  startDistance: cf32(0),
   /** Zero disables the distance cut. */
   cutoffDistance: cf32(0),
-  skyOpacity: cf32(1),
-  sunScatter: cf32(0),
+  directionalInscatteringLuminance: cvec3(0, 0, 0),
   directionalInscatteringExponent: cf32(4),
   directionalInscatteringStartDistance: cf32(100),
 });
@@ -302,9 +292,9 @@ export const PlanarReflection = defineComponent('PlanarReflection', {
   normal: cvec3(0, 1, 0),
   distance: cf32(0),
   clipBias: cf32(0.001),
-  // UE 5.9 UPlanarReflectionComponent::NormalDistortionStrength = 500 cm (5.0 m).
+  // UPlanarReflectionComponent:NormalDistortionStrength = 500 cm (5.0 m).
   distortion: cf32(5.0),
-  // UE 5.9 UPlanarReflectionComponent::PrefilterRoughness = 0.01, PrefilterRoughnessDistance = 10000 cm (100 m).
+  // UPlanarReflectionComponent:PrefilterRoughness = 0.01, PrefilterRoughnessDistance = 10000 cm (100 m).
   prefilterRoughness: cf32(0.01),
   prefilterRoughnessDistance: cf32(100),
   distanceFadeStartM: cf32(0.6),
@@ -435,9 +425,12 @@ export const Skylight = defineComponent('Skylight', {
   cloudAmbientOcclusionApertureScale: cf32(0.05),
   equirect: { type: 'asset<equirect>', simulationTransient: true },
   generatedEquirect: { type: 'asset<gpu-texture>', simulationTransient: true },
+  /** Per-face cubemap resolution (default 128; power-of-2 clamped to 64..512; 0 maps to 128). */
+  cubemapResolution: cu32(128),
   color: cvec3(1, 1, 1),
   intensity: cf32(1.0),
-  rotation: cvec4(0, 0, 0, 1),
+  /** Yaw rotation in degrees applied around the vertical axis for a specified environment map. */
+  sourceCubemapAngle: cf32(0),
 });
 export const SortKey = defineComponent('SortKey', { value: cf32(0) });
 export const SpotLight = defineComponent('SpotLight', {

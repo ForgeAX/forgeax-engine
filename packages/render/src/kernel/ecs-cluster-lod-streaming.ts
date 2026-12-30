@@ -44,7 +44,7 @@ import {
   type ClusterLodStreamingResidencyDiagnostics,
   ClusterLodStreamingResidencyManager,
   type ClusterLodStreamingSlotRecord,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/feature-cluster-lod';
 import { type AssetHandle, err, type MeshAsset, ok, type Submesh } from '@forgeax/engine-types';
 import { buildKernelVerticesFromMeshAsset } from '../bridge/asset-bridge';
 

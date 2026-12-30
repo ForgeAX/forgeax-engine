@@ -28,4 +28,4 @@ export {
   type TextureId,
   type TextureOrTempId,
   type UniformSliceHandle,
-} from '@forgeax/engine-shader/kernel-srp';
+} from '@forgeax/engine-shader/kernel-frame';

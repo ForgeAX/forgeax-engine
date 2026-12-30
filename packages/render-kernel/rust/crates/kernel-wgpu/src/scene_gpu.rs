@@ -3233,7 +3233,7 @@ impl Scene4BglState {
             self.cluster_buf_initialized = true;
         }
 
-        // Sync UE 5.9-style per-instance RandomID + PerInstanceCustomData payload (`@group(2) @binding(29)`).
+        // Sync per-instance random ID and custom-data payload (`@group(2) @binding(29)`).
         if scene.instance_payload_dirty || force_all_batches || !self.instance_payload_buf_initialized {
             let has_any_payload = !scene.object_instance_payloads.is_empty()
                 || scene.instance_batches.values().any(|b| {

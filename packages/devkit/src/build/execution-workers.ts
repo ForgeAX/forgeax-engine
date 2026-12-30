@@ -4,18 +4,53 @@ import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ExecutionWorker, ExecutionWorkersOptions } from '@forgeax/engine-app';
+import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { PACK_PROGRAM_WORKER_SOURCE } from '@forgeax/engine-pack/runtime-browser';
+import { declaredPackAssets, type ScanInventory } from '@forgeax/engine-pack/scanner';
 import { MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
 import MagicString from 'magic-string';
 import ts from 'typescript';
 import { normalizePath, type Plugin, type Rollup, searchForWorkspaceRoot } from 'vite';
+import { owningAssetLibrary } from '../asset-libraries.js';
 import { browserDependencyScanEntries, runtimeDependencyEntries } from '../engine-binding.js';
+import type { ProjectFacts } from '../types.js';
 import {
   literalMarkerSpans,
   moduleSpecifierEdits,
   visitModuleSyntax,
 } from './module-specifiers.js';
 import { PACK_PROGRAM_ENGINE_IMPORTS, runtimeProgramIdentity } from './pack-program-imports.js';
+import { tryProjectPackRuntimeCode } from './plugin-runtime-prune.js';
+import { stripJsTsComments } from './render-plugin-selection.js';
+
+function pruneUnreferencedModelingWasmAssets(bundle: Rollup.OutputBundle): void {
+  const values = Object.values(bundle);
+  for (const [key, item] of Object.entries(bundle)) {
+    if (
+      item.type !== 'asset' ||
+      !/^assets\/modeling_kernel(?:_[a-z0-9]+)?(?:-[^/]+)?\.wasm$/i.test(item.fileName)
+    ) {
+      continue;
+    }
+    const baseName = basename(item.fileName);
+    const referenced = values.some((candidate) => {
+      if (candidate.fileName === item.fileName) return false;
+      if (candidate.type === 'chunk') {
+        const meta = (candidate as { viteMetadata?: { importedAssets?: Set<string> } })
+          .viteMetadata;
+        return (
+          candidate.code.includes(baseName) || meta?.importedAssets?.has(item.fileName) === true
+        );
+      }
+      return (
+        /\.(?:html|css|json|webmanifest|mjs|js)$/i.test(candidate.fileName) &&
+        typeof candidate.source === 'string' &&
+        candidate.source.includes(baseName)
+      );
+    });
+    if (!referenced) delete bundle[key];
+  }
+}
 
 function emitRuntimeEntry(
   context: Pick<Rollup.PluginContext, 'emitFile'>,
@@ -73,6 +108,8 @@ function moduleIdentity(id: string): string {
 }
 
 export const engineCapabilityMeta = 'forgeax.engineCapability';
+/** Rollup/Vite `resolveId` custom flag indicating a read-only input-capture probe that must not emit facade chunks. */
+export const inputCaptureResolveFlag = 'forgeax:input-capture';
 /** Vite plugin API of {@link executionWorkerEntries}. */
 export interface ExecutionWorkerEntriesApi {
   /** Modules emitted as public Engine facade chunks in this build. */
@@ -94,9 +131,18 @@ const disabledVideoBridgeId = '\0forgeax:disabled-video-frame-bridge';
 const disabledBasisFactoryId = '\0forgeax:disabled-basis-factory';
 const disabledShaderCompilerId = '\0forgeax:disabled-shader-compiler';
 const disabledAcornParserId = '\0forgeax:disabled-acorn-parser';
+const disabledWaterRuntimeProducerId = '\0forgeax:disabled-water-runtime-producer';
+const disabledRhiDebugId = '\0forgeax:disabled-rhi-debug';
 export const staticPackEntryUrlPrefix = 'forgeax-pack-task:///';
 
-const SKIP_SCAN_DIRS = new Set(['node_modules', '.git', '.forgeax', '.assetlib', 'dist']);
+const SKIP_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.forgeax',
+  '.assetlib',
+  'dist',
+  '__tests__',
+]);
 
 function shouldSkipScanDir(name: string): boolean {
   return SKIP_SCAN_DIRS.has(name) || name.startsWith('dist-');
@@ -105,11 +151,147 @@ const BASIS_TEXT_PATTERN =
   /\b(?:transcodeBasis|transcodeKtx2|ktx2\.transcode|ktx2BasisDecoderPlugin)\b|"compressionMode"\s*:\s*"(?:etc1s|uastc)"/;
 const SHADER_COMPILER_TEXT_PATTERN =
   /@forgeax\/engine(?:-shader-compiler|\/shader-compiler)|\b(?:prepareShaderProgramCompiler|prepareShaderCompiler|rebuildMaterialSourcePrograms|translateGlslProgram|translateGlslStage)\b/;
-const SOURCE_SHADER_MATERIAL_PATTERN =
-  /\b(?:Materials|MeshRenderer|defineMaterial|createMaterial)\b|["']material\/|"kind"\s*:\s*"material"/;
-const SOURCE_SHADER_COMPILER_TEXT_PATTERN = new RegExp(
-  `${SHADER_COMPILER_TEXT_PATTERN.source}|${SOURCE_SHADER_MATERIAL_PATTERN.source}`,
-);
+const SKIP_SHADER_SCAN_BASENAMES = new Set([
+  'forge.json',
+  'package.json',
+  'tsconfig.json',
+  'template.json',
+]);
+const SOURCE_SHADER_EXPLICIT_MATERIAL_PATTERN =
+  /\b(?:Materials|defineMaterial|createMaterial|EngineContent|EngineBaseContent|FullEngineContent|materialSlots|defaultMaterial|shaderSource|sourceTemplate)\b|["']material\/|["']kind["']\s*:\s*["']material["']|\bkind\s*:\s*['"]material['"]/;
+const SOURCE_SHADER_CONTENT_IMPORT_PATTERN = /@forgeax\/engine(?:-water)?\/content\b/;
+const MESH_RENDERER_TOKEN_PATTERN = /\bMeshRenderer\b/g;
+const EMPTY_MESH_RENDERER_PATTERN = /^\s*:\s*\{\s*(?:materials\s*:\s*\[\s*\]\s*,?\s*)?\}/;
+const HOST_PRIVATE_NON_FACADE_SPECIFIERS = new Set([
+  '@forgeax/engine/shader',
+  '@forgeax/engine-shader',
+]);
+
+function isHostPrivateNonFacadeSpecifier(id: string, runtimeImports: readonly string[]): boolean {
+  if (runtimeImports.includes(id)) return false;
+  if (HOST_PRIVATE_NON_FACADE_SPECIFIERS.has(id)) return true;
+  return (
+    id.startsWith('@forgeax/engine/devkit/host/') || id.startsWith('@forgeax/engine-devkit/host/')
+  );
+}
+
+function hasMaterialDemandingMeshRenderer(text: string): boolean {
+  MESH_RENDERER_TOKEN_PATTERN.lastIndex = 0;
+  for (;;) {
+    const match = MESH_RENDERER_TOKEN_PATTERN.exec(text);
+    if (!match) return false;
+    const tail = text.slice(match.index + match[0].length);
+    if (!EMPTY_MESH_RENDERER_PATTERN.test(tail)) return true;
+  }
+}
+
+function referencesAnyGuid(text: string, guids: ReadonlySet<string> | undefined): boolean {
+  if (!guids || guids.size === 0) return false;
+  for (const guid of guids) {
+    if (text.includes(guid)) return true;
+  }
+  return false;
+}
+
+export interface ExecutionWorkerShaderClosure {
+  readonly runtimePacks?: boolean;
+  readonly videoBridge?: boolean;
+  readonly vfx?: boolean;
+  readonly water?: boolean;
+  readonly rhiDebug?: boolean;
+  readonly shaderPublication?: 'compiled' | 'source';
+  /**
+   * True when the project's own asset inventory declares any material, VFX,
+   * cloud-material, texture-generator, or mesh-with-defaultMaterial asset.
+   */
+  readonly hasSourceMaterialAssets?: boolean;
+  /**
+   * Asset GUIDs owned by mounted external asset libraries (e.g. `@forgeax/engine/content`).
+   * Any project source referencing one of these GUIDs conservatively keeps the
+   * runtime shader compiler in source-publication mode (e.g. EngineContent
+   * `mesh/cube` or `material/default`).
+   */
+  readonly externalLibraryGuids?: ReadonlySet<string>;
+}
+
+const COMPILER_DEMANDING_ASSET_KINDS = new Set([
+  'material',
+  'cloud-material',
+  'cloud-material-instance',
+  'vfx',
+  'particle-effect',
+  'texture-generator',
+  'gpu-texture',
+]);
+
+const ENGINE_CONTENT_MESH_NAMES = [
+  'cube',
+  'sphere',
+  'cylinder',
+  'cone',
+  'torus',
+  'capsule',
+  'plane',
+  'quad',
+  'nine-slice-quad',
+  'triangle',
+] as const;
+
+let cachedBaseContentCompilerGuids: ReadonlySet<string> | undefined;
+
+export function baseEngineContentCompilerGuids(): ReadonlySet<string> {
+  if (cachedBaseContentCompilerGuids) return cachedBaseContentCompilerGuids;
+  const guids = new Set<string>();
+  const add = (pkgId: string, key: string) => {
+    const parsed = PackageId.parse(pkgId);
+    if (parsed.ok) guids.add(AssetGuid.format(AssetGuid.derive(parsed.value, key)));
+  };
+  for (const name of ENGINE_CONTENT_MESH_NAMES) {
+    add('019fc0e7-1000-7000-8000-000000000001', `mesh/${name}`);
+  }
+  add('019fc0e7-1000-7000-8000-000000000003', 'material/default');
+  add('019fc0e7-1000-7000-8000-000000000008', 'material/volumetric-cloud');
+  for (const preset of ['cumulus', 'overcast', 'stratocumulus', 'cirrus']) {
+    add('019fc0e7-1000-7000-8000-000000000008', `material/cloud-preset-${preset}`);
+  }
+  cachedBaseContentCompilerGuids = guids;
+  return guids;
+}
+
+export function collectShaderCompilerClosureEvidence(
+  facts: Pick<ProjectFacts, 'assetLibraries'>,
+  inventory: Pick<ScanInventory, 'declarations'> | undefined,
+): {
+  readonly hasSourceMaterialAssets: boolean;
+  readonly externalLibraryGuids: ReadonlySet<string>;
+} {
+  const externalLibraryGuids = new Set<string>(baseEngineContentCompilerGuids());
+  let hasSourceMaterialAssets = false;
+  if (!inventory) return { hasSourceMaterialAssets, externalLibraryGuids };
+  for (const [path, declaration] of inventory.declarations) {
+    const isLibrary = owningAssetLibrary(facts.assetLibraries, path) !== undefined;
+    if (declaration.format === 'pack.json') {
+      for (const asset of declaredPackAssets(declaration.value)) {
+        if (isLibrary) {
+          externalLibraryGuids.add(asset.guid);
+        } else if (COMPILER_DEMANDING_ASSET_KINDS.has(asset.kind)) {
+          hasSourceMaterialAssets = true;
+        }
+      }
+    } else if (declaration.format === 'meta.json') {
+      for (const sub of declaration.value.subAssets ?? []) {
+        if (isLibrary) {
+          if (typeof sub.guid === 'string') externalLibraryGuids.add(sub.guid);
+        } else if (COMPILER_DEMANDING_ASSET_KINDS.has(sub.kind)) {
+          hasSourceMaterialAssets = true;
+        }
+      }
+    }
+  }
+  return { hasSourceMaterialAssets, externalLibraryGuids };
+}
+const MODELING_FULL_FACADE_PATTERN =
+  /\b(?:loadModeling|modelingScope|ModelingError|loadModelingKernel(?:Poly)?)\b|@forgeax\/(?:engine\/modeling\/(?:edit|bake|surface|quad|recipes|tools)|engine-modeling\/(?:edit|bake|surface|quad|recipes|tools)|modeling-kernel)|\b(?:import|export)\s*\*[\s\S]{0,80}?@forgeax\/engine(?:-modeling|\/modeling)\b|import\s*\(\s*['"]@forgeax\/engine(?:-modeling|\/modeling)['"]\s*\)/;
 
 function readProjectShaderPublication(projectRoot: string): 'compiled' | 'source' {
   try {
@@ -174,21 +356,90 @@ function detectProjectBasisUsage(projectRoot: string | undefined): boolean {
   );
 }
 
+function sourceFileNeedsShaderCompiler(
+  fullPath: string,
+  closure: ExecutionWorkerShaderClosure | undefined,
+): boolean {
+  const isJson = fullPath.endsWith('.json');
+  if (isJson && SKIP_SHADER_SCAN_BASENAMES.has(basename(fullPath))) return false;
+  let raw: string;
+  try {
+    raw = readFileSync(fullPath, 'utf8');
+  } catch {
+    return true;
+  }
+  const text = isJson ? raw : stripJsTsComments(raw);
+  if (SHADER_COMPILER_TEXT_PATTERN.test(text)) return true;
+  if (SOURCE_SHADER_EXPLICIT_MATERIAL_PATTERN.test(text)) return true;
+  if (!isJson && SOURCE_SHADER_CONTENT_IMPORT_PATTERN.test(text)) return true;
+  if (referencesAnyGuid(text, closure?.externalLibraryGuids)) return true;
+  if (/\bMeshRenderer\b/.test(text)) {
+    // Only allow material-free MeshRenderer ({ materials: [] }) when we have
+    // library GUID evidence or no unresolved non-empty MeshRenderer usages.
+    if (closure?.externalLibraryGuids === undefined) return true;
+    return hasMaterialDemandingMeshRenderer(text);
+  }
+  return false;
+}
+
 function detectProjectShaderCompilerUsage(
   projectRoot: string | undefined,
   explicitPublication?: 'compiled' | 'source',
+  closure?: ExecutionWorkerShaderClosure,
 ): boolean {
   if (process.env.FORGEAX_SHADER_COMPILER === '1') return true;
   if (!projectRoot) return true;
-  const pattern =
-    (explicitPublication ?? readProjectShaderPublication(projectRoot)) === 'compiled'
-      ? SHADER_COMPILER_TEXT_PATTERN
-      : SOURCE_SHADER_COMPILER_TEXT_PATTERN;
+  const publication = explicitPublication ?? readProjectShaderPublication(projectRoot);
+  if (publication === 'compiled') {
+    return scanProjectTree(
+      projectRoot,
+      (full, isText) =>
+        /\.(?:glsl|vert|frag|comp)$/i.test(full) ||
+        (isText && projectFileMatches(full, SHADER_COMPILER_TEXT_PATTERN)),
+    );
+  }
+  if (closure?.vfx === true || closure?.runtimePacks === true) return true;
+  if (closure?.hasSourceMaterialAssets === true) return true;
   return scanProjectTree(
     projectRoot,
     (full, isText) =>
-      /\.(?:glsl|vert|frag|comp)$/i.test(full) || (isText && projectFileMatches(full, pattern)),
+      /\.(?:glsl|vert|frag|comp|wgsl)$/i.test(full) ||
+      (isText && sourceFileNeedsShaderCompiler(full, closure)),
   );
+}
+
+function sourceFileUsesFullModelingFacade(fullPath: string): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(fullPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const effective = fullPath.endsWith('.pack.ts')
+    ? (tryProjectPackRuntimeCode(raw, fullPath) ?? raw)
+    : raw;
+  const text = fullPath.endsWith('.json') ? effective : stripJsTsComments(effective);
+  return MODELING_FULL_FACADE_PATTERN.test(text);
+}
+
+function detectProjectModelingFullFacadeUsage(projectRoot: string | undefined): boolean {
+  if (!projectRoot) return true;
+  return scanProjectTree(
+    projectRoot,
+    (full, isText) => isText && sourceFileUsesFullModelingFacade(full),
+  );
+}
+
+function resolveZeroWasmModelingFoliageEntry(resolvedId: string): string | undefined {
+  try {
+    const manifest = require.resolve('@forgeax/engine-modeling/package.json', {
+      paths: [dirname(resolvedId)],
+    });
+    const candidate = resolve(dirname(manifest), 'dist/foliage/index.mjs');
+    return existsSync(candidate) ? normalizePath(candidate) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function disabledBasisFactoryStub(): string {
@@ -261,6 +512,18 @@ export class RuntimePackProducer {
 }`;
 }
 
+function disabledWaterRuntimeProducerStub(): string {
+  const msg = 'Water runtime pack producer disabled: build contains no water features or assets.';
+  const fail = `() => ({ ok: false, error: { expected: ${JSON.stringify(msg)} } })`;
+  return `export const cookWaterAsset = ${fail};\nexport const validateWaterRuntimeAsset = ${fail};`;
+}
+
+function disabledRhiDebugStub(): string {
+  const msg =
+    'RHI Debug capture is disabled in this production build: install rhiDebugPlugin() or set FORGEAX_ENGINE_RHI_DEBUG=1.';
+  return `export function installRhiDebugHostHooks() {}\nexport async function attachGpuDeviceRecorder() {\n  return { ok: false, error: { code: 'capture-unavailable', hint: ${JSON.stringify(msg)} } };\n}`;
+}
+
 function loadDisabledOptionalStub(id: string): string | undefined {
   if (id === disabledRuntimePackTasksId) return disabledRuntimePackImportStub();
   if (id === disabledVideoBridgeId) {
@@ -269,6 +532,8 @@ function loadDisabledOptionalStub(id: string): string | undefined {
   if (id === disabledBasisFactoryId) return disabledBasisFactoryStub();
   if (id === disabledShaderCompilerId) return disabledShaderCompilerStub();
   if (id === disabledAcornParserId) return disabledAcornStub();
+  if (id === disabledWaterRuntimeProducerId) return disabledWaterRuntimeProducerStub();
+  if (id === disabledRhiDebugId) return disabledRhiDebugStub();
   return undefined;
 }
 
@@ -305,11 +570,7 @@ export function executionWorkerEntries(
   hostRoot?: string,
   workers: ExecutionWorkersOptions | 'unavailable' = {},
   expectedRuntimeIdentity?: string,
-  closure?: {
-    readonly runtimePacks?: boolean;
-    readonly videoBridge?: boolean;
-    readonly shaderPublication?: 'compiled' | 'source';
-  },
+  closure?: ExecutionWorkerShaderClosure,
 ): Plugin {
   let building = false;
   let base = '/';
@@ -485,14 +746,34 @@ export function executionWorkerEntries(
     imports.set(external, reference);
     return { external, reference };
   };
-  const shouldStubEngineImport = async (id: string, filename: string): Promise<boolean> =>
-    building &&
-    closure?.runtimePacks === false &&
-    id === '@forgeax/engine-import' &&
-    isAbsolute(filename) &&
-    (await ownerName(dirname(filename))) === '@forgeax/engine-app';
+  const resolveDisabledEnginePackageStub = async (
+    id: string,
+    filename: string,
+  ): Promise<string | undefined> => {
+    if (!building || !isAbsolute(filename)) return undefined;
+    if (closure?.runtimePacks === false && id === '@forgeax/engine-import') {
+      if ((await ownerName(dirname(filename))) === '@forgeax/engine-app') {
+        return disabledRuntimePackTasksId;
+      }
+    }
+    if (closure?.water === false && id === '@forgeax/engine-water') {
+      if ((await ownerName(dirname(filename))) === '@forgeax/engine-import') {
+        return disabledWaterRuntimeProducerId;
+      }
+    }
+    if (
+      closure?.rhiDebug === false &&
+      (id === '@forgeax/engine-rhi-debug' || id === '@forgeax/engine-rhi-debug/browser')
+    ) {
+      if ((await ownerName(dirname(filename))) === '@forgeax/engine-app') {
+        return disabledRhiDebugId;
+      }
+    }
+    return undefined;
+  };
   let usesBasisCache: boolean | undefined;
   let usesShaderCompilerCache: boolean | undefined;
+  let usesFullModelingFacadeCache: boolean | undefined;
   const projectUsesBasis = (): boolean => {
     usesBasisCache ??= detectProjectBasisUsage(findProjectRootForClosure(hostRoot ?? root));
     return usesBasisCache;
@@ -501,8 +782,15 @@ export function executionWorkerEntries(
     usesShaderCompilerCache ??= detectProjectShaderCompilerUsage(
       findProjectRootForClosure(hostRoot ?? root),
       closure?.shaderPublication,
+      closure,
     );
     return usesShaderCompilerCache;
+  };
+  const projectUsesFullModelingFacade = (): boolean => {
+    usesFullModelingFacadeCache ??= detectProjectModelingFullFacadeUsage(
+      findProjectRootForClosure(hostRoot ?? root),
+    );
+    return usesFullModelingFacadeCache;
   };
   const resolveDisabledNonEngineStub = async (
     id: string,
@@ -546,7 +834,8 @@ export function executionWorkerEntries(
   ) => {
     const stub = resolveDisabledOptionalStub(id, filename);
     if (stub !== undefined) return stub;
-    if (await shouldStubEngineImport(id, filename)) return disabledRuntimePackTasksId;
+    const packageStub = await resolveDisabledEnginePackageStub(id, filename);
+    if (packageStub !== undefined) return packageStub;
     if (building && isAbsolute(filename) && (await engineOwner(dirname(filename)))) return null;
     const resolved = await ctx.resolve(id, importer, { ...options, skipSelf: true });
     if (!resolved || resolved.external) ctx.error(`Engine capability unavailable: ${id}`);
@@ -561,12 +850,24 @@ export function executionWorkerEntries(
         },
       };
     }
-    if (hostModule(filename) && runtimeImports.length === 0 && closure?.runtimePacks === false)
+    if (
+      hostModule(filename) &&
+      ((runtimeImports.length === 0 && closure?.runtimePacks === false) ||
+        isHostPrivateNonFacadeSpecifier(id, runtimeImports))
+    )
       return resolved;
+    const isModelingFacade =
+      (id === '@forgeax/engine/modeling' || id === '@forgeax/engine-modeling') &&
+      !runtimeImports.includes('@forgeax/engine/modeling') &&
+      !runtimeImports.includes('@forgeax/engine-modeling');
+    const facadeId =
+      isModelingFacade && !projectUsesFullModelingFacade()
+        ? (resolveZeroWasmModelingFoliageEntry(resolved.id) ?? resolved.id)
+        : resolved.id;
     const { external, reference } = registerFacadeReference(
       ctx,
       id,
-      resolved.id,
+      facadeId,
       moduleIdentity(resolved.id),
     );
     if (hostModule(filename)) return resolved;
@@ -588,6 +889,7 @@ export function executionWorkerEntries(
       allowedFiles = config.command === 'serve' ? config.server.fs.allow : undefined;
     },
     async resolveId(id, importer, options) {
+      if (options.custom?.[inputCaptureResolveFlag] === true) return null;
       if (id === virtual || id.startsWith(staticPackTaskUrlPrefix)) return `\0${id}`;
       if (delivery === 'native') return null;
       if (id.startsWith(externalPrefix)) return { id, external: true };
@@ -770,6 +1072,9 @@ export function loadImport(specifier) {
         fileName: 'forgeax-pack-program-worker.js',
         source: PACK_PROGRAM_WORKER_SOURCE,
       });
+      // Vite's asset-import-meta-url emits `modeling_kernel*.wasm` during transform()
+      // before Rolldown tree-shakes dead loaders (e.g. foliage-only `createRibbonGeometry`).
+      pruneUnreferencedModelingWasmAssets(bundle);
     },
     async config(config, environment) {
       building = environment.command === 'build';
@@ -805,14 +1110,19 @@ export function loadImport(specifier) {
         paths: [dirname(manifest)],
       });
       const extraManifests: string[] = [];
-      // Generated dev/workspace hosts dynamically import `@forgeax/engine/ui` for
-      // inspection after decoupling `@forgeax/engine-ui` from `@forgeax/engine-assets-runtime`.
-      // Scan its browser entry upfront so Vite pre-bundles its third-party deps
-      // instead of triggering a mid-session `full-reload`.
-      if (exclude.includes('@forgeax/engine-ui')) {
+      // Generated dev/workspace hosts dynamically import Engine subpackages
+      // (UI inspection, water, animation) outside App's direct dependency graph.
+      // Scan their browser entries upfront so Vite pre-bundles their third-party
+      // deps instead of triggering a mid-session `full-reload`.
+      for (const pkg of [
+        '@forgeax/engine-ui',
+        '@forgeax/engine-water',
+        '@forgeax/engine-animation',
+      ]) {
+        if (!exclude.includes(pkg)) continue;
         try {
           extraManifests.push(
-            require.resolve('@forgeax/engine-ui/package.json', { paths: [dirname(manifest)] }),
+            require.resolve(`${pkg}/package.json`, { paths: [dirname(manifest)] }),
           );
         } catch {}
       }

@@ -1,10 +1,11 @@
-import type {
-  KernelResourceKey,
-  KernelSceneSource,
-  KernelStandardMaterialCustomBinding,
-  KernelStandardMaterialInput,
-  KernelStandardMeshInput,
-} from '@forgeax/engine-shader/kernel-srp';
+import {
+  type KernelResourceKey,
+  type KernelSceneSource,
+  type KernelStandardMaterialCustomBinding,
+  type KernelStandardMaterialInput,
+  type KernelStandardMeshInput,
+  SINGLE_LAYER_MEDIUM_TRANSPARENT_QUEUE,
+} from '@forgeax/engine-shader/kernel-frame';
 import type * as T from '@forgeax/engine-types';
 import type { KernelMeshVertexStreamDesc, KernelSamplerDesc } from '../contract.js';
 import type { TextureId } from '../handles.js';
@@ -33,6 +34,8 @@ import {
 } from './gpu-texture-sync.js';
 import type { KernelLodChainMeta } from './lod-tracker.js';
 import {
+  applyStandaloneSingleLayerWaterPreviewFallback,
+  buildTransmissionBackPassInput,
   getMaterialProjectionSafe,
   hasUntrackedSnapshotOverride,
   type MaterialAdmissionRegistryLike,
@@ -41,8 +44,12 @@ import {
   type MaterialProjectionLike,
   type MaterialSelectionHooks,
   MaterialSlotValidationCache,
+  publishMaterialPassSet,
+  resolveAutoSplitDoubleSidedTransmission,
+  resolveMultiPassForwardPlan,
   resolvePassCookedArtifactKey,
   resolveShadowCasterCookedArtifact,
+  resolveStagedPassKey,
   selectForwardPassIndices,
   type TrackedCustomParamMaterialState,
   type UncookedMaterialFailure,
@@ -1657,7 +1664,7 @@ export class KernelAssetBridgeCore {
   }
   private syncUploadedClusterLod(
     key: number,
-    tables: import('@forgeax/engine-shader/kernel-srp').ClusterLodAssetTables | undefined,
+    tables: import('@forgeax/engine-shader/kernel-frame').ClusterLodAssetTables | undefined,
   ): void {
     const src = this.source as {
       registerMeshClusterLod?: (k: KernelResourceKey, t: unknown) => { readonly ok: boolean };
@@ -2216,11 +2223,14 @@ export class KernelAssetBridgeCore {
       alphaMode: 'blend' as const,
       noBlending: false,
       ...(isMedium ? { depthWrite: true } : {}),
-      // Route SingleLayerMedium to its dedicated post-backdrop queue (4003) so planar
-      // reflection captures can exclude water/medium surfaces without excluding refractive
-      // glass (`3002` -> `4002`). Explicit queue 3001 stays in the transmission-back pass
-      // so nested inner transmissive layers capture into the second backdrop copy.
-      queue: !isMedium && q0 === 3001 ? 3001 : Math.max(q0, isMedium ? 4003 : 3002),
+      // Route SingleLayerMedium to its dedicated post-backdrop queue so planar reflection
+      // captures can exclude water/medium surfaces without excluding refractive glass.
+      // Explicit queue 3001 stays in the transmission-back pass so nested inner transmissive
+      // layers capture into the second backdrop copy.
+      queue:
+        !isMedium && q0 === 3001
+          ? 3001
+          : Math.max(q0, isMedium ? SINGLE_LAYER_MEDIUM_TRANSPARENT_QUEUE : 3002),
     };
   }
   private buildCustomSurfaceRtFields(
@@ -2585,6 +2595,7 @@ export class KernelAssetBridgeCore {
     dec: ReturnType<typeof decodeKernelMaterialInput>,
     isMed: boolean,
     compFields: Partial<KernelStandardMaterialInput> | undefined,
+    autoSplitDoubleSidedTrans = false,
   ): void {
     const requiresBackdrop =
       isMed || (compFields?.alphaMode === 'blend' && (compFields.queue ?? 0) >= 3002);
@@ -2600,7 +2611,7 @@ export class KernelAssetBridgeCore {
       if (dec.transmission > 0 && !isMed) this.flags.transGlass.add(key);
       else this.flags.transGlass.delete(key);
       const effQ = compFields?.queue ?? dec.input.queue;
-      if (!isMed && effQ === 3001) this.flags.transBack.add(key);
+      if (!isMed && (effQ === 3001 || autoSplitDoubleSidedTrans)) this.flags.transBack.add(key);
       else this.flags.transBack.delete(key);
       if (dec.transmission > 0 && dec.roughness > 0.04) this.flags.roughTrans.add(key);
       else this.flags.roughTrans.delete(key);
@@ -2610,64 +2621,6 @@ export class KernelAssetBridgeCore {
       this.flags.transBack.delete(key);
       this.flags.roughTrans.delete(key);
     }
-  }
-  private applyStandaloneSingleLayerWaterPreviewFallback(
-    reg: KernelAssetBridgeRegistryLike | undefined,
-    draft: MaterialAdmission,
-    vals: Record<string, T.MaterialValue>,
-    input: KernelStandardMaterialInput,
-  ): KernelStandardMaterialInput {
-    const readVec3 = (
-      raw: unknown,
-      fallback: readonly [number, number, number],
-    ): readonly [number, number, number] => {
-      if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-        const arr = raw as ArrayLike<number>;
-        const x = Number(arr[0]);
-        const y = Number(arr[1]);
-        const z = Number(arr[2]);
-        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return [x, y, z];
-      }
-      return fallback;
-    };
-    const readNum = (raw: unknown, fallback: number): number =>
-      typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
-    const absorptionDist = readVec3(vals.absorptionDistanceM, [0.1, 1.5, 3.5]);
-    const absorptionScale = Math.max(0.05, readNum(vals.absorptionScale, 8.0));
-    const scatterCol = readVec3(vals.scatteringColor, [1.0, 1.0, 1.0]);
-    const scatterScale = Math.max(0.0, readNum(vals.scatteringScalePerM, 0.05));
-    const albedoTint = readVec3(vals.waterAlbedo, [0.85, 0.85, 0.85]);
-    const roughness = Math.min(1, Math.max(0.02, readNum(vals.waterRoughness, 0.04)));
-    // Evaluate single-layer Beer-Lambert absorption + in-scattering at a 1.5 m canonical sphere depth
-    // so lake, ocean, river, custom, and far-mesh thumbnails remain visually distinct and physically shaded.
-    const depthM = 1.5;
-    const shadeChannel = (i: 0 | 1 | 2) => {
-      const sigmaA = 1.0 / Math.max(0.05, absorptionDist[i] * absorptionScale);
-      const sigmaS = Math.max(0, scatterCol[i]) * scatterScale;
-      const sigmaT = Math.max(1e-4, sigmaA + sigmaS);
-      const transmittance = Math.exp(-sigmaT * depthM);
-      const inScatter = (sigmaS / sigmaT) * (1.0 - transmittance);
-      return Math.min(1, Math.max(0.02, transmittance * 0.22 * albedoTint[i] + inScatter * 0.85));
-    };
-    const waterNormalKey =
-      this.resolveTex(reg, vals.waterNormalTexture, draft) ??
-      this.resolveTex(reg, vals.normalTexture, draft) ??
-      input.normalTextureKey;
-    return {
-      ...input,
-      baseColor: [shadeChannel(0), shadeChannel(1), shadeChannel(2), 1.0],
-      roughness,
-      metallic: 0.0,
-      ior: 1.333,
-      clearcoat: 0.9,
-      clearcoatRoughness: Math.max(0.02, roughness),
-      ...(waterNormalKey === undefined ? {} : { normalTextureKey: waterNormalKey }),
-      transparent: false,
-      alphaMode: 'opaque',
-      cullMode: 'none',
-      doubleSided: true,
-      queue: 2000,
-    };
   }
   private assembleFinalMaterialInput(
     baseInput: KernelStandardMaterialInput,
@@ -2733,44 +2686,66 @@ export class KernelAssetBridgeCore {
     extOverride: ReturnType<EcsExternalTextureSync['resolveExternalSlotOverride']>,
     custom: ReturnType<KernelAssetBridgeCore['resolveCustomMaterialShader']>,
     finalInput: KernelStandardMaterialInput,
-  ): boolean {
-    if (custom.registrationRejected) return false;
-    const fwdPasses = selectForwardPassIndices(asset);
-    if (fwdPasses.length <= 1) return this.source.ensureMaterial(finalInput).ok;
+    autoSplitDoubleSidedTrans: boolean,
+  ): KernelStandardMaterialInput | undefined {
+    if (custom.registrationRejected) return undefined;
     const previous = this.extraPassKeys.get(key);
-    // Stage the complete set under inactive keys. Never replace the live pass
-    // of a shared surface until the primary and all its passes are accepted.
-    const extraKeys: KernelResourceKey[] = [];
+    if (autoSplitDoubleSidedTrans) {
+      const backInput = buildTransmissionBackPassInput(finalInput, previous, key);
+      return publishMaterialPassSet(
+        this.source,
+        this.extraPassKeys,
+        key,
+        finalInput,
+        [backInput],
+        true,
+      );
+    }
+    const fwdPasses = selectForwardPassIndices(asset);
+    if (fwdPasses.length <= 1) {
+      return this.source.ensureMaterial(finalInput).ok ? finalInput : undefined;
+    }
     const pQueue = finalInput.queue ?? (finalInput.transparent ? 3000 : 2000);
     const smpKey = this.resolveMaterialSamplerKey(reg, vals);
+    const rawExtras: KernelStandardMaterialInput[] = [];
     for (let i = 1; i < fwdPasses.length; i++) {
       const pIdx = fwdPasses[i];
-      if (pIdx !== undefined) {
-        const slot = `matpass:${key}:${i}`;
-        const pKey = previous?.includes(slot) ? `${slot}:next` : slot;
-        const pIn = this.buildSingleExtraForwardPassInput(
-          reg,
-          key,
-          draft,
-          asset,
-          vals,
-          elapsedSeconds,
-          proj,
-          extOverride,
-          custom,
-          smpKey,
-          pQueue,
-          i,
-          pIdx,
-          pKey,
-        );
-        if (!pIn || !this.source.ensureMaterial(pIn).ok) return this.discardStagedPasses(extraKeys);
-        extraKeys.push(pKey);
-      }
+      if (pIdx === undefined) continue;
+      const pIn = this.buildSingleExtraForwardPassInput(
+        reg,
+        key,
+        draft,
+        asset,
+        vals,
+        elapsedSeconds,
+        proj,
+        extOverride,
+        custom,
+        smpKey,
+        pQueue,
+        i,
+        pIdx,
+        resolveStagedPassKey(previous, key, i),
+      );
+      if (!pIn) return undefined;
+      rawExtras.push(pIn);
     }
-    if (!this.source.ensureMaterial(finalInput).ok) return this.discardStagedPasses(extraKeys);
-    this.extraPassKeys.set(key, extraKeys);
-    return true;
+    const plan = resolveMultiPassForwardPlan(
+      finalInput,
+      rawExtras,
+      fwdPasses.length,
+      pQueue,
+      previous,
+      key,
+    );
+    return publishMaterialPassSet(
+      this.source,
+      this.extraPassKeys,
+      key,
+      plan.primary,
+      plan.extras,
+      this.materialBaseInputs.has(key),
+    );
   }
   private releasePreviousPasses(
     key: number,
@@ -2780,10 +2755,6 @@ export class KernelAssetBridgeCore {
       if (this.extraPassKeys.get(key) === previousPasses) this.extraPassKeys.delete(key);
       for (const extra of previousPasses) this.source.removeMaterial?.(extra);
     }
-  }
-  private discardStagedPasses(keys: readonly KernelResourceKey[]): false {
-    for (const staged of keys) this.source.removeMaterial?.(staged);
-    return false;
   }
   private buildSingleExtraForwardPassInput(
     reg: KernelAssetBridgeRegistryLike | undefined,
@@ -2838,6 +2809,36 @@ export class KernelAssetBridgeCore {
     const rawIn = this.assembleFinalMaterialInput(pDec.input, false, extOverride, pCust);
     const rq = rawIn.queue ?? (rawIn.transparent ? 3000 : 2000);
     return rawIn.transparent && rq <= pQueue ? { ...rawIn, queue: pQueue + passOrder } : rawIn;
+  }
+  private resolveCoreMaterialFinalInput(
+    reg: KernelAssetBridgeRegistryLike | undefined,
+    draft: MaterialAdmission,
+    asset: T.MaterialAsset,
+    vals: Record<string, T.MaterialValue>,
+    dec: ReturnType<typeof decodeKernelMaterialInput>,
+    isMed: boolean,
+    extOverride: ReturnType<EcsExternalTextureSync['resolveExternalSlotOverride']>,
+    custom: ReturnType<KernelAssetBridgeCore['resolveCustomMaterialShader']>,
+  ) {
+    const baseWithStencil = this.applyMaterialStencilOverlay(draft, asset, dec.input);
+    const assembled = this.assembleFinalMaterialInput(baseWithStencil, isMed, extOverride, custom);
+    const rawFinalInput =
+      isSingleLayerWaterMaterialAsset(asset) && draft.model === undefined
+        ? applyStandaloneSingleLayerWaterPreviewFallback(
+            vals,
+            assembled,
+            this.resolveTex(reg, vals.waterNormalTexture, draft) ??
+              this.resolveTex(reg, vals.normalTexture, draft) ??
+              assembled.normalTextureKey,
+          )
+        : assembled;
+    return resolveAutoSplitDoubleSidedTransmission(
+      asset,
+      rawFinalInput,
+      dec.transmission,
+      isMed,
+      custom.companionFields?.queue ?? dec.input.queue,
+    );
   }
   ensureCoreMaterialKey(
     reg: KernelAssetBridgeRegistryLike | undefined,
@@ -2925,47 +2926,58 @@ export class KernelAssetBridgeCore {
       resolveCompactSubsurfaceProfileId: (sssKey) =>
         this.resolveSubsurfaceProfileSlot(draft, sssKey),
     });
-    const baseWithStencil = this.applyMaterialStencilOverlay(draft, asset, dec.input);
-    const assembledInput = this.assembleFinalMaterialInput(
-      baseWithStencil,
+    const { split: autoSplitDoubleSidedTrans, finalInput } = this.resolveCoreMaterialFinalInput(
+      reg,
+      draft,
+      asset,
+      vals,
+      dec,
       isMed,
       extOverride,
       custom,
     );
-    const finalInput =
-      isSingleLayerWaterMaterialAsset(asset) && draft.model === undefined
-        ? this.applyStandaloneSingleLayerWaterPreviewFallback(reg, draft, vals, assembledInput)
-        : assembledInput;
     if (finalInput.compactSubsurfaceProfileId === undefined) {
       delete draft.profile;
     }
     const previousPasses = this.extraPassKeys.get(key);
-    if (
-      !this.syncExtraForwardPasses(
-        reg,
-        key,
-        draft,
-        asset,
-        vals,
-        elapsedSeconds,
-        proj,
-        extOverride,
-        custom,
-        finalInput,
-      )
-    ) {
+    const publishedPrimary = this.syncExtraForwardPasses(
+      reg,
+      key,
+      draft,
+      asset,
+      vals,
+      elapsedSeconds,
+      proj,
+      extOverride,
+      custom,
+      finalInput,
+      autoSplitDoubleSidedTrans,
+    );
+    if (!publishedPrimary) {
       this.pendingMaterialAdmissions.add(key);
       if (prevRev === undefined) this.revs.mat.set(key, -1);
       return false;
     }
     this.releasePreviousPasses(key, previousPasses);
     this.publishMaterialDependencies(key, draft, dec.scrollSpec);
-    this.recordCookedProjection(reg, key, asset, proj, finalInput.customShaderKey !== undefined);
-    this.materialBaseInputs.set(key, finalInput);
+    this.recordCookedProjection(
+      reg,
+      key,
+      asset,
+      proj,
+      publishedPrimary.customShaderKey !== undefined,
+    );
+    this.materialBaseInputs.set(key, publishedPrimary);
     this.slotValidationCache.invalidateMaterial(key);
     this.retireMeshFormatVariants(key);
     this.updateShadowCasterFlag(key, asset);
-    this.updateMaterialClassificationFlags(key, dec, isMed, custom.companionFields);
+    this.updateMaterialClassificationFlags(
+      key,
+      dec,
+      isMed,
+      custom.companionFields,
+      autoSplitDoubleSidedTrans,
+    );
     this.prewarmShadowCaster(reg, key, asset);
     if (finalInput.customShaderKey !== undefined && (finalInput.extraParams?.length ?? 0) > 0) {
       this.customParamMaterials.set(key, {

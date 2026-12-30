@@ -1,7 +1,3 @@
-__FX_TPL_0__
-
-__FX_CHANNELS_MATCH__
-
 const SHADOW_VOGEL_OFFSETS = array<vec2<f32>, 5>(
   vec2<f32>(0.3162277660, 0.0000000000),
   vec2<f32>(-0.4038735677, 0.3699812715),
@@ -20,8 +16,6 @@ const SHADOW_PCSS_DISK_OFFSETS = array<vec2<f32>, 32>(
   vec2<f32>(0.386, 0.799), vec2<f32>(-0.558, 0.134), vec2<f32>(0.638, -0.555), vec2<f32>(-0.189, 0.957),
   vec2<f32>(-0.977, -0.117), vec2<f32>(0.271, 0.589), vec2<f32>(0.819, -0.719), vec2<f32>(-0.472, -0.409),
 );
-
-__FX_TPL_1__
 
 fn shadow_vogel_rotation(pixel: vec2<f32>) -> vec2<f32> {
   let noise = fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
@@ -53,7 +47,6 @@ fn calc_receiver_plane_gradient(cascade_idx: u32, n: vec3<f32>) -> vec2<f32> {
   return num * select(-1.0, 1.0, nz >= 0.0) / denom;
 }
 
-__FX_TPL_2__
 fn decode_light_shadow_params(extra: vec4<f32>) -> vec3<f32> {
   if (extra.z < -0.5) {
     let packed = u32(round(-extra.z) - 1.0);
@@ -94,11 +87,11 @@ fn sample_cascade_pcf(
     let base_d = saturate(cmp_depth);
     let c_off_x = vec2<f32>(texel.x, 0.0);
     let c_off_y = vec2<f32>(0.0, texel.y);
-    var s_sum = __FX_TPL_3__(t_shadow, s_shadow, atlas_uv, base_d);
-    s_sum = s_sum + __FX_TPL_4__(t_shadow, s_shadow, clamp(atlas_uv + c_off_x, min_uv, max_uv), base_d);
-    s_sum = s_sum + __FX_TPL_5__(t_shadow, s_shadow, clamp(atlas_uv - c_off_x, min_uv, max_uv), base_d);
-    s_sum = s_sum + __FX_TPL_6__(t_shadow, s_shadow, clamp(atlas_uv + c_off_y, min_uv, max_uv), base_d);
-    s_sum = s_sum + __FX_TPL_7__(t_shadow, s_shadow, clamp(atlas_uv - c_off_y, min_uv, max_uv), base_d);
+    var s_sum = KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, atlas_uv, base_d);
+    s_sum = s_sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv + c_off_x, min_uv, max_uv), base_d);
+    s_sum = s_sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv - c_off_x, min_uv, max_uv), base_d);
+    s_sum = s_sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv + c_off_y, min_uv, max_uv), base_d);
+    s_sum = s_sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv - c_off_y, min_uv, max_uv), base_d);
     return vec2<f32>(s_sum * 0.2, select(0.0, 1.0, in_bounds));
   }
   let use_plane_grad = (render_flags & 16u) == 0u && !projected_receiver;
@@ -133,7 +126,124 @@ fn sample_cascade_pcf(
   let base_depth = saturate(cmp_depth - bias_overlap);
   let tile_min_uv = (tile_lo_px + vec2<f32>(0.5)) / atlas_dims;
   let tile_max_uv = (tile_hi_px + vec2<f32>(0.5)) / atlas_dims;
-__FX_TPL_8__
+#ifdef KERNEL_SHADOW_COMPARE_LEVEL
+  if (filter_profile == 4u || filter_profile == 5u) {
+    let lit = shadow_dir_pcss(
+      origin_px,
+      cascade_idx,
+      base_depth,
+      grad_px,
+      tile_lo_px,
+      tile_hi_px,
+      world_texel,
+      depth_span,
+      filter_profile,
+      pixel_xy,
+    );
+    return vec2<f32>(lit, select(0.0, 1.0, in_bounds));
+  }
+  if (filter_profile == 1u && !use_plane_grad) {
+    let lit = KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, (floor(origin_px) + vec2<f32>(0.5)) / atlas_dims, base_depth);
+    return vec2<f32>(lit, select(0.0, 1.0, in_bounds));
+  }
+  if (filter_profile == 7u) {
+    let phase = fract(origin_px + vec2<f32>(0.5));
+    let base_i = vec2<i32>(floor(origin_px + vec2<f32>(0.5)));
+    let wx = vec4<f32>(1.0 - phase.x, 1.0, 1.0, phase.x);
+    let wy = vec4<f32>(1.0 - phase.y, 1.0, 1.0, phase.y);
+    let lo_i = vec2<i32>(tile_lo_px);
+    let hi_i = vec2<i32>(tile_hi_px);
+    var sum_s = 0.0;
+    for (var s = 0u; s < 16u; s = s + 1u) {
+      let sx = i32(s & 3u);
+      let sy = i32(s >> 2u);
+      let tc = clamp(base_i + vec2<i32>(sx - 2, sy - 2), lo_i, hi_i);
+      sum_s = sum_s + shadow_dir_point_compare(tc, origin_px, base_depth, grad_px) * wx[sx] * wy[sy];
+    }
+    return vec2<f32>(sum_s / 9.0, select(0.0, 1.0, in_bounds));
+  }
+  // Unify profile 1 (1-tap plane), profile 2 (3x3), profile 3 (5x5), projected 5-tap Vogel,
+  // and default 5-tap Vogel into one dynamic-bound tap loop so compilers do not unroll 45 copies
+  // of the 4-texel bilinear plane-compare body into every caller.
+  let transition = max(0.00001, 2.5 * world_texel / max(depth_span, 0.00001));
+  let smooth_scale = select(0.0, mix(0.1, 1.0, saturate(abs_nz_sh)) / transition, projected_receiver);
+  let rot = shadow_vogel_rotation(pixel_xy);
+  var tap_count: u32 = 5u;
+  var grid_side: u32 = 0u;
+  var grid_half: i32 = 0;
+  var grid_step = texel;
+  if (filter_profile == 1u) {
+    tap_count = 1u;
+  } else if (filter_profile == 2u) {
+    tap_count = 9u;
+    grid_side = 3u;
+    grid_half = 1;
+  } else if (filter_profile == 3u) {
+    tap_count = 25u;
+    grid_side = 5u;
+    grid_half = 2;
+    grid_step = texel * select(1.0, 0.5, use_plane_grad);
+  }
+  var sum_t = 0.0;
+  for (var ti = 0u; ti < tap_count; ti = ti + 1u) {
+    var off = vec2<f32>(0.0);
+    if (grid_side > 0u) {
+      let gx = i32(ti % grid_side) - grid_half;
+      let gy = i32(ti / grid_side) - grid_half;
+      off = vec2<f32>(f32(gx), f32(gy)) * grid_step;
+    } else if (tap_count > 1u) {
+      let pt = SHADOW_VOGEL_OFFSETS[ti];
+      off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x) * texel;
+    }
+    let tap_uv = clamp(atlas_uv + off, tile_min_uv, tile_max_uv);
+    let pos = tap_uv * atlas_dims - vec2<f32>(0.5);
+    let base_p = floor(pos);
+    let phase_p = fract(pos);
+    let lo_p = clamp(base_p, tile_lo_px, tile_hi_px);
+    let hi_p = clamp(base_p + vec2<f32>(1.0), tile_lo_px, tile_hi_px);
+    let stored = vec4<f32>(
+      textureLoad(t_shadow, vec2<i32>(lo_p), 0),
+      textureLoad(t_shadow, vec2<i32>(vec2<f32>(hi_p.x, lo_p.y)), 0),
+      textureLoad(t_shadow, vec2<i32>(vec2<f32>(lo_p.x, hi_p.y)), 0),
+      textureLoad(t_shadow, vec2<i32>(hi_p), 0),
+    );
+    let x_p = vec4<f32>(lo_p.x, hi_p.x, lo_p.x, hi_p.x) + vec4<f32>(0.5);
+    let y_p = vec4<f32>(lo_p.y, lo_p.y, hi_p.y, hi_p.y) + vec4<f32>(0.5);
+    let plane = grad_px.x * (x_p - vec4<f32>(origin_px.x)) + grad_px.y * (y_p - vec4<f32>(origin_px.y));
+    let reference = saturate(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane));
+    let lit_hard = select(vec4<f32>(0.0), vec4<f32>(1.0), (reference > stored) | (stored <= vec4<f32>(0.0)));
+    let lit_proj = select(
+      saturate(vec4<f32>(1.0) + (reference - stored) * smooth_scale),
+      vec4<f32>(1.0),
+      stored <= vec4<f32>(0.0),
+    );
+    let lit_v = select(lit_hard, lit_proj, smooth_scale > 0.0);
+    let weights = vec4<f32>(
+      (1.0 - phase_p.x) * (1.0 - phase_p.y),
+      phase_p.x * (1.0 - phase_p.y),
+      (1.0 - phase_p.x) * phase_p.y,
+      phase_p.x * phase_p.y,
+    );
+    sum_t = sum_t + dot(lit_v, weights);
+  }
+  return vec2<f32>(sum_t / f32(tap_count), select(0.0, 1.0, in_bounds));
+#else
+  if (filter_profile == 1u) {
+    let lit = KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, atlas_uv, base_depth);
+    return vec2<f32>(lit, select(0.0, 1.0, in_bounds));
+  }
+  let rot = shadow_vogel_rotation(pixel_xy);
+  var sum_v = 0.0;
+  for (var vi = 0u; vi < 5u; vi = vi + 1u) {
+    let pt = SHADOW_VOGEL_OFFSETS[vi];
+    let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x) * texel;
+    let tap_uv = clamp(atlas_uv + off, tile_min_uv, tile_max_uv);
+    let plane_dz = dot(grad, (tap_uv - atlas_uv) * inv_rect);
+    let tap_d = saturate(base_depth + max(0.0, plane_dz));
+    sum_v = sum_v + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, tap_uv, tap_d);
+  }
+  return vec2<f32>(sum_v * 0.2, select(0.0, 1.0, in_bounds));
+#endif
 }
 
 // Perspective Isidoro 2006 receiver-plane depth gradient (d_ndc_z / d_tile_uv) in Forward-Z [0, 1].
@@ -193,7 +303,7 @@ fn sample_spot_shadow_pcf(
   let inv_rect = vec2<f32>(1.0) / max(rect.zw, vec2<f32>(1e-5));
   let tile_texel = texel * inv_rect;
   let use_plane_grad = (u_view.view_flags.x & 16u) == 0u;
-  // Replicate UE5 ComputeDepthBiasDirectionalSpot slope scaling + Isidoro perspective receiver-plane gradient.
+  // Replicate ComputeDepthBiasDirectionalSpot slope scaling + Isidoro perspective receiver-plane gradient.
   // Shadow raster pass runs with zero hardware depthBiasSlopeScale to preserve constant-bias compatibility.
   let grad_info = select(
     vec3<f32>(0.0),
@@ -217,11 +327,11 @@ fn sample_spot_shadow_pcf(
   let u2 = clamp(atlas_uv - c_off_x, min_uv, max_uv);
   let u3 = clamp(atlas_uv + c_off_y, min_uv, max_uv);
   let u4 = clamp(atlas_uv - c_off_y, min_uv, max_uv);
-  var sum = __FX_TPL_9__(t_shadow, s_shadow, u0, base_depth);
-  sum = sum + __FX_TPL_10__(t_shadow, s_shadow, u1, saturate(base_depth + max(0.0, dot(grad, (u1 - atlas_uv) * inv_rect))));
-  sum = sum + __FX_TPL_11__(t_shadow, s_shadow, u2, saturate(base_depth + max(0.0, dot(grad, (u2 - atlas_uv) * inv_rect))));
-  sum = sum + __FX_TPL_12__(t_shadow, s_shadow, u3, saturate(base_depth + max(0.0, dot(grad, (u3 - atlas_uv) * inv_rect))));
-  sum = sum + __FX_TPL_13__(t_shadow, s_shadow, u4, saturate(base_depth + max(0.0, dot(grad, (u4 - atlas_uv) * inv_rect))));
+  var sum = KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, u0, base_depth);
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, u1, saturate(base_depth + max(0.0, dot(grad, (u1 - atlas_uv) * inv_rect))));
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, u2, saturate(base_depth + max(0.0, dot(grad, (u2 - atlas_uv) * inv_rect))));
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, u3, saturate(base_depth + max(0.0, dot(grad, (u3 - atlas_uv) * inv_rect))));
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, u4, saturate(base_depth + max(0.0, dot(grad, (u4 - atlas_uv) * inv_rect))));
   return vec2<f32>(sum * 0.2, select(0.0, 1.0, in_bounds));
 }
 
@@ -300,15 +410,13 @@ fn sample_point_shadow_pcf(
   let safe_z = max(z_eye, near_z);
   let ndc_z = (near_z * (far_z - safe_z)) / max(safe_z * (far_z - near_z), 1e-5);
   let cmp_depth = select(saturate(ndc_z + depth_bias), saturate(ndc_z + 0.0005), ecs_bias_mode);
-  var sum = __FX_TPL_14__(t_shadow, s_shadow, atlas_uv, cmp_depth);
-  sum = sum + __FX_TPL_15__(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
-  sum = sum + __FX_TPL_16__(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
-  sum = sum + __FX_TPL_17__(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(0.0, texel.y), min_uv, max_uv), cmp_depth);
-  sum = sum + __FX_TPL_18__(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(0.0, texel.y), min_uv, max_uv), cmp_depth);
+  var sum = KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, atlas_uv, cmp_depth);
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(0.0, texel.y), min_uv, max_uv), cmp_depth);
+  sum = sum + KERNEL_SHADOW_COMPARE_FN(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(0.0, texel.y), min_uv, max_uv), cmp_depth);
   return select(1.0, sum * 0.2, in_range);
 }
-
-__FX_CASCADE_RECEIVER__
 
 fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, cam_dist: f32, pixel_xy: vec2<f32>) -> f32 {
   return eval_dir_shadow_unified(
@@ -349,5 +457,3 @@ fn spot_shadow_for(light_idx: u32) -> i32 {
   if (b.w == want_idx) { return 7; }
   return -1;
 }
-
-__FX_TPL_19__

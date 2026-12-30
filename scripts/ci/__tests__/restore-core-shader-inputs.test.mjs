@@ -87,7 +87,7 @@ function fixture() {
     shaderBuild: sharedShaderReceipt(
       extracted,
       shader,
-      sharedShaderInputFingerprint(root, { pointShadows: false, hdrpSsao: true }),
+      sharedShaderInputFingerprint(root, { pointShadows: false, screenSsao: true }),
     ),
   };
   const receipt = join(extracted, coreBaseShaderDirectory, 'manifest.json');
@@ -128,7 +128,7 @@ test('rejects source, compiler, profile, payload and receipt drift before publis
     (f) => {
       f.manifest.shaderBuild.inputFingerprint = sharedShaderInputFingerprint(f.root, {
         pointShadows: true,
-        hdrpSsao: true,
+        screenSsao: true,
       });
       f.write(f.receipt, JSON.stringify(f.manifest));
     },
@@ -189,7 +189,7 @@ for (const baseDirectory of [
       const target = join(f.root, baseDirectory);
       const fingerprint = sharedShaderInputFingerprint(f.root, {
         pointShadows: false,
-        hdrpSsao: true,
+        screenSsao: true,
       });
       projectSharedShader(f.root, base, target, fingerprint);
       rmSync(join(f.root, coreBaseShaderDirectory), { recursive: true });
@@ -202,7 +202,7 @@ for (const baseDirectory of [
           projected,
           sharedShaderInputFingerprint(f.root, {
             pointShadows: true,
-            hdrpSsao: true,
+            screenSsao: true,
           }),
         ),
         null,
@@ -241,7 +241,7 @@ test('Core adoption pairs BASE with exact native bytes from its admitted produce
     cpSync(producer, consumer, { recursive: true });
     f.manifest.shaderBuild.inputFingerprint = sharedShaderInputFingerprint(f.root, {
       pointShadows: false,
-      hdrpSsao: true,
+      screenSsao: true,
     });
     f.write(f.receipt, JSON.stringify(f.manifest));
     await nativeBundle(f, consumer, 'independent same-source build');
@@ -333,7 +333,7 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
         f.manifest.shaderBuild = sharedShaderReceipt(
           f.extracted,
           f.shader,
-          sharedShaderInputFingerprint(f.root, { pointShadows: false, hdrpSsao: true }),
+          sharedShaderInputFingerprint(f.root, { pointShadows: false, screenSsao: true }),
         );
         f.write(f.receipt, JSON.stringify(f.manifest));
       }

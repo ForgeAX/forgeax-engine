@@ -37,7 +37,7 @@ import { ssrPlugin } from './ssr.js';
 import { sssPlugin } from './sss.js';
 import { stereoXrPlugin } from './stereo-xr.js';
 import { taaPlugin } from './taa.js';
-import { tsrPlugin } from './tsr.js';
+import { temporalUpscalerPlugin } from './temporal-upscaler.js';
 import { vfxRenderPlugin } from './vfx.js';
 import { visBufferPlugin } from './vis-buffer.js';
 import { volumetricFogPlugin } from './volumetric-fog.js';
@@ -53,7 +53,7 @@ export const STANDARD_3D_BROWSER_PLUGINS: readonly DescribedPlugin<Plugin.Object
     hzbPlugin,
     ssaoPlugin,
     ssgiPlugin,
-    tsrPlugin,
+    temporalUpscalerPlugin,
     taaPlugin,
     smaaPlugin,
     vsmPlugin,
@@ -85,7 +85,7 @@ export const STANDARD_3D_BROWSER_PLUGINS: readonly DescribedPlugin<Plugin.Object
     sceneVelocityPlugin,
   ]);
 
-/** Browser Standard 3D plugin bundle with hardware ray-query Lumen statically excluded (0 B). */
+/** Browser Standard 3D plugin bundle with hardware ray-query DynamicGi statically excluded (0 B). */
 export function standard3dBrowserPlugin(
   capabilities:
     | ReadonlySet<TargetCapability>

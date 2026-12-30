@@ -72,7 +72,7 @@ fn sceneViewZ(clip : vec4<f32>, temporalProjection : vec4<f32>) -> f32 {
 }
 
 // The same signed view Z read back from the fragment's @builtin(position),
-// as UE SvPositionToScreenPosition (Common.ush:1530-1542) reads SceneDepth
+// as SvPositionToScreenPosition reads SceneDepth
 // from SvPosition.w instead of an interpolant. Fragment position.w is
 // 1/clip.w and position.z is NDC depth, so perspective -clip.w and the
 // screen-linear orthographic depth both come back without a varying.
@@ -137,7 +137,7 @@ fn packSceneTemporalV1WithValidity(
   );
 }
 
-// Match UE's signed square-root transfer for two UNORM16 components.
+// Match signed square-root transfer for two UNORM16 components.
 const SCENE_VELOCITY_BIAS = 32767.0 / 65535.0;
 const SCENE_VELOCITY_SCALE = 0.2495;
 const SCENE_VELOCITY_INVALID_MOTION = 0xffffffffu;

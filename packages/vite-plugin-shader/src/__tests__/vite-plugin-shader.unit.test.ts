@@ -1472,7 +1472,7 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
   let viteEngineManifestPromise: Promise<ViteEngineManifest> | undefined;
   function viteEngineManifest(): Promise<ViteEngineManifest> {
     viteEngineManifestPromise ??= manifestForPlugin(
-      forgeaxShader({ engineEntries: { pointShadows: true, hdrpSsao: true } }),
+      forgeaxShader({ engineEntries: { pointShadows: true, screenSsao: true } }),
     );
     return viteEngineManifestPromise;
   }
@@ -1607,7 +1607,7 @@ const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
         '#define_import_path forgeax_material::water_info_raster_water',
       );
       const nonCluster = standardPbr && findVariantByKey(standardPbr, STANDARD_NON_CLUSTER_VARIANT_KEY);
-      expect(nonCluster, 'the URP Standard PBR variant must be present').toBeDefined();
+      expect(nonCluster, 'the forward Standard PBR variant must be present').toBeDefined();
       const defaultPbrWgsl = nonCluster?.composedWgsl ?? '';
       expect(defaultPbrWgsl).not.toContain('waterBodyData');
       expect(defaultPbrWgsl).not.toContain('waterMeshTileWords');
@@ -2547,7 +2547,7 @@ ${MINIMAL_WGSL.trim()}
     });
   });
   // ============================================================================
-  // feat-20260609-hdrp-cluster-fragment-ggx M1 / w1
+  // Clustered forward shader variant tests
   // CLUSTER_FORWARD_AVAILABLE variant compile assertions (TDD red phase).
   // ============================================================================
 
@@ -2608,7 +2608,7 @@ ${MINIMAL_WGSL.trim()}
       ]);
     });
 
-    it('(a.1) HDRP uniform downlevel publishes integer-texture clusters without storage', async () => {
+    it('(a.1) Clustered uniform downlevel publishes integer-texture clusters without storage', async () => {
       expect(
         isSupportedVariantDefines({
           STORAGE_BUFFER_AVAILABLE: false,

@@ -1,4 +1,4 @@
-import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-frame';
 import { describe, expect, it } from 'vitest';
 import {
   CMD_BEGIN_COMPUTE_PASS,
@@ -862,13 +862,13 @@ describe('Stream C4: BakedField capability gate, compact r32uint GBuffer, and st
     }
   });
 
-  it('auto-selects Wave A compact r32uint GBuffer normal/roughness decoding and schedules BEFORE SSS and tsr-opaque', () => {
+  it('auto-selects Wave A compact r32uint GBuffer normal/roughness decoding and schedules BEFORE SSS and temporal-upscaler-opaque', () => {
     const rec = createRecordingAssets();
     const baked = createBakedFieldKernelFeature(rec.assets, { supportsCompute: true }).unwrap();
     try {
       expect(baked.feature.after).not.toContain('kernel.subsurface-scatter');
       expect(baked.feature.before).toContain('kernel.subsurface-scatter');
-      expect(baked.feature.before).toContain('kernel.tsr-opaque');
+      expect(baked.feature.before).toContain('kernel.temporal-upscaler-opaque');
 
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const gbufA = builder.createTexture('gbuffer-a', { format: 'r32uint' }).unwrap();
@@ -894,11 +894,19 @@ describe('Stream C4: BakedField capability gate, compact r32uint GBuffer, and st
       });
 
       const sssStub = makeStubFeature('kernel.subsurface-scatter', 'after-opaque', 'sss-compose');
-      const tsrOpaqueStub = makeStubFeature('kernel.tsr-opaque', 'after-opaque', 'tsr-opaque-pass');
+      const temporalUpscalerOpaqueStub = makeStubFeature(
+        'kernel.temporal-upscaler-opaque',
+        'after-opaque',
+        'temporal-upscaler-opaque-pass',
+      );
 
-      // Intentionally register SSS and TSR-opaque before BakedField to verify `before` ordering wins!
+      // Intentionally register SSS and TemporalUpscaler-opaque before BakedField to verify `before` ordering wins!
       builder
-        .installFeatures('after-opaque', [sssStub, tsrOpaqueStub, baked.feature], targets)
+        .installFeatures(
+          'after-opaque',
+          [sssStub, temporalUpscalerOpaqueStub, baked.feature],
+          targets,
+        )
         .unwrap();
 
       const info = builder
@@ -908,10 +916,10 @@ describe('Stream C4: BakedField capability gate, compact r32uint GBuffer, and st
       const passNames = info.passes.map((p) => p.name);
       const idxBakedComp = passNames.indexOf('baked-field.composite');
       const idxSss = passNames.indexOf('sss-compose');
-      const idxTsrOpaque = passNames.indexOf('tsr-opaque-pass');
+      const idxTemporalUpscalerOpaque = passNames.indexOf('temporal-upscaler-opaque-pass');
       expect(idxBakedComp).toBeGreaterThan(-1);
       expect(idxBakedComp).toBeLessThan(idxSss);
-      expect(idxBakedComp).toBeLessThan(idxTsrOpaque);
+      expect(idxBakedComp).toBeLessThan(idxTemporalUpscalerOpaque);
 
       // Verify compact r32uint shader selection and WGSL decoding (no standardGBufferValid bit check).
       const gatherShader = rec.shaders.find((s) => s.desc.computeEntryPoint === 'gatherBakedField');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { buildSnapshot, computeDiff, renderWhatsChangedMarkdown } from '../diff.mjs';
+import { DEFAULT_EXCLUDED_PUBLIC_SKILLS } from '../extract.mjs';
 import { renderMarkdown, slugify } from '../markdown.mjs';
 import { assertPublicGate, scanPublicGate } from '../public-gate.mjs';
 import { compareVersionsDesc, publishDocsTree } from '../publish-docs-tree.mjs';
@@ -385,4 +386,16 @@ test('classifyTag parses stable, rc, and dev tags and rejects non-release tags',
   assert.equal(classifyTag('v0.7.1-rc.4')?.channel, 'rc');
   assert.equal(classifyTag('v0.8.0-dev.11.5493ea0e1986')?.channel, 'dev');
   assert.equal(classifyTag('sdk-v0.6.0'), null);
+});
+
+test('public docs exclusion omits internal code-review skill and public gate rejects proprietary leaks', async (t) => {
+  assert.equal(DEFAULT_EXCLUDED_PUBLIC_SKILLS.has('forgeax-engine-code-review'), true);
+  assert.equal(DEFAULT_EXCLUDED_PUBLIC_SKILLS.has('forgeax-engine-authoring'), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'forgeax-docs-public-compliance-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Construct test payload dynamically so the test file itself never triggers public-source screening.
+  writeFileSync(join(dir, 'sample.md'), ['Copyright ', 'Epic ', 'Games, Inc.\n'].join(''));
+  const violations = await scanPublicGate(dir);
+  assert.ok(violations.some((v) => v.rule === 'proprietary-epic-copyright'));
 });

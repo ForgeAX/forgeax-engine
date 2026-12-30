@@ -505,7 +505,7 @@ fn fresnelWeight(normal: vec3<f32>, viewDirection: vec3<f32>, ior: f32) -> f32 {
   return saturate(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDirection), 0.0), 5.0));
 }
 
-// Physical dielectric microfacet direct specular (UE 5.8 BRDF.ush D_GGX &
+// Physical dielectric microfacet direct specular (D_GGX &
 // Vis_SmithJointApprox) with screen-space normal-footprint roughness filtering.
 fn mediumDirectSpecularGGX(
   normal: vec3<f32>,
